@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from tg_signer.webui import account_queue
+from tg_signer.webui import task_service
 from tg_signer.webui.common import _assign_to_job, load_account_parallel_limit
 
 logger = logging.getLogger(__name__)
@@ -357,13 +357,17 @@ class GiveawayTaskRunner:
         self.name = name
         self.workdir = Path(workdir)
         self.queue_id = f"giveaway|{self.workdir.resolve()}|{name}"
+        self._lease = task_service.TaskService.session(
+            self.queue_id,
+            name,
+            task_service.TaskService.TASK_GIVEAWAY,
+            self.workdir,
+        )
         self._accounts: list[str] = []
         self._cfg: dict = {}
         self._engines: Dict[str, GiveawayProcess] = {}
         self._pending: Dict[str, asyncio.Task] = {}
         self._max_concurrent = 0
-        self._queue_cap = 0
-        self._reject_overlap = False
         self._last_error = ""
         self._stop_requested = False
         self._finished = False
@@ -481,7 +485,7 @@ class GiveawayTaskRunner:
         )
         if not started:
             self._engines.pop(account, None)
-            account_queue.release(self.queue_id, [account])
+            self._lease.release([account])
             self._emit_log(account, "子进程启动失败，跳过该账号")
             self._notify_finish_if_idle()
             return False
@@ -496,9 +500,9 @@ class GiveawayTaskRunner:
             while True:
                 if self._stop_requested:
                     return
-                if self._reject_overlap:
+                if self._lease.reject_overlap:
                     # 启动时检查后账号才被别的任务抢到：直接跳过该账号，不排队
-                    holder = account_queue.blocked_by(account)
+                    holder = self._lease.blocked_by(account)
                     if holder is not None:
                         self._pending.pop(account, None)
                         self._emit_log(
@@ -513,32 +517,21 @@ class GiveawayTaskRunner:
                 ):
                     await asyncio.sleep(1.0)
                     continue
-                try:
-                    granted, _queued = account_queue.request(
-                        self.queue_id,
-                        self.name,
-                        "自动抽奖",
-                        [account],
-                        max_entries=self._queue_cap,
-                    )
-                except account_queue.QueueLimitError:
-                    await asyncio.sleep(1.0)
-                    continue
-                if not granted and not account_queue.poll(self.queue_id, account):
+                if not self._lease.try_acquire(account):
                     await asyncio.sleep(1.0)
                     continue
                 self._pending.pop(account, None)
                 if self._stop_requested:
-                    account_queue.release(self.queue_id, [account])
+                    self._lease.release([account])
                     return
                 self._launch_account(account)
                 return
         except asyncio.CancelledError:
-            account_queue.release(self.queue_id, [account])
+            self._lease.release([account])
             raise
 
     def _account_finished(self, account: str) -> None:
-        account_queue.release(self.queue_id, [account])
+        self._lease.release([account])
         if self._on_stats is not None:
             try:
                 self._on_stats(self._aggregate_stats_payload())
@@ -580,27 +573,19 @@ class GiveawayTaskRunner:
         self._on_stats = on_stats
         self._loop = asyncio.get_running_loop()
         self._max_concurrent = load_account_parallel_limit(self.workdir)
-        self._queue_cap = account_queue.queue_cap(self.workdir)
-        self._reject_overlap = account_queue.reject_on_overlap(self.workdir)
         self._last_error = ""
         # 全局设置「账号被占用时直接报错」：任一账号与运行中任务重叠即拒绝启动
         try:
-            account_queue.ensure_available(self.workdir, accounts)
-        except account_queue.AccountBusyError as exc:
+            self._lease.ensure_available(accounts)
+        except task_service.AccountBusyError as exc:
             self._last_error = str(exc)
             log(self._last_error)
             return False
 
         # 启动前检查排队上限：首批要启动的账号已把队列占满时直接拒绝
         probe = accounts[: self._max_concurrent] if self._max_concurrent else accounts
-        busy_now = sum(
-            1 for account in probe if account_queue.blocked_by(account) is not None
-        )
-        if (
-            self._queue_cap > 0
-            and busy_now
-            and account_queue.waiting_count() + busy_now > self._queue_cap
-        ):
+        ok, _waiting, _cap = self._lease.headroom(probe)
+        if not ok:
             log("排队任务已满，请等待运行中的任务结束后再启动")
             return False
 
@@ -626,7 +611,7 @@ class GiveawayTaskRunner:
                 logger.debug("提交抽奖排队取消失败", exc_info=True)
         else:
             self._cancel_pending()
-        account_queue.release_all(self.queue_id)
+        self._lease.release_all()
         for engine in list(self._engines.values()):
             if engine.running:
                 engine.stop()

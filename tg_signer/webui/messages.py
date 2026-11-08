@@ -31,6 +31,7 @@ from nicegui import app, ui
 
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui.activity import (
+    create_client_task,
     create_poll_task,
     install_activity_tracking,
     is_client_alive,
@@ -87,6 +88,12 @@ ALL_TYPES = ""
 # 未读消息全部展示；超过该阈值时只渲染前 N 条并明确提示，防止 DOM 爆炸
 UNREAD_RENDER_LIMIT = 100
 
+# 行分批渲染：首屏先同步创建第一批，其余按批次在事件循环空闲时追加。
+# 100 行一次性建 DOM 实测事件循环阻塞 99–139ms；分批后首批 10 行先出现，
+# 其余每 20 行一批追加，滚动位置与展开/筛选行为不变。
+RENDER_FIRST_BATCH = 10
+RENDER_BATCH_SIZE = 20
+
 # 已读消息默认展示 5 条，每点一次「展开更多」再追加 5 条
 READ_PAGE_SIZE = 5
 
@@ -104,7 +111,9 @@ def _read_state_path(workdir) -> Path:
     return Path(workdir) / READ_STATE_FILE
 
 
-def load_read_keys(workdir) -> Set[str]:
+def load_read_keys(
+    workdir,
+) -> Set[str]:  # tgs-io-allow: 已读/置顶 key 为小 JSON，消息页构建与翻页时读写
     path = _read_state_path(workdir)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -117,7 +126,9 @@ def load_read_keys(workdir) -> Set[str]:
         return set()
 
 
-def save_read_keys(workdir, keys: Set[str]) -> None:
+def save_read_keys(
+    workdir, keys: Set[str]
+) -> None:  # tgs-io-allow: 已读/置顶 key 为小 JSON，消息页构建与翻页时读写
     try:
         kept = set(keys)
         if len(kept) > READ_STATE_MAX:
@@ -137,7 +148,9 @@ def _pin_state_path(workdir) -> Path:
     return Path(workdir) / PIN_STATE_FILE
 
 
-def load_pin_keys(workdir) -> Set[str]:
+def load_pin_keys(
+    workdir,
+) -> Set[str]:  # tgs-io-allow: 已读/置顶 key 为小 JSON，消息页构建与翻页时读写
     path = _pin_state_path(workdir)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -497,10 +510,13 @@ def _build_center_page() -> None:
     """在当前页面上下文渲染消息中心内容（过滤、已读标记、列表、轮询刷新）。"""
     # 主控台对话框与独立页面都走这里；重复调用会被去重，只安装一次
     install_activity_tracking()
+    client = ui.context.client
     read_keys: Set[str] = load_read_keys(state.workdir)
     last_fp = {"value": ""}
     # 未读全量展示；已读默认 5 条，按「展开更多」每次追加 5 条
     shown = {"n": READ_PAGE_SIZE}
+    # 分批渲染状态：token 递增使旧批次失效，task 指向当前未完成的分批任务
+    pending_render = {"token": 0, "task": None}
 
     def visible_messages(messages: List[dict]) -> List[dict]:
         """按当前用户/类型过滤条件取可见消息（未排序）。"""
@@ -606,6 +622,14 @@ def _build_center_page() -> None:
         render_list()
 
     def render_list(messages: Optional[List[dict]] = None) -> None:
+        # 新一轮渲染：递增 token 让尚未执行完的旧批次失效，并取消它
+        pending_render["token"] += 1
+        token = pending_render["token"]
+        pending_task = pending_render["task"]
+        if pending_task is not None and not pending_task.done():
+            pending_task.cancel()
+        pending_render["task"] = None
+
         list_container.clear()
         if messages is None:
             messages = collect_messages(state.workdir)
@@ -684,6 +708,10 @@ def _build_center_page() -> None:
                     "取消置顶" if pinned else "置顶"
                 )
 
+        # 各分组先建容器与标题，行按批次填入：先同步建首批，其余在事件循环
+        # 空闲时追加。容器保证「未读行 → 其余未读提示 → 已读标题 → 已读行 →
+        # 展开更多」的既有顺序不受批次影响。
+        rows: List[tuple] = []
         with list_container:
             if not messages:
                 ui.label("暂无消息").classes("text-sm text-gray-400 tgs-empty")
@@ -692,8 +720,8 @@ def _build_center_page() -> None:
                 ui.label(f"未读 {unread_total}").classes(
                     "text-sm text-gray-400 px-1 tgs-msg-section"
                 )
-                for m in unread_shown:
-                    render_row(m, True)
+                unread_box = ui.column().classes("w-full gap-2")
+                rows.extend((unread_box, m, True) for m in unread_shown)
                 hidden = unread_total - len(unread_shown)
                 if hidden > 0:
                     ui.label(f"其余 {hidden} 条未读未显示").classes(
@@ -703,14 +731,41 @@ def _build_center_page() -> None:
                 ui.label(f"已读 {read_total}").classes(
                     "text-sm text-gray-400 px-1 pt-2 tgs-msg-section"
                 )
-                for m in read_shown:
-                    render_row(m, False)
+                read_box = ui.column().classes("w-full gap-2")
+                rows.extend((read_box, m, False) for m in read_shown)
                 remaining = read_total - len(read_shown)
                 if remaining > 0:
                     # 每次只追加 5 条已读；过滤/类型切换重置，刷新保留已展开页数
                     ui.button(
                         f"展开更多（剩余 {remaining} 条）", on_click=show_more
                     ).props("flat dense full-width").classes("text-sm")
+
+        first, rest = rows[:RENDER_FIRST_BATCH], rows[RENDER_FIRST_BATCH:]
+        for box, m, unread in first:
+            with box:
+                render_row(m, unread)
+        if not rest:
+            return
+
+        async def _append_rest() -> None:
+            try:
+                # 先让出一次事件循环，确保首批更新已经发出
+                await asyncio.sleep(0)
+                for start in range(0, len(rest), RENDER_BATCH_SIZE):
+                    if token != pending_render["token"] or not is_client_alive(client):
+                        return
+                    for box, m, unread in rest[start : start + RENDER_BATCH_SIZE]:
+                        with box:
+                            render_row(m, unread)
+                    await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("消息列表分批渲染失败（token=%s）", token)
+
+        pending_render["task"] = create_client_task(
+            _append_rest(), name=f"messages-rows-{token}", client=client
+        )
 
     def refresh_all() -> None:
         # 一次汇总供筛选选项、列表与未读计数共用：collect_messages 要读全部提醒
@@ -840,8 +895,6 @@ def _build_center_page() -> None:
 
     refresh_all()
 
-    client = ui.context.client
-
     def refresh_if_changed() -> None:
         """消息集合或已读/置顶状态变化时才重渲染（订阅与轮询共用同一判断）。"""
         fp = _fingerprint()
@@ -871,6 +924,13 @@ def _build_center_page() -> None:
     client.on_delete(
         store_runtime.subscribe(store_runtime.DOMAIN_ALERTS, refresh_if_changed)
     )
+
+    def _cancel_batches() -> None:
+        task = pending_render["task"]
+        if task is not None and not task.done():
+            task.cancel()
+
+    client.on_delete(_cancel_batches)
 
 
 @ui.page(MESSAGES_PAGE_PATH)

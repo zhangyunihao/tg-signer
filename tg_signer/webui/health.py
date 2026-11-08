@@ -83,7 +83,9 @@ def install_exception_notifier() -> None:
 
     state: dict = {"dialog": None, "detail": None, "last": {}}
 
-    def handler(exc: Exception) -> None:
+    def handler(
+        exc: Exception,
+    ) -> None:  # tgs-io-allow: 异常处理路径，仅未捕获异常时执行
         logger.exception("页面回调异常: %s", exc)
         key = f"{type(exc).__name__}: {exc}"
         now = time.monotonic()

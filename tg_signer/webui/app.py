@@ -19,7 +19,7 @@ from tg_signer.netcheck import (
     probe_telegram_connectivity,
 )
 from tg_signer.utils import atomic_write_text
-from tg_signer.webui import account_queue, io_guard, state_cache
+from tg_signer.webui import io_guard, state_cache, task_service
 from tg_signer.webui.activity import install_activity_tracking, set_active_tab
 from tg_signer.webui.auto_leave import auto_leave_block
 from tg_signer.webui.changelog import changelog_block
@@ -347,7 +347,9 @@ def build_configs_panel(
 
     with ui.row().classes("gap-2 items-center flex-wrap"):
         ui.button("导出全部配置", icon="download", on_click=export_configs)
-        ui.button("导入配置", icon="upload", on_click=lambda: import_dlg.open()).props(
+        ui.button(
+            "导入配置", icon="upload", on_click=lambda: import_dlg.open()
+        ).props(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
             "outline"
         )
 
@@ -525,7 +527,9 @@ def _build_dashboard(container) -> None:
                 with ui.row().classes("w-full justify-end tgs-dialog-footer"):
                     ui.button("关闭", on_click=changelog_dialog.close).props("outline")
 
-        async def open_settings() -> None:
+        async def open_settings() -> (
+            None
+        ):  # tgs-io-allow: 用户显式打开面板/弹窗时一次性读取
             # 扫描各账号最近会话（list_known_channels）与读取多个状态文件都是磁盘
             # 密集操作，放到线程池执行，避免卡住事件循环里的其他轮询/请求
             target_options = {"me": "收藏夹 (me)"}
@@ -848,7 +852,9 @@ def _build_dashboard(container) -> None:
         # 「运行/排队」面板：跨任务账号租约与等待队列（2 秒刷新一次）
         queue_panel_ref: dict = {}
 
-        def open_queue_panel() -> None:
+        def open_queue_panel() -> (
+            None
+        ):  # tgs-io-allow: 用户显式打开面板/弹窗时一次性读取
             dlg = queue_panel_ref.get("dlg")
             if dlg is None:
                 with (
@@ -881,8 +887,8 @@ def _build_dashboard(container) -> None:
                     queue_empty.set_visibility(False)
 
                     def refresh() -> None:
-                        snap = account_queue.snapshot()
-                        cap = account_queue.queue_cap(state.workdir)
+                        snap = task_service.TaskService.snapshot()
+                        cap = task_service.TaskService.queue_cap(state.workdir)
                         summary.text = (
                             f"运行中账号 {snap['running']} 个 · "
                             f"排队 {snap['waiting']} 个 · "
@@ -936,7 +942,10 @@ def _build_dashboard(container) -> None:
                 ui.separator()
                 ui.menu_item(
                     "签到配置管理",
-                    on_click=lambda: (_ensure_configs(), configs_dialog.open()),
+                    on_click=lambda: (
+                        _ensure_configs(),
+                        configs_dialog.open(),
+                    ),  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
                 )
                 ui.menu_item("运行 / 排队", on_click=open_queue_panel)
                 ui.menu_item("设置", on_click=open_settings)
@@ -1877,6 +1886,11 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
         _install_loop_exception_handler()
         io_guard.start_lag_monitor_from_env()
         store_runtime.bind_loop()
+        # 服务端常驻补位：任务启动后由后台任务定期拉起待启动账号，不再依赖
+        # 浏览器会话（手机锁屏/切后台/页面关闭时也能继续补位）
+        from tg_signer.webui.task_panel import TaskRunnerBlock
+
+        TaskRunnerBlock.start_pending_scheduler()
 
     @app.on_shutdown
     async def _flush_pending_writes() -> None:

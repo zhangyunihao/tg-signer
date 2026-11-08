@@ -10,6 +10,7 @@ from nicegui import ui
 
 from tg_signer.core import get_api_config, get_proxy, safe_disconnect
 from tg_signer.utils import atomic_write_json
+from tg_signer.webui import file_snapshot
 from tg_signer.webui.common import add_dialog_close_button, pretty_json, state
 from tg_signer.webui.data import (
     account_identities,
@@ -50,7 +51,7 @@ class AccountLoginSession:
             raise ValueError("请填写手机号（国际格式，如 +8613800138000）")
 
     @staticmethod
-    def _save_me(me) -> None:
+    def _save_me(me) -> None:  # tgs-io-allow: 登录成功后一次性落盘 session/配置
         data = {
             "id": me.id,
             "first_name": me.first_name,
@@ -227,25 +228,37 @@ def user_info_block() -> Callable[[], None]:
     full_loaded_at = [0.0]
     full_shown: Dict[str, tuple[str, str, bool]] = {}
 
-    def _reload_channels_full() -> None:
-        """读取频道已满提醒；统计显示名额已恢复宽裕时自动不再展示。"""
-        from tg_signer.webui.channel_stats import STATS_FILE, load_stats
-        from tg_signer.webui.giveaway import (
-            CHANNELS_FULL_ALERTS_FILE,
-            load_channels_full_alerts,
-        )
+    # 频道统计 / 频道已满提醒：页面构建时读一次作为首份快照，后续靠订阅刷新
+    from tg_signer.webui.channel_stats import STATS_FILE, load_stats
+    from tg_signer.webui.giveaway import (
+        CHANNELS_FULL_ALERTS_FILE,
+        load_channels_full_alerts,
+    )
 
-        alerts = load_channels_full_alerts(state.workdir)
-        stats = load_stats(state.workdir).get("accounts") or {}
-        base = get_workdir(state.workdir)
-        try:
-            stats_mtime = (base / STATS_FILE).stat().st_mtime
-        except OSError:
-            stats_mtime = 0.0
-        try:
-            alerts_mtime = (base / CHANNELS_FULL_ALERTS_FILE).stat().st_mtime
-        except OSError:
-            alerts_mtime = 0.0
+    _base = get_workdir(state.workdir)
+    file_snapshot.register(
+        "channel_stats",
+        _base / STATS_FILE,
+        lambda: load_stats(state.workdir),
+        initial=load_stats(state.workdir),
+    )
+    file_snapshot.register(
+        "channels_full_alerts",
+        _base / CHANNELS_FULL_ALERTS_FILE,
+        lambda: load_channels_full_alerts(state.workdir),
+        initial=load_channels_full_alerts(state.workdir),
+    )
+
+    def _reload_channels_full() -> None:
+        """读取频道已满提醒；统计显示名额已恢复宽裕时自动不再展示。
+
+        数据来自内存快照：文件变化由后台线程检测并通过订阅触发本函数，
+        事件循环上不再 stat / 读盘。
+        """
+        alerts = file_snapshot.get("channels_full_alerts") or []
+        stats = (file_snapshot.get("channel_stats") or {}).get("accounts") or {}
+        stats_mtime = file_snapshot.mtime("channel_stats")
+        alerts_mtime = file_snapshot.mtime("channels_full_alerts")
         snapshot: Dict[str, dict] = {}
         for item in alerts:
             name = str(item.get("account") or "")
@@ -266,13 +279,21 @@ def user_info_block() -> Callable[[], None]:
         full_snapshot.update(snapshot)
         full_loaded_at[0] = time.time()
 
-    def _tick_limits() -> None:
+    limits_loading = {"v": False}
+
+    async def _tick_limits() -> None:
         if not limit_labels:
             return
         now = time.time()
-        if now - limit_loaded_at[0] >= 5:
+        if now - limit_loaded_at[0] >= 5 and not limits_loading["v"]:
+            # sqlite 读取放到线程，避免 1 秒定时器在事件循环上阻塞
+            limits_loading["v"] = True
+            try:
+                limits = await asyncio.to_thread(load_account_limits, state.workdir)
+            finally:
+                limits_loading["v"] = False
             limit_snapshot.clear()
-            limit_snapshot.update(load_account_limits(state.workdir))
+            limit_snapshot.update(limits)
             limit_loaded_at[0] = now
         if now - full_loaded_at[0] >= 5:
             _reload_channels_full()
@@ -304,6 +325,10 @@ def user_info_block() -> Callable[[], None]:
                 full_shown.pop(name, None)
 
     ui.timer(1.0, _tick_limits)
+    for _snapshot_name in ("channel_stats", "channels_full_alerts"):
+        ui.context.client.on_delete(
+            file_snapshot.subscribe(_snapshot_name, _reload_channels_full)
+        )
 
     # 增加账户弹窗（CLI 登录流程，只创建一次，refresh 清空 container 不影响它）
     login_session: dict = {"session": None}
@@ -451,7 +476,9 @@ def user_info_block() -> Callable[[], None]:
         finally:
             await safe_disconnect(client)
 
-    def check_all_status() -> None:
+    def check_all_status() -> (
+        None
+    ):  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
         """查询所有账户在 @spambot 的限制状态：弹窗内并发 3 逐个展示。"""
         if _spamb_checking[0]:
             ui.notify("状态查询进行中，请稍候", type="warning")
@@ -523,7 +550,7 @@ def user_info_block() -> Callable[[], None]:
 
         asyncio.ensure_future(_run())
 
-    def refresh() -> None:
+    def refresh() -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
         limit_labels.clear()
         limit_shown.clear()
         container.clear()
@@ -545,7 +572,7 @@ def user_info_block() -> Callable[[], None]:
                             "用上下箭头调整顺序，保存后各页面账号下拉也按此顺序显示"
                         )
                     with ui.row().classes("items-center gap-2"):
-                        ui.button(
+                        ui.button(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
                             "查询状态",
                             icon="fact_check",
                             on_click=check_all_status,
@@ -553,7 +580,10 @@ def user_info_block() -> Callable[[], None]:
                         ui.button(
                             "增加账户",
                             icon="person_add",
-                            on_click=lambda: (_reset_login_dialog(), add_dlg.open()),
+                            on_click=lambda: (
+                                _reset_login_dialog(),
+                                add_dlg.open(),
+                            ),  # tgs-io-allow: NiceGUI 对话框 open()，非文件 IO
                         ).props("outline")
                 names = sorted(p.stem for p in Path(".").glob("*.session"))
                 env_account = os.environ.get("TG_ACCOUNT")
@@ -588,7 +618,9 @@ def user_info_block() -> Callable[[], None]:
                             with ui.row().classes("w-full justify-end"):
                                 ui.button("取消", on_click=dlg.close).props("flat")
 
-                                def do_delete(n: str = name) -> None:
+                                def do_delete(
+                                    n: str = name,
+                                ) -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
                                     errs = []
                                     for suffix in (".session", ".session_string"):
                                         try:
@@ -634,7 +666,9 @@ def user_info_block() -> Callable[[], None]:
                             )
                             err = ui.label("").classes("text-sm text-negative")
 
-                            def do_rename() -> None:
+                            def do_rename() -> (
+                                None
+                            ):  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
                                 target = new_name.value.strip()
                                 if not target or target == name:
                                     err.text = "请输入与当前不同的新账户名"

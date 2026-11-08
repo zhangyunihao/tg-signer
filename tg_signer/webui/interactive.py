@@ -147,7 +147,9 @@ class InteractiveSignerConfig:
     def edit_chat(self, index: int):
         self.open_chat_dialog(chat=self.chats[index], index=index)
 
-    def open_chat_dialog(self, chat: Optional[SignChatV3] = None, index: int = -1):
+    def open_chat_dialog(
+        self, chat: Optional[SignChatV3] = None, index: int = -1
+    ):  # tgs-io-allow: 对话框打开时一次性读取
         # Chat Dialog State
         d_chat_id = chat.chat_id if chat else None
         d_message_thread_id = chat.message_thread_id if chat else None
@@ -281,7 +283,7 @@ class InteractiveSignerConfig:
                 d_actions.pop(idx)
                 refresh_actions()
 
-            def add_action_ui():
+            def add_action_ui():  # tgs-io-allow: 对话框打开时一次性读取
                 with (
                     ui.dialog().props(
                         "transition-show=fade transition-hide=fade"

@@ -43,7 +43,9 @@ class UserInfo:
     latest_chats: List[Dict[str, Any]] = None
 
 
-def get_workdir(workdir: Optional[Path | str] = None) -> Path:
+def get_workdir(
+    workdir: Optional[Path | str] = None,
+) -> Path:  # tgs-io-allow: 工作目录首次创建，后续命中已有目录
     base = Path(workdir) if workdir else DEFAULT_WORKDIR
     base.mkdir(parents=True, exist_ok=True)
     return base
@@ -59,7 +61,7 @@ def _config_path(kind: ConfigKind, name: str, workdir: Optional[Path | str]) -> 
     return _config_root(kind, workdir) / name / "config.json"
 
 
-def list_task_names(
+def list_task_names(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     kind: ConfigKind, workdir: Optional[Path | str] = None
 ) -> List[str]:
     root = _config_root(kind, workdir)
@@ -68,7 +70,7 @@ def list_task_names(
     return sorted([p.name for p in root.iterdir() if p.is_dir()])
 
 
-def load_config(
+def load_config(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     kind: ConfigKind, name: str, workdir: Optional[Path | str] = None
 ) -> ConfigEntry:
     config_file = _config_path(kind, name, workdir)
@@ -90,7 +92,7 @@ def load_config(
     )
 
 
-def save_config(
+def save_config(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     kind: ConfigKind,
     name: str,
     content: Dict[str, Any] | str | BaseJSONConfig,
@@ -110,7 +112,7 @@ def save_config(
     return config_file
 
 
-def delete_config(
+def delete_config(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     kind: ConfigKind, name: str, workdir: Optional[Path | str] = None
 ) -> Path:
     config_file = _config_path(kind, name, workdir)
@@ -151,7 +153,9 @@ def invalidate_user_infos(workdir: Optional[Path | str] = None) -> None:
             _user_infos_cache = None
 
 
-def _user_infos_fingerprint(users_dir: Path) -> tuple:
+def _user_infos_fingerprint(
+    users_dir: Path,
+) -> tuple:  # tgs-io-allow: 账户信息有指纹缓存，仅页面刷新/账号变更时读盘
     """users 目录内容指纹：用户目录列表 + 各 me.json/latest_chats.json 的 mtime+size。"""
     cached = _fingerprint_cache.get(users_dir)
     if cached is not None and time.monotonic() - cached[0] < _FINGERPRINT_TTL_SEC:
@@ -176,7 +180,9 @@ def _user_infos_fingerprint(users_dir: Path) -> tuple:
     return fingerprint
 
 
-def _read_user_infos(users_dir: Path) -> List[UserInfo]:
+def _read_user_infos(
+    users_dir: Path,
+) -> List[UserInfo]:  # tgs-io-allow: 账户信息有指纹缓存，仅页面刷新/账号变更时读盘
     entries: List[UserInfo] = []
     for user_dir in sorted(
         [p for p in users_dir.iterdir() if p.is_dir()], key=lambda p: p.name
@@ -348,7 +354,7 @@ def load_account_limits(
             state_db.close()
 
 
-def account_identities(
+def account_identities(  # tgs-io-allow: 账户身份有指纹缓存，限流刷新已放线程执行
     names: List[str],
     workdir: Optional[Path | str] = None,
     session_dir: Path | str = ".",
@@ -536,7 +542,9 @@ def import_backup(raw: bytes, workdir: Optional[Path | str] = None) -> Dict[str,
     return counts
 
 
-def tail_file(path: Path, limit: int = 200) -> List[str]:
+def tail_file(
+    path: Path, limit: int = 200
+) -> List[str]:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     if not path.is_file():
         return []
     if limit <= 0:
@@ -569,7 +577,9 @@ def tail_file(path: Path, limit: int = 200) -> List[str]:
     return list(buffer)
 
 
-def list_log_files(log_dir: Optional[Path | str] = None) -> List[Path]:
+def list_log_files(
+    log_dir: Optional[Path | str] = None,
+) -> List[Path]:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     base = Path(log_dir) if log_dir else LOG_DIR
     if not base.is_dir():
         return []

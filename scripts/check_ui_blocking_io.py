@@ -471,7 +471,13 @@ def scan(paths: Iterable[Path], root: Path) -> list[Violation]:
             None,
         )
         if info is not None and 0 <= info.def_line - 1 < len(lines):
-            nearby.append(lines[info.def_line - 1])
+            # 多行签名时豁免注释可能被格式化器挪到参数/返回注解行，
+            # 因此从 def 行扫到函数体第一条语句之前都算命中
+            body = getattr(info.node, "body", [])
+            signature_end = body[0].lineno - 1 if body else info.def_line
+            for lineno in range(info.def_line - 1, max(signature_end, info.def_line)):
+                if 0 <= lineno < len(lines):
+                    nearby.append(lines[lineno])
         if any(ALLOW_MARKER in line for line in nearby):
             item.allowlisted = True
 

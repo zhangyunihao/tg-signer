@@ -106,6 +106,14 @@ def poll_delay(base: float, failures: int, max_delay: float = 30.0) -> float:
     return min(base * (2 ** min(failures, 6)), max_delay)
 
 
+def create_client_task(awaitable: Awaitable, *, name: str, client) -> asyncio.Task:
+    """在页面会话上下文创建后台任务（nicegui 3.13 无 context 参数时自动退化）。"""
+    create_kwargs: dict = {"name": name, "handle_exceptions": False}
+    if _CREATE_SUPPORTS_CONTEXT:
+        create_kwargs["context"] = client
+    return background_tasks.create(awaitable, **create_kwargs)
+
+
 def create_poll_task(awaitable: Awaitable, *, name: str, client) -> asyncio.Task:
     """创建带异常兜底的轮询后台任务。
 
@@ -117,11 +125,8 @@ def create_poll_task(awaitable: Awaitable, *, name: str, client) -> asyncio.Task
     复制当前上下文（调用点本身处于页面/事件上下文）实现等价效果。
     """
     key = f"{getattr(client, 'id', '')}:{name}"
-    create_kwargs: dict = {"name": name, "handle_exceptions": False}
-    if _CREATE_SUPPORTS_CONTEXT:
-        create_kwargs["context"] = client
-    task = background_tasks.create(
-        _run_poll(awaitable, name=name, client=client), **create_kwargs
+    task = create_client_task(
+        _run_poll(awaitable, name=name, client=client), name=name, client=client
     )
     _POLL_TASKS[key] = task
 

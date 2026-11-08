@@ -1,8 +1,14 @@
 """组合任务失败项重试的状态机与结果回写测试。"""
 
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 
-from tg_signer.webui import combo
+from tg_signer.webui import combo, task_history
+from tg_signer.webui.common import state
 
 SUBS = [
     {"type": "签到", "task": "A"},
@@ -156,3 +162,453 @@ def test_retry_state_registry_reports_queue_and_running():
         combo._retry_jobs[rid]["units"][(LABEL_A, "alice")]["state"] = "成功"
     assert combo.combo_retry_unit_state(rid, LABEL_A, "alice") == ""
     assert combo.combo_retry_active_count(rid) == 1
+
+
+def test_card_status_shows_retrying_instead_of_failed(tmp_path):
+    """失败项重试期间，组合任务列表卡片的状态应显示「重试中」而不是「失败」。"""
+
+    class _Runner:
+        runs: dict = {}
+
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    view.runner = _Runner()
+    rec = {"id": "rid-2", "status": "失败"}
+    assert view._record_status(rec) == "失败"
+    before = view._hist_signature([rec])
+
+    with combo._retry_lock:
+        combo._retry_jobs["rid-2"] = {
+            "units": {
+                (LABEL_A, "alice"): {
+                    "state": combo.COMBO_RETRY_QUEUED,
+                    "account": "alice",
+                }
+            },
+            "pending": [],
+            "spawned": {},
+            "thread": None,
+            "client": None,
+        }
+    assert view._record_status(rec) == "重试中"
+    assert view.STATUS_COLOR["重试中"] == "info"
+    # 签名要随之变化，页面轮询才会重绘卡片
+    assert view._hist_signature([rec]) != before
+
+    # 重试全部成功后记录被校正为已完成，卡片状态随记录走
+    rec["status"] = "已完成"
+    assert view._record_status(rec) == "已完成"
+
+
+# ---- 子任务粒度标色 ----
+
+
+def _unit_run(status: str, waiting=None, pending=None, accounts=None) -> dict:
+    label = "签到 (run-once) · A"
+    return {
+        "record": {"id": "rid-color", "status": status},
+        "details": [],
+        "waiting": list(waiting or []),
+        "pending": list(pending or []),
+        "sub_account_sets": {label: accounts or ["alice", "bob", "carol", "dave"]},
+        "combo_subs": [{"type": "签到 (run-once)", "task": "A"}],
+    }
+
+
+def test_unit_colors_distinguish_running_queued_and_not_started(tmp_path):
+    """运行中/排队中/未开始三态各自取不同颜色，不都落到灰色。"""
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    label = "签到 (run-once) · A"
+    run = _unit_run("运行中", waiting=["bob"], pending=["carol"])
+    run["details"] = [_detail(label, "alice", "进行中")]
+
+    assert view._acc_sub_status(run, "alice", label) == "进行中"
+    assert view._acc_sub_status(run, "bob", label) == "排队中"
+    assert view._acc_sub_status(run, "carol", label) == "排队中"
+    assert view._acc_sub_status(run, "dave", label) == "未开始"
+
+    colors = view.UNIT_STATUS_COLOR
+    assert colors["进行中"] == "info"
+    assert colors["排队中"] == "warning"
+    assert colors["未开始"] == "grey-6"
+    assert colors["成功"] == "positive"
+    assert colors["失败"] == "negative"
+    # 三态颜色互不相同，且都不同于灰色兜底
+    assert len({colors["进行中"], colors["排队中"], colors["未开始"]}) == 3
+
+
+def test_subtask_status_keeps_per_subtask_colors(tmp_path):
+    """记录级「失败」不覆盖各子任务：成功的仍为成功，排队的仍为排队中。"""
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    ok_label = "签到 (run-once) · OK"
+    bad_label = "签到 (run-once) · BAD"
+    q_label = "签到 (run-once) · QUEUED"
+    run = {
+        "record": {"id": "rid-color-2", "status": "失败"},
+        "details": [
+            _detail(ok_label, "alice", "成功"),
+            _detail(ok_label, "bob", "成功"),
+            _detail(bad_label, "alice", "成功"),
+            _detail(bad_label, "bob", "失败"),
+        ],
+        "waiting": ["carol"],
+        "pending": [],
+        "sub_account_sets": {
+            ok_label: ["alice", "bob"],
+            bad_label: ["alice", "bob"],
+            q_label: ["carol"],
+        },
+        "combo_subs": [
+            {"type": "签到 (run-once)", "task": "OK"},
+            {"type": "签到 (run-once)", "task": "BAD"},
+            {"type": "签到 (run-once)", "task": "QUEUED"},
+        ],
+    }
+    subs = run["combo_subs"]
+    assert view._sub_run_status(subs[0], run) == "成功"
+    assert view._sub_run_status(subs[1], run) == "失败"
+    assert view._sub_run_status(subs[2], run) == "排队中"
+    # 记录汇总仍是失败，但汇总只影响卡片头部/整体进度条
+    assert run["record"]["status"] == "失败"
+    summary = view._progress_summary(run, subs)
+    assert summary["counts"]["成功"] == 3
+    assert summary["counts"]["失败"] == 1
+    assert summary["counts"]["排队中"] == 1
+
+
+# ---- 两轮「重试全部失败项」端到端 ----
+
+
+def _make_retry_workspace(tmp_path, monkeypatch, subs, details, record):
+    monkeypatch.setattr(state, "workdir", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    for acc in ("alice", "bob"):
+        Path(tmp_path / f"{acc}.session").write_text("dummy", encoding="utf-8")
+    task_history.save_task_history([record])
+    task_history.flush_task_history()
+    combo.save_combo_progress(
+        {
+            record["id"]: {
+                "id": record["id"],
+                "record": dict(record),
+                "details": [dict(d) for d in details],
+                "combo_subs": [dict(s) for s in subs],
+                "logs": [],
+            }
+        },
+        tmp_path,
+    )
+    return SimpleNamespace(workdir=tmp_path)
+
+
+def _current_record(record_id):
+    return next(
+        r for r in task_history.load_task_history() if str(r.get("id")) == record_id
+    )
+
+
+def _wait_retry_idle(record_id, timeout=5.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with combo._retry_lock:
+            if record_id not in combo._retry_jobs:
+                return
+        time.sleep(0.02)
+    raise AssertionError("重试后台线程未在超时内结束")
+
+
+def _button_state(record_id, details, subs):
+    """复刻进度页按钮：有重试中 → 禁用；有失败项 → 可用并显示新计数。"""
+    active = combo.combo_retry_active_count(record_id)
+    failed = combo.combo_failed_units(details, subs)
+    if active:
+        return {"enabled": False, "label": f"重试全部失败项（{active}）"}
+    if failed:
+        return {"enabled": True, "label": f"重试全部失败项（{len(failed)}）"}
+    return {"enabled": False, "label": ""}
+
+
+def test_two_round_retry_button_count_and_no_new_record(tmp_path, monkeypatch):
+    """两轮重试：计数随新失败数更新、重试中禁用、成功后不再新增记录。"""
+    subs = [
+        {"type": "签到 (run-once)", "task": "A"},
+        {"type": "签到 (run-once)", "task": "B"},
+    ]
+    label_a, label_b = "签到 (run-once) · A", "签到 (run-once) · B"
+    rid = "rid-two-round"
+    details = [
+        _detail(label_a, "alice", "失败", "首次失败"),
+        _detail(label_b, "alice", "失败", "首次失败"),
+        _detail(label_a, "bob", "成功"),
+        _detail(label_b, "bob", "成功"),
+    ]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "两轮重试",
+        "accounts": "alice, bob",
+        "status": "失败",
+        "result": "2 个失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+
+    gate = threading.Event()
+    calls: list[list[tuple[str, str]]] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        keys = [key for items in groups.values() for key, _ in items]
+        calls.append(keys)
+        if len(calls) == 1:
+            gate.wait(timeout=3.0)
+            return {
+                key: (
+                    ("成功", "重试成功")
+                    if key[0] == label_a
+                    else ("失败", "重试失败：超时")
+                )
+                for key in keys
+            }
+        if len(calls) == 2:
+            return dict.fromkeys(keys, ("失败", "重试再次失败：超时"))
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+
+    run = {"record": record, "details": record["details"]}
+    units = combo.combo_failed_units(record["details"], subs)
+    assert units == [(label_a, "alice"), (label_b, "alice")]
+
+    # 第 1 轮：2 个失败项入队；执行期间按钮禁用，重复点击不重复排队
+    count = combo.request_combo_retry(view, run, subs, units)
+    assert count == 2
+    assert combo.combo_retry_active_count(rid) == 2
+    assert combo.request_combo_retry(view, run, subs, units) == 0
+    with combo._retry_lock:
+        queued_keys = set(combo._retry_jobs[rid]["units"])
+    # 重复点击没有把同一批失败项再排一遍
+    assert queued_keys == {(label_a, "alice"), (label_b, "alice")}
+    gate.set()
+    _wait_retry_idle(rid)
+
+    # 第 1 轮结束：A 成功、B 失败；按钮重新可用且计数为新的失败数 1
+    rec1 = _current_record(rid)
+    rows1 = {(d["chat"], d["account"]): d["status"] for d in rec1["details"]}
+    assert rows1[(label_a, "alice")] == "成功"
+    assert rows1[(label_b, "alice")] == "失败"
+    assert rec1["status"] == "失败"
+    assert len(task_history.load_task_history()) == 1
+    failed1 = combo.combo_failed_units(rec1["details"], subs)
+    assert failed1 == [(label_b, "alice")]
+    assert _button_state(rid, rec1["details"], subs) == {
+        "enabled": True,
+        "label": "重试全部失败项（1）",
+    }
+
+    # 第 2 轮：B 再次失败；按钮仍可点，计数仍为 1（不是累计 2）
+    run2 = {"record": rec1, "details": rec1["details"]}
+    assert combo.request_combo_retry(view, run2, subs, failed1) == 1
+    assert combo.combo_retry_active_count(rid) == 1
+    _wait_retry_idle(rid)
+    rec2 = _current_record(rid)
+    assert rec2["status"] == "失败"
+    assert len(task_history.load_task_history()) == 1
+    failed2 = combo.combo_failed_units(rec2["details"], subs)
+    assert failed2 == [(label_b, "alice")]
+    assert _button_state(rid, rec2["details"], subs) == {
+        "enabled": True,
+        "label": "重试全部失败项（1）",
+    }
+
+    # 第 3 轮：B 成功；记录就地校正为已完成，按钮消失，仍只有 1 条记录
+    run3 = {"record": rec2, "details": rec2["details"]}
+    assert combo.request_combo_retry(view, run3, subs, failed2) == 1
+    _wait_retry_idle(rid)
+    rec3 = _current_record(rid)
+    assert rec3["status"] == "已完成"
+    assert "失败项重试后全部成功" in rec3["result"]
+    assert all(d["status"] == "成功" for d in rec3["details"])
+    assert combo.combo_failed_units(rec3["details"], subs) == []
+    assert _button_state(rid, rec3["details"], subs) == {"enabled": False, "label": ""}
+    history = task_history.load_task_history()
+    assert len(history) == 1
+    assert history[0]["id"] == rid
+
+    # 进度快照同步回写，且没有新增快照条目
+    snap_store = combo.load_combo_progress(tmp_path)
+    assert list(snap_store) == [rid]
+    snap_rows = {
+        (d["chat"], d["account"]): d["status"] for d in snap_store[rid]["details"]
+    }
+    assert all(status == "成功" for status in snap_rows.values())
+    assert combo._retry_jobs == {}
+
+
+# ---- 重试异常路径 ----
+
+
+def _capture_notify(monkeypatch):
+    messages: list[tuple[str, str]] = []
+
+    def fake_notify(client, message, type_="info"):
+        messages.append((message, type_))
+
+    monkeypatch.setattr(combo, "_safe_notify", fake_notify)
+    return messages
+
+
+def test_thread_start_failure_clears_retry_registry(tmp_path, monkeypatch):
+    """线程起不来时不能留下 QUEUED 单元，否则按钮永久停在「重试进行中」。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-start-fail"
+    details = [_detail(label, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "线程启动失败",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    messages = _capture_notify(monkeypatch)
+
+    class _BoomThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start thread")
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(combo, "threading", SimpleNamespace(Thread=_BoomThread))
+
+    units = combo.combo_failed_units(record["details"], subs)
+    run = {"record": record, "details": record["details"]}
+    assert combo.request_combo_retry(view, run, subs, units) == 0
+    assert combo._retry_jobs == {}
+    assert combo.combo_retry_active_count(rid) == 0
+    # 失败明细保持原样，按钮下次渲染仍可用并显示同一个失败数
+    rec = _current_record(rid)
+    assert rec["details"][0]["status"] == "失败"
+    assert messages and "无法启动重试线程" in messages[-1][0]
+
+
+def test_retry_wait_for_run_times_out_and_releases_units(tmp_path, monkeypatch):
+    """原组合任务一直不结束：超时后清空在途单元并写回失败原因。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-wait-timeout"
+    details = [_detail(label, "alice", "失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "等待超时",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    messages = _capture_notify(monkeypatch)
+    monkeypatch.setattr(combo, "_combo_run_active", lambda _rid: True)
+    monkeypatch.setattr(combo, "_RETRY_WAIT_RUN_TIMEOUT", 0)
+
+    with combo._retry_lock:
+        combo._retry_jobs[rid] = {
+            "record_id": rid,
+            "task_name": "等待超时",
+            "units": {(label, "alice"): {"state": combo.COMBO_RETRY_QUEUED}},
+            "spawned": {(label, "alice"): {"label": label}},
+            "pending": [(label, "alice")],
+            "thread": None,
+            "client": None,
+        }
+
+    combo._retry_worker(rid)
+
+    assert combo._retry_jobs == {}
+    assert combo.combo_retry_active_count(rid) == 0
+    rec = _current_record(rid)
+    row = next(d for d in rec["details"] if d["account"] == "alice")
+    assert row["status"] == "失败"
+    assert "等待原任务结束超时" in row["note"]
+    assert messages and "重试未执行" in messages[-1][0]
+
+
+def test_retry_batch_timeout_marks_account_units_failed(tmp_path, monkeypatch):
+    """账号线程超时：终止子进程路径被调用，该账号所有单元按失败返回。"""
+    label = "签到 (run-once) · A"
+    key = (label, "alice")
+    gate = threading.Event()
+    calls: list = []
+
+    def fake_account_retry(record_id, task_name, account, items, procs=None):
+        calls.append(account)
+        gate.wait(timeout=5.0)
+        return {k: ("成功", "不应生效") for k, _ in items}
+
+    monkeypatch.setattr(combo, "_run_account_retry", fake_account_retry)
+    monkeypatch.setattr(combo, "_RETRY_ACCOUNT_TIMEOUT", 0.05)
+    monkeypatch.setattr(combo, "_RETRY_KILL_GRACE_SEC", 0.05)
+    terminate_calls: list = []
+    monkeypatch.setattr(combo, "_terminate_retry_proc", terminate_calls.append)
+
+    groups = {"alice": [(key, {"label": label})]}
+    try:
+        results = combo._run_retry_batch("rid-batch-timeout", "任务", groups)
+    finally:
+        gate.set()
+
+    assert calls == ["alice"]
+    assert terminate_calls == [None]
+    assert results[key][0] == "失败"
+    assert "重试执行超时" in results[key][1]
+
+
+def test_missing_session_reports_account_and_file(tmp_path, monkeypatch):
+    """缺会话文件时，提示必须点名账号与期望的文件路径。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-missing-session"
+    details = [_detail(label, "alice", "失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "缺会话",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    (tmp_path / "alice.session").unlink()
+    messages = _capture_notify(monkeypatch)
+
+    units = combo.combo_failed_units(record["details"], subs)
+    run = {"record": record, "details": record["details"]}
+    assert combo.request_combo_retry(view, run, subs, units) == 0
+    assert combo._retry_jobs == {}
+    assert messages and "账号 alice" in messages[-1][0]
+    assert "alice.session" in messages[-1][0]
+
+
+def test_missing_giveaway_config_reports_task_and_file(tmp_path, monkeypatch):
+    """缺抽奖任务配置时，提示必须点名任务名与配置文件。"""
+    subs = [{"type": "自动抽奖 (giveaway run)", "task": "G1"}]
+    label = "自动抽奖 (giveaway run) · G1"
+    rid = "rid-missing-giveaway"
+    details = [_detail(label, "alice", "失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "缺抽奖配置",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    messages = _capture_notify(monkeypatch)
+
+    units = combo.combo_failed_units(record["details"], subs)
+    run = {"record": record, "details": record["details"]}
+    assert combo.request_combo_retry(view, run, subs, units) == 0
+    assert combo._retry_jobs == {}
+    assert messages and "G1" in messages[-1][0]
+    assert "giveaway_tasks.json" in messages[-1][0]

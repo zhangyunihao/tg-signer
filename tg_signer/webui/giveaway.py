@@ -302,7 +302,9 @@ def speak_retry_log_key(alert: dict) -> str:
     return _alert_key(alert, SPEAK_ALERT_KEY)
 
 
-def load_speak_retry_logs(workdir) -> Dict[str, List[str]]:
+def load_speak_retry_logs(
+    workdir,
+) -> Dict[str, List[str]]:  # tgs-io-allow: 失败重试记录为小 JSON，仅失败时读写
     global _SPEAK_RETRY_LOGS_CACHE
     path = Path(workdir) / SPEAK_RETRY_LOGS_FILE
     try:
@@ -334,7 +336,9 @@ def load_speak_retry_logs(workdir) -> Dict[str, List[str]]:
     return {k: list(v) for k, v in logs.items()}
 
 
-def _save_speak_retry_logs(workdir, logs: Dict[str, List[str]]) -> None:
+def _save_speak_retry_logs(
+    workdir, logs: Dict[str, List[str]]
+) -> None:  # tgs-io-allow: 失败重试记录为小 JSON，仅失败时读写
     global _SPEAK_RETRY_LOGS_CACHE
     path = Path(workdir) / SPEAK_RETRY_LOGS_FILE
     try:
@@ -1245,7 +1249,9 @@ def _store_path(workdir) -> Path:
     return Path(workdir) / _TASKS_FILE
 
 
-def load_task_store(workdir) -> dict:
+def load_task_store(
+    workdir,
+) -> dict:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     """读取持久化任务配置：{"seq": N, "tasks": {id: cfg}}，并补齐缺失字段"""
     path = _store_path(workdir)
     if not path.is_file():
@@ -1270,7 +1276,9 @@ def load_task_store(workdir) -> dict:
     return data
 
 
-def save_task_store(workdir, store: dict, removed=None) -> None:
+def save_task_store(
+    workdir, store: dict, removed=None
+) -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     """保存任务配置：文件锁内「读 → 合并 → 写」。
 
     每个页面（桌面/手机）与每个 WebUI 实例各持一份内存快照，若直接整文件覆盖，
@@ -1296,7 +1304,9 @@ def save_task_store(workdir, store: dict, removed=None) -> None:
     store["seq"] = seq
 
 
-def add_task_to_store(workdir, cfg: dict) -> str:
+def add_task_to_store(
+    workdir, cfg: dict
+) -> str:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     """文件锁内按磁盘序号分配任务编号并写入配置，返回编号。
 
     编号必须取磁盘最新值：两个页面/实例同时创建时若各自用内存里的序号，
@@ -1440,7 +1450,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         # 监控对象只展示标题，不附带会话 id，避免移动端卡片被长 id 挤占
         return title or str(cid)
 
-    def make_log(name: str) -> Callable[[str], None]:
+    def make_log(
+        name: str,
+    ) -> Callable[[str], None]:  # tgs-io-allow: 单行追加任务日志，耗时 <1ms
         log_file = Path(workdir) / "logs" / "giveaway.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1654,11 +1666,11 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         add_dlg_submit.text = "保存修改" if edit else "确定添加"
         add_dlg_submit.update()
 
-    def open_add_dialog() -> None:
+    def open_add_dialog() -> None:  # tgs-io-allow: 对话框打开时一次性读取
         _set_dialog_mode(None)
         add_dlg.open()
 
-    def duplicate_task(name: str) -> None:
+    def duplicate_task(name: str) -> None:  # tgs-io-allow: 用户复制任务时一次性读取
         cfg = tasks.get(name)
         if cfg is None:
             return
@@ -1667,7 +1679,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         ui.notify("已复制任务参数，可修改后点击「确定添加」", type="positive")
         add_dlg.open()
 
-    def edit_task(name: str) -> None:
+    def edit_task(name: str) -> None:  # tgs-io-allow: 用户编辑任务时一次性读取
         """编辑已有任务：回填参数到弹窗，保存时覆盖原任务（不新建、不自动启动）。"""
         cfg = tasks.get(name)
         if cfg is None:
@@ -2562,7 +2574,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
     )
 
     # —— 清除所有已参与抽奖记录 ——
-    def open_clear_records_dlg() -> None:
+    def open_clear_records_dlg() -> None:  # tgs-io-allow: 对话框打开时一次性读取
         if any(task_running(n) for n in tasks):
             ui.notify("有任务正在运行，请先停止再清除参与记录", type="warning")
             return
@@ -2630,7 +2642,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         copy_text_to_clipboard("\n".join(log_buf))
         ui.notify(f"已复制 {len(log_buf)} 行日志", type="positive")
 
-    def copy_debug_log() -> None:
+    def copy_debug_log() -> None:  # tgs-io-allow: 用户点击复制调试日志时一次性读取
         """复制调试日志：环境信息 + 任务配置/状态 + 任务历史 + giveaway.log 尾部。
 
         手机端报错后一键复制，粘贴到电脑即可拿到定位/复现所需的全部上下文。
@@ -2789,7 +2801,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         detail_total_label = ui.label("").classes("text-sm text-gray-700")
         detail_list = ui.column().classes("w-full gap-1")
 
-    def open_detail(name: str) -> None:
+    def open_detail(name: str) -> None:  # tgs-io-allow: 对话框打开时一次性读取
         by_acct = joined_by_account(name)
         by_acct_chat = joined_by_account_chat(name)
         total = joined_count(name)
@@ -2858,7 +2870,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 max=1000,
                 format="%d",
             ).classes("w-44")
-        with ui.row().classes("items-end w-full gap-3 flex-wrap"):
+        with ui.row().classes("items-end w-full gap-2 no-wrap"):
             account_select = (
                 ui.select(
                     label="选择账号（可多选）",
@@ -2866,13 +2878,13 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                     multiple=True,
                     clearable=True,
                 )
-                .classes("min-w-[260px]")
+                .classes("flex-grow min-w-0")
                 .props("use-chips")
             )
             attach_select_all(account_select)
-            ui.button("刷新账号/频道", on_click=lambda: refresh_options()).props(
-                "outline"
-            )
+            ui.button(icon="refresh", on_click=lambda: refresh_options()).props(
+                "flat round"
+            ).tooltip("刷新账号/频道")
 
             async def update_chats_from_tg() -> None:
                 accounts = list(account_select.value or [])
@@ -2899,56 +2911,54 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 finally:
                     update_btn.enable()
 
-            update_btn = ui.button("从TG更新频道", on_click=update_chats_from_tg).props(
-                "outline"
+            update_btn = (
+                ui.button(icon="sync", on_click=update_chats_from_tg)
+                .props("flat round")
+                .tooltip("从TG更新频道")
             )
 
-        with ui.row().classes("items-end w-full gap-3 flex-wrap") as channel_pick_row:
-            channel_select = (
-                ui.select(
-                    label="选择监控频道/群组（可混选，输入关键字过滤）",
-                    options={},
-                    multiple=True,
+        with ui.column().classes("w-full gap-2") as channel_pick_row:
+            with ui.row().classes("items-end w-full gap-2 no-wrap"):
+                channel_select = (
+                    ui.select(
+                        label="监控频道/群组（可混选、可搜索）",
+                        options={},
+                        multiple=True,
+                    )
+                    .classes("flex-grow min-w-0")
+                    .props("use-chips use-input options-dense")
                 )
-                .classes("min-w-[320px] flex-grow")
-                .props("use-chips use-input options-dense")
-            )
-            channel_type_toggle = ui.toggle(
-                {"all": "全部", "channel": "仅频道", "group": "仅群组"},
-                value="all",
-                on_change=lambda _: apply_channel_filter(),
-            ).props("dense")
+                channel_type_toggle = ui.toggle(
+                    {"all": "全部", "channel": "仅频道", "group": "仅群组"},
+                    value="all",
+                    on_change=lambda _: apply_channel_filter(),
+                ).props("dense")
             manual_chats_input = ui.input(
                 label="手动添加频道（逗号分隔 chat_id 或 @username）",
                 placeholder="-1001234567890, @somechannel",
-            ).classes("min-w-[300px] flex-grow")
+            ).classes("w-full")
 
-        with ui.row().classes("items-end w-full gap-3 flex-wrap"):
-            keywords_input = ui.input(
-                label="消息关键词（逗号分隔，留空=含 bot 链接就参与）",
-                value="，".join(DEFAULT_KEYWORDS),
-            ).classes("min-w-[280px] flex-grow")
+        keywords_input = ui.input(
+            label="消息关键词（逗号分隔，留空=含 bot 链接就参与）",
+            value="，".join(DEFAULT_KEYWORDS),
+        ).classes("w-full")
+        # 核心参与选项按 2×2 排布：移动端不再每个开关独占一行，
+        # 首屏高度从溢出 378px 收敛到可视区内
+        with ui.grid(columns=2).classes(
+            "tgs-form-grid w-full gap-x-3 gap-y-1 items-center"
+        ):
             max_joins_input = ui.number(
                 label="参与条数上限（留空=不限）",
                 value=None,
                 min=0,
                 max=10000,
                 format="%d",
-            ).classes("w-56")
-            auto_scan_switch = ui.switch("启动时自动扫描一轮", value=True).classes(
-                "pt-6"
-            )
-            auto_join_switch = ui.switch(
-                "自动加入抽奖要求的频道/群组", value=True
-            ).classes("pt-6")
+            ).classes("w-full")
+            auto_scan_switch = ui.switch("启动时自动扫描一轮", value=True)
+            auto_join_switch = ui.switch("自动加入抽奖要求的频道/群组", value=True)
             ignore_hist_switch = ui.switch(
                 "允许重复参与（忽略历史成功记录）", value=True
-            ).classes("pt-6")
-            rescue_switch = ui.switch(
-                "启用历史补漏扫描",
-                value=False,
-                on_change=lambda: _apply_rescue_visibility(),
-            ).classes("pt-6")
+            )
 
         def _range_inputs(
             title: str,
@@ -2980,6 +2990,11 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         with ui.expansion("高级参数（延迟、补漏与限流）", icon="shield").classes(
             "w-full"
         ) as rate_limit_expansion:
+            rescue_switch = ui.switch(
+                "启用历史补漏扫描",
+                value=False,
+                on_change=lambda: _apply_rescue_visibility(),
+            )
             with ui.row().classes("items-end w-full gap-3 flex-wrap") as delay_row:
                 delay_min_input, delay_max_input = _range_inputs(
                     "参与前随机延迟（秒）", low=3, high=10, max_value=600
@@ -3122,10 +3137,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         _apply_rescue_visibility()
         _apply_source_visibility()
 
-        ui.label("参与需账号已加入频道；自动加入为激进模式，可能误加。").classes(
-            "text-xs text-amber-600"
-        )
         with ui.expansion("参与规则与风险", icon="help_outline").classes("w-full"):
+            ui.label("⚠ 参与需账号已加入频道；自动加入为激进模式，可能误加。").classes(
+                "text-xs text-amber-600"
+            )
             ui.label(
                 "参与 = 以账号身份向抽奖机器人发送 /start（等同手动点开链接）；"
                 "机器人若弹出「确认参与」类按钮会自动点击；开启自动加入后，机器人"

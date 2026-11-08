@@ -35,7 +35,9 @@ def _task_history_path() -> Path:
     return get_workdir(state.workdir) / TASK_HISTORY_FILE
 
 
-def _task_history_fingerprint(path: Path) -> Optional[tuple[int, int]]:
+def _task_history_fingerprint(
+    path: Path,
+) -> Optional[tuple[int, int]]:  # tgs-io-allow: 任务历史有指纹缓存，仅变化时读取
     try:
         st = path.stat()
     except OSError:
@@ -43,7 +45,9 @@ def _task_history_fingerprint(path: Path) -> Optional[tuple[int, int]]:
     return (st.st_mtime_ns, st.st_size)
 
 
-def _read_task_history(path: Path) -> list[dict]:
+def _read_task_history(
+    path: Path,
+) -> list[dict]:  # tgs-io-allow: 任务历史有指纹缓存，仅变化时读取
     if not path.is_file():
         return []
     try:
@@ -218,7 +222,9 @@ def _task_accounts_path() -> Path:
     return get_workdir(state.workdir) / TASK_ACCOUNTS_FILE
 
 
-def load_task_accounts() -> dict[str, list[str]]:
+def load_task_accounts() -> dict[
+    str, list[str]
+]:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     path = _task_accounts_path()
     if not path.is_file():
         return {}
@@ -230,7 +236,9 @@ def load_task_accounts() -> dict[str, list[str]]:
         return {}
 
 
-def save_task_binding(task_type: str, task_name: str, accounts: list[str]) -> None:
+def save_task_binding(
+    task_type: str, task_name: str, accounts: list[str]
+) -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     if not task_type or not task_name or not accounts:
         return
     path = _task_accounts_path()

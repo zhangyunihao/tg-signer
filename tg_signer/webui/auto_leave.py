@@ -23,13 +23,7 @@ from pyrogram.errors import FloodWait, RPCError
 from tg_signer.core import get_client, safe_disconnect, timeout_aiter
 from tg_signer.giveaway_state import record_account_limit
 from tg_signer.utils import atomic_write_json
-from tg_signer.webui import account_queue
-from tg_signer.webui.activity import (
-    create_poll_task,
-    is_client_alive,
-    poll_delay,
-    should_poll,
-)
+from tg_signer.webui import file_snapshot, task_service
 from tg_signer.webui.channel_stats import refresh_stats_for_accounts
 from tg_signer.webui.common import (
     add_dialog_close_button,
@@ -156,7 +150,11 @@ def _config_path(workdir) -> Path:
     return Path(workdir) / CONFIG_NAME
 
 
-def load_config(workdir) -> Dict:
+def load_config(
+    workdir,
+) -> (
+    Dict
+):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
     """读取自动退群配置，文件缺失或损坏时返回默认值"""
     defaults = {
         "session_dir": ".",
@@ -178,7 +176,11 @@ def load_config(workdir) -> Dict:
     return defaults
 
 
-def save_config(workdir, cfg: Dict) -> None:
+def save_config(
+    workdir, cfg: Dict
+) -> (
+    None
+):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
     try:
         atomic_write_json(_config_path(workdir), cfg)
     except Exception:
@@ -216,7 +218,11 @@ def _scan_types_of(obj: Dict) -> str:
     return "both" if obj.get("include_groups") else "channel"
 
 
-def load_leave_tasks(workdir) -> List[Dict] | None:
+def load_leave_tasks(
+    workdir,
+) -> (
+    List[Dict] | None
+):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
     """读取退频道任务列表；缺失时尝试从旧版单配置迁移出一条默认任务。
 
     文件不存在 → 走旧版迁移（正常路径）；存在但不可读/解析失败 → 返回 None，
@@ -254,24 +260,22 @@ def load_leave_tasks(workdir) -> List[Dict] | None:
     return []
 
 
-def save_leave_tasks(workdir, tasks: List[Dict]) -> None:
+def save_leave_tasks(
+    workdir, tasks: List[Dict]
+) -> (
+    None
+):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
     try:
         atomic_write_json(_tasks_path(workdir), tasks)
     except Exception:
         logger.debug("保存退频道任务列表失败", exc_info=True)
+    # 本地写入后立即广播，界面靠订阅刷新，不再每 3 秒 stat + 读盘
+    file_snapshot.set("leave_tasks", tasks)
 
 
 # 频道/群组已满时自动创建的退频道任务：阈值 1 天、仅扫频道、未命中保护字自动退出
 CHANNELS_FULL_DAYS = 1
 _AUTO_TASK_ACTIVE_STATUSES = ("待执行", "排队等待账号空闲", "扫描中", "退出中")
-
-
-def tasks_mtime_ns(workdir) -> int:
-    """任务文件修改时间，供界面轮询外部（自动触发）任务的变化。"""
-    try:
-        return _tasks_path(workdir).stat().st_mtime_ns
-    except OSError:
-        return 0
 
 
 def _patch_leave_task(workdir, task_id: str, **fields) -> Dict | None:
@@ -345,10 +349,13 @@ async def run_auto_leave_task(
         if not queued:
             log_fn(f"账号仍被抽奖任务占用，排队等待空闲后执行退频道（{task_id}）")
             queued = True
-        if _patch_leave_task(workdir, task_id, status="排队等待账号空闲") is None:
+        patched = await asyncio.to_thread(
+            _patch_leave_task, workdir, task_id, status="排队等待账号空闲"
+        )
+        if patched is None:
             return
         await asyncio.sleep(5)
-    task = _patch_leave_task(workdir, task_id)
+    task = await asyncio.to_thread(_patch_leave_task, workdir, task_id)
     if task is None:
         return
     days = _to_days(task.get("days"), CHANNELS_FULL_DAYS)
@@ -360,7 +367,8 @@ async def run_auto_leave_task(
     auto_left = 0
     rows: List[Dict] = []
     status = ""
-    task = _patch_leave_task(
+    task = await asyncio.to_thread(
+        _patch_leave_task,
         workdir,
         task_id,
         status="扫描中",
@@ -370,7 +378,7 @@ async def run_auto_leave_task(
     if task is None:
         return
     task_name = str(task.get("name") or task_id)
-    skip_keywords = load_skip_keywords(workdir)
+    skip_keywords = await asyncio.to_thread(load_skip_keywords, workdir)
     log_fn(
         f"[{task_name}] 启动：{', '.join(task.get('accounts') or [])}，"
         f"阈值 {_fmt_days(days)} 天"
@@ -395,7 +403,13 @@ async def run_auto_leave_task(
             auto_rows = [r for r in found if not _kw_hit(task, r["title"])]
             kept = [r for r in found if _kw_hit(task, r["title"])]
             if auto_rows:
-                _patch_leave_task(workdir, task_id, status="退出中", rows=rows + kept)
+                await asyncio.to_thread(
+                    _patch_leave_task,
+                    workdir,
+                    task_id,
+                    status="退出中",
+                    rows=rows + kept,
+                )
                 done = await _leave_rows(
                     account,
                     path,
@@ -421,7 +435,8 @@ async def run_auto_leave_task(
         logger.debug("自动退频道任务运行异常", exc_info=True)
     finally:
         _ACTIVE_STOPS.pop(stop_key, None)
-        _patch_leave_task(
+        await asyncio.to_thread(
+            _patch_leave_task,
             workdir,
             task_id,
             status=status,
@@ -650,6 +665,13 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
     # 读取失败（None）与「没有任务」（[]）要区分：前者在列表位置提示并给重试
     load_failed = tasks is None
     tasks = tasks or []
+    # 页面构建时读一次作为首份快照；之后外部变化由后台线程 stat 后订阅通知
+    file_snapshot.register(
+        "leave_tasks",
+        _tasks_path(workdir),
+        lambda: load_leave_tasks(workdir),
+        initial=tasks,
+    )
     if tasks:
         save_leave_tasks(workdir, tasks)  # 旧配置迁移后立即落盘
 
@@ -717,8 +739,8 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             return
         # 全局设置「账号被占用时直接报错」：账号与运行中任务重叠则拒绝启动
         try:
-            account_queue.ensure_available(workdir, accounts)
-        except account_queue.AccountBusyError as exc:
+            task_service.TaskService.ensure_available(workdir, accounts)
+        except task_service.AccountBusyError as exc:
             ui.notify(str(exc), type="warning")
             return
         st["running"] = True
@@ -768,8 +790,12 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             )
         state_lock = asyncio.Lock()
         # 跨任务账号排队：同一账号被其它任务占用时等待，状态显示「排队中」
-        queue_id = f"auto_leave|{task_id}|{id(st)}"
-        max_entries = account_queue.queue_cap(workdir)
+        lease = task_service.TaskService.session(
+            f"auto_leave|{task_id}|{id(st)}",
+            str(task.get("name") or task_id),
+            task_service.TaskService.TASK_LEAVE,
+            workdir,
+        )
 
         async def run_account(account: str) -> None:
             if st["stop"]:
@@ -782,12 +808,8 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                 if st["stop"]:
                     log(f"[{task['name']}] 已停止，跳过账号 {account}")
                     return
-                ok = await account_queue.acquire_wait(
-                    queue_id,
-                    str(task.get("name") or task_id),
-                    "批量退频道",
+                ok = await lease.wait(
                     account,
-                    max_entries=max_entries,
                     should_stop=lambda: bool(st["stop"]),
                     on_wait=lambda text: (
                         log(f"[{account}] {text}，等待账号空闲后扫描"),
@@ -852,7 +874,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                 render_list()
             finally:
                 if acquired:
-                    account_queue.release(queue_id, [account])
+                    lease.release([account])
                 if sem is not None:
                     sem.release()
 
@@ -969,7 +991,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             if done_keys:
                 _fire_refresh_stats(workdir, session_dir, leaving_accounts)
 
-    def delete_task(task_id: str) -> None:
+    def delete_task(task_id: str) -> None:  # tgs-io-allow: 对话框/用户操作时一次性读取
         task = find_task(task_id)
         st = task_states.get(task_id)
         if not task:
@@ -997,7 +1019,9 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         log(f"已删除任务 #{seq}")
         render_list()
 
-    def open_create_dialog(prefill: Dict | None = None) -> None:
+    def open_create_dialog(
+        prefill: Dict | None = None,
+    ) -> None:  # tgs-io-allow: 对话框打开时一次性读取
         prefill = prefill or {}
         names = list_session_names(session_dir, workdir)
         # 填充页面级持久新建/复制弹窗（不在事件槽位里动态创建弹窗）
@@ -1234,7 +1258,9 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                 "text-xs text-gray-500"
             )
 
-    def open_detail_dialog(task_id: str) -> None:
+    def open_detail_dialog(
+        task_id: str,
+    ) -> None:  # tgs-io-allow: 对话框打开时一次性读取
         task = find_task(task_id)
         if not task:
             return
@@ -1709,13 +1735,11 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
     def refresh() -> None:
         render_list()
 
-    # 轮询任务文件：抽奖任务因频道已满在后台自动创建/推进的任务也要显示在本页
-    last_mtime = {"v": tasks_mtime_ns(workdir)}
-
-    def _sync_from_disk() -> None:
-        disk = load_leave_tasks(workdir)
-        if disk is None:
-            # 读盘失败时保留当前内存列表，等下一轮轮询再试
+    # 订阅任务文件快照：抽奖任务因频道已满在后台自动创建/推进的任务也要显示在本页
+    def _sync_from_snapshot() -> None:
+        disk = file_snapshot.get("leave_tasks")
+        if disk is None or disk is tasks:
+            # 尚未加载/读取失败/本页自己写入时，保留当前内存列表
             return
         known = {t["id"]: t for t in tasks}
         changed = False
@@ -1744,30 +1768,10 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         if changed:
             render_list()
 
-    poll_client = ui.context.client
-
-    async def _poll_external_tasks() -> None:
-        failures = 0
-        while True:
-            await asyncio.sleep(poll_delay(3.0, failures))
-            # 仅在会话被删除时退出：短暂断连会保留页面，重连后应继续同步；
-            # 若用连接状态判断退出，断连即永久停止轮询。
-            if not is_client_alive(poll_client):
-                return
-            failures = 0
-            try:
-                # 页面不可见或不在该 tab 时跳过磁盘检查，切回后自动恢复
-                if not should_poll(poll_client, "leave"):
-                    continue
-                mtime = tasks_mtime_ns(workdir)
-                if mtime == last_mtime["v"]:
-                    continue
-                last_mtime["v"] = mtime
-                _sync_from_disk()
-            except Exception:
-                failures += 1
-                logger.exception("同步退频道任务列表失败（连续 %s 次）", failures)
-
-    create_poll_task(_poll_external_tasks(), name="leave-poll", client=poll_client)
+    # 订阅在事件循环线程回调；快照线程只负责 stat/解析，页面不可见时也只是
+    # 一次内存比较，不再在事件循环上做文件 IO
+    ui.context.client.on_delete(
+        file_snapshot.subscribe("leave_tasks", _sync_from_snapshot)
+    )
 
     return refresh

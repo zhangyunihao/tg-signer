@@ -19,7 +19,7 @@ from nicegui import ui
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
 from tg_signer.utils import atomic_write_json, atomic_write_text
-from tg_signer.webui import account_queue
+from tg_signer.webui import task_service
 from tg_signer.webui.activity import (
     create_poll_task,
     is_client_alive,
@@ -70,7 +70,9 @@ async def stop_all_random_chat_tasks(workdir) -> int:
     return count
 
 
-def list_session_names(session_dir: Union[Path, str], workdir=None) -> List[str]:
+def list_session_names(
+    session_dir: Union[Path, str], workdir=None
+) -> List[str]:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     """列出会话目录下所有 .session 文件对应的账号名（排除停用账户，按账户管理中拖动的顺序排列）"""
     base = Path(session_dir)
     if not base.is_dir():
@@ -113,7 +115,7 @@ def chat_titles(workdir) -> Dict[str, str]:
     return mapping
 
 
-async def update_account_chats(
+async def update_account_chats(  # tgs-io-allow: 用户点击刷新时一次性扫描账号频道
     account: str,
     session_dir: Union[Path, str],
     workdir,
@@ -262,7 +264,9 @@ def load_task_store(workdir) -> dict:
     return data
 
 
-def save_task_store(workdir, store: dict) -> None:
+def save_task_store(
+    workdir, store: dict
+) -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     atomic_write_json(_store_path(workdir), store)
 
 
@@ -335,10 +339,7 @@ class RandomChatEngine:
         # 全局设置「同时扫描账号数」：同时发言的账号上限，0=不限
         self._max_concurrent_accounts: int = 0
         # 跨任务账号队列（start() 时填充）
-        self._queue_task_id = ""
-        self._queue_task_name = "随机发言"
-        self._queue_cap = 0
-        self._reject_overlap = False
+        self._lease: Optional[task_service.LeaseSession] = None
         self._queue_text = ""
 
     def _pick_text(self) -> str:
@@ -353,7 +354,9 @@ class RandomChatEngine:
         self._save_recent()
         return text
 
-    def _load_recent(self) -> List[str]:
+    def _load_recent(
+        self,
+    ) -> List[str]:  # tgs-io-allow: 随机发言记录为小 JSON，任务启动/收尾时读写
         """从落盘文件读取该任务的最近语料；文件缺失/损坏时返回空列表"""
         if self._recent_path is None or self._recent_key is None:
             return []
@@ -369,7 +372,9 @@ class RandomChatEngine:
             logger.debug("读取随机发言近期语料失败", exc_info=True)
             return []
 
-    def _save_recent(self) -> None:
+    def _save_recent(
+        self,
+    ) -> None:  # tgs-io-allow: 随机发言记录为小 JSON，任务启动/收尾时读写
         """把最近窗口写回落盘文件，保留其他任务的记录"""
         if self._recent_path is None or self._recent_key is None:
             return
@@ -399,31 +404,38 @@ class RandomChatEngine:
         if text:
             log(f"{datetime.now():%H:%M:%S} {text}，账号空闲后自动开始本轮发言")
 
+    def _lease_session(self) -> task_service.LeaseSession:
+        """取本轮的租约会话；未在 start() 中填充时按实例 id 兜底创建。"""
+        if self._lease is None:
+            self._lease = task_service.TaskService.session(
+                f"random_chat|{id(self)}",
+                "随机发言",
+                task_service.TaskService.TASK_RANDOM_CHAT,
+            )
+        return self._lease
+
     async def _acquire_accounts(
         self, accounts: List[str], log: Callable[[str], None]
     ) -> bool:
         """整轮持有全部账号：任一账号被其它任务占用则排队等待。"""
+        lease = self._lease_session()
         for account in accounts:
-            if self._reject_overlap:
+            if lease.reject_overlap:
                 # 开启「账号被占用时直接报错」：任一账号被占即取消本轮，不排队
-                holder = account_queue.blocked_by(account)
+                holder = lease.blocked_by(account)
                 if holder is not None:
                     log(f"账号 {account} 正被 {holder} 占用，已取消本轮（未排队）")
-                    account_queue.release_all(self._queue_task_id)
+                    lease.release_all()
                     return False
-            ok = await account_queue.acquire_wait(
-                self._queue_task_id,
-                self._queue_task_name,
-                "随机发言",
+            ok = await lease.wait(
                 account,
-                max_entries=self._queue_cap,
                 should_stop=lambda: self._stop.is_set(),
                 on_wait=lambda text, a=account: self._set_queue_text(
                     f"{text}（{a}）", log
                 ),
             )
             if not ok:
-                account_queue.release_all(self._queue_task_id)
+                lease.release_all()
                 return False
         self._queue_text = ""
         return True
@@ -494,11 +506,13 @@ class RandomChatEngine:
         self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
         self._stop = asyncio.Event()
         self._max_concurrent_accounts = max(0, int(max_concurrent_accounts))
-        # 跨任务账号队列：整轮持有全部账号，账号被占用时显示「排队中」
-        self._queue_task_id = f"random_chat|{recent_key or id(self)}"
-        self._queue_task_name = str(recent_key or "随机发言")
-        self._queue_cap = max(0, int(max_queue_entries))
-        self._reject_overlap = bool(reject_account_overlap)
+        self._lease = task_service.TaskService.session(
+            f"random_chat|{recent_key or id(self)}",
+            str(recent_key or "随机发言"),
+            task_service.TaskService.TASK_RANDOM_CHAT,
+            queue_cap=max(0, int(max_queue_entries)),
+            reject_overlap=bool(reject_account_overlap),
+        )
         self._queue_text = ""
         self._task = asyncio.create_task(
             self._loop(
@@ -730,8 +744,7 @@ class RandomChatEngine:
     ) -> None:
         rounds = max(1, repeat_count + 1)
         self._rounds = rounds
-        if not self._queue_task_id:
-            self._queue_task_id = f"random_chat|{id(self)}"
+        self._lease_session()
         count_label = f"每账号 {total_count} 条" if total_count else "不限条数"
         pool_label = (
             f"任务自定义语库 {len(self.pool)} 条"
@@ -759,7 +772,7 @@ class RandomChatEngine:
                 return
             clients, locked = await self._connect_all(accounts, session_dir, log)
             if not clients:
-                account_queue.release_all(self._queue_task_id)
+                self._lease_session().release_all()
                 if locked:
                     # 到点执行时数据库仍被占用：本轮不结束，延后重试（有次数上限）
                     if lock_retries >= self.LOCK_MAX_RETRIES:
@@ -858,7 +871,7 @@ class RandomChatEngine:
                     await safe_disconnect(client)
                 self._total_sent += sum(self.progress.values())
                 # 释放跨任务账号租约，让排队中的任务可以开始
-                account_queue.release_all(self._queue_task_id)
+                self._lease_session().release_all()
             if round_timed_out or self._stop.is_set():
                 break
             round_no += 1
@@ -1021,7 +1034,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         _persist()
         render_tasks()
 
-    def duplicate_task(name: str) -> None:
+    def duplicate_task(
+        name: str,
+    ) -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
         cfg = tasks[name]
         account_select.value = list(cfg["accounts"])
         chat_input.value = str(cfg["chat_id"])
@@ -1050,8 +1065,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         cfg = tasks[name]
         # 全局设置「账号被占用时直接报错」：账号与运行中任务重叠则拒绝启动
         try:
-            account_queue.ensure_available(workdir, cfg["accounts"])
-        except account_queue.AccountBusyError as exc:
+            task_service.TaskService.ensure_available(workdir, cfg["accounts"])
+        except task_service.AccountBusyError as exc:
             ui.notify(str(exc), type="warning")
             return
         for other, ocfg in tasks.items():
@@ -1102,8 +1117,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             recent_path=Path(workdir) / "random_chat_recent.json",
             recent_key=str(name),
             max_concurrent_accounts=load_account_parallel_limit(workdir),
-            max_queue_entries=account_queue.queue_cap(workdir),
-            reject_account_overlap=account_queue.reject_on_overlap(workdir),
+            max_queue_entries=task_service.TaskService.queue_cap(workdir),
+            reject_account_overlap=task_service.TaskService.reject_on_overlap(workdir),
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
@@ -1495,7 +1510,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     with ui.row().classes(
         "w-full items-center justify-between gap-2 flex-wrap tgs-tab-actions"
     ):
-        ui.button("添加任务", icon="add", on_click=lambda: add_dlg.open())
+        ui.button(
+            "添加任务", icon="add", on_click=lambda: add_dlg.open()
+        )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
     mobile_state = {"show_all": False}

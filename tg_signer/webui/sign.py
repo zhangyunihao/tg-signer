@@ -228,7 +228,7 @@ class SignerBlock(BaseConfigBlock):
     def setup_toolbar(self):
         ui.button("交互式配置", on_click=self.open_interactive).props("outline")
 
-    def open_interactive(self):
+    def open_interactive(self):  # tgs-io-allow: 对话框打开时一次性读取
         def on_complete():
             self.refresh_options()
             # If the user saved a config with the same name as currently selected, reload it

@@ -617,6 +617,113 @@ def test_drain_output_collects_logs_without_dashboard_polling():
         TaskRunnerBlock._line_seq = saved_seq
 
 
+def test_pending_accounts_launch_without_browser_session(monkeypatch):
+    """服务端补位：没有任何浏览器会话时（ui.notify 抛 RuntimeError）仍要拉起账号。
+
+    否则手机锁屏/切后台、页面被回收后，超出「同时扫描账号数」的 pending 账号
+    会一直停在等待，直到页面重新连上才一次性补起。
+    """
+    launched: list[str] = []
+
+    class _Lease:
+        def poll(self, account):
+            return True
+
+        def request(self, accounts):
+            return True, None
+
+        def release(self, accounts):
+            return None
+
+    class _Service:
+        @staticmethod
+        def session(*args, **kwargs):
+            return _Lease()
+
+    saved_runs = dict(TaskRunnerBlock.runs)
+    try:
+        TaskRunnerBlock.runs.clear()
+        monkeypatch.setattr(sign_mod.task_service, "TaskService", _Service)
+
+        def _boom(exc):
+            raise RuntimeError("No slot context")
+
+        monkeypatch.setattr(sign_mod, "notify_error", _boom)
+        run = {
+            "record": {
+                "id": "rid",
+                "task_name": "demo",
+                "task_type": "组合任务 · demo",
+            },
+            "procs": [],
+            "pending": ["alice"],
+            "waiting": [],
+            "limit": 0,
+            "queue_cap": 0,
+            "launcher": lambda account: launched.append(account) or {"proc": None},
+        }
+        TaskRunnerBlock.runs["rid"] = run
+
+        TaskRunnerBlock.start_pending_accounts_all()
+
+        assert launched == ["alice"]
+        assert run["pending"] == []
+    finally:
+        TaskRunnerBlock.runs.clear()
+        TaskRunnerBlock.runs.update(saved_runs)
+
+
+def test_pending_scheduler_backfills_without_client(monkeypatch):
+    """服务端常驻补位任务只启动一次，且完全没有浏览器会话时也会定期补位。"""
+    import asyncio
+
+    calls: list[str] = []
+    saved_runs = dict(TaskRunnerBlock.runs)
+    saved_task = TaskRunnerBlock._pending_scheduler_task
+    saved_interval = TaskRunnerBlock.PENDING_SCHEDULER_INTERVAL
+    try:
+        TaskRunnerBlock.runs.clear()
+        TaskRunnerBlock.runs["rid"] = {"record": {"id": "rid"}}
+        TaskRunnerBlock._pending_scheduler_task = None
+        TaskRunnerBlock.PENDING_SCHEDULER_INTERVAL = 0.01
+        monkeypatch.setattr(
+            TaskRunnerBlock, "drain_output", lambda: calls.append("drain")
+        )
+        monkeypatch.setattr(
+            TaskRunnerBlock,
+            "start_pending_accounts_all",
+            lambda: calls.append("pending"),
+        )
+        monkeypatch.setattr(
+            TaskRunnerBlock,
+            "finalize_finished_runs",
+            lambda **kwargs: calls.append("final"),
+        )
+
+        async def _run():
+            TaskRunnerBlock.start_pending_scheduler()
+            task = TaskRunnerBlock._pending_scheduler_task
+            assert task is not None
+            TaskRunnerBlock.start_pending_scheduler()  # 重复调用不得再起一个
+            assert TaskRunnerBlock._pending_scheduler_task is task
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(_run())
+
+        assert "pending" in calls
+        assert "final" in calls
+    finally:
+        TaskRunnerBlock.runs.clear()
+        TaskRunnerBlock.runs.update(saved_runs)
+        TaskRunnerBlock._pending_scheduler_task = saved_task
+        TaskRunnerBlock.PENDING_SCHEDULER_INTERVAL = saved_interval
+
+
 def _combo_run(record_id="rid", *, task_type="组合任务 · demo", alive=False):
     """构造一个已结束（或仍在运行）的组合任务运行 dict，供收尾逻辑测试。"""
 

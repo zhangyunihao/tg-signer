@@ -289,7 +289,7 @@ def copy_text_to_clipboard(text: str) -> None:
     )
 
 
-def read_file_tail(
+def read_file_tail(  # tgs-io-allow: 仅在用户点击复制调试日志时读取文件末尾
     path: Path | str, max_lines: int = 200, max_bytes: int = 512_000
 ) -> str:
     """读取文本文件最后 max_lines 行（最多回读 max_bytes，避免大文件占用过多内存）。

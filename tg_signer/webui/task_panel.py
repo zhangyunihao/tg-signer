@@ -17,7 +17,7 @@ from typing import Dict, Optional
 
 from nicegui import ui
 
-from tg_signer.webui import account_queue
+from tg_signer.webui import task_service
 from tg_signer.webui.activity import (
     create_poll_task,
     is_client_alive,
@@ -371,7 +371,7 @@ def stop_run_core(record_id: str) -> tuple[str, Optional[dict]]:
                 proc.kill()
     TaskRunnerBlock.runs.pop(record_id, None)
     # 释放该任务占用的账号租约，并取消尚未轮到的排队条目
-    account_queue.release_all(record_id)
+    task_service.TaskService.release_all(record_id)
     close_pending_details(run, "中断")
     record = run["record"]
     record["status"] = "已停止"
@@ -410,6 +410,10 @@ class TaskRunnerBlock:
     _line_seq: int = 0  # 累计追加行数（单调递增），用于各标签页增量渲染
     _clear_seq: int = 0  # 清空代次：清空输出时 +1，各标签页检测到变化后全量重绘
     _restore_done: bool = False
+    # 服务端常驻补位任务：不依赖任何浏览器会话（手机锁屏/页面关闭后照样拉起
+    # 待启动账号）。引用保存在类上，避免被事件循环当作弱引用回收
+    _pending_scheduler_task: Optional[asyncio.Task] = None
+    PENDING_SCHEDULER_INTERVAL = 1.0
 
     @classmethod
     def _append_output_line(cls, line: str) -> None:
@@ -654,7 +658,9 @@ class TaskRunnerBlock:
             with ui.row().classes("gap-2 justify-end w-full tgs-dialog-footer"):
                 ui.button("执行", color="primary", on_click=self.start_task)
 
-    def _get_task_names(self, task_type: str | None = None) -> list[str]:
+    def _get_task_names(
+        self, task_type: str | None = None
+    ) -> list[str]:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
         if task_type is None:
             task_type = self.type_select.value or ""
         workdir = state.workdir
@@ -772,7 +778,9 @@ class TaskRunnerBlock:
             return opts
         return self._get_task_names(task_type)
 
-    def _get_account_names(self) -> list[str]:
+    def _get_account_names(
+        self,
+    ) -> list[str]:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
         """账号来自 session 文件（与 CLI 默认 session_dir='.' 一致），另附加 TG_ACCOUNT 环境变量；
         排除停用账户，按账户管理中拖动的顺序排列。"""
         names = sorted(p.stem for p in Path(".").glob("*.session"))
@@ -937,7 +945,7 @@ class TaskRunnerBlock:
         self._refresh_history_table()
         ui.notify("已清空任务历史", type="positive")
 
-    def open_dialog(self) -> None:
+    def open_dialog(self) -> None:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
         self._refresh_accounts()
         self._on_type_change()
         # 任务选中后按绑定账号自动填充，无需手动选择
@@ -1078,8 +1086,8 @@ class TaskRunnerBlock:
                     return False
         # 全局设置「账号被占用时直接报错」：选中账号与运行中任务重叠则拒绝启动
         try:
-            account_queue.ensure_available(state.workdir, accounts)
-        except account_queue.AccountBusyError as exc:
+            task_service.TaskService.ensure_available(state.workdir, accounts)
+        except task_service.AccountBusyError as exc:
             ui.notify(str(exc), type="warning")
             return False
         # 多账号时打乱启动顺序，避免每次都按相同顺序发言
@@ -1109,6 +1117,14 @@ class TaskRunnerBlock:
         }
         if start_at:
             record["result"] = f"等待开始时间 {start_at}"
+        # 每个子任务的参与账号（含尚未启动、仍在排队的账号）：进度页据此
+        # 把排队中的账号落到对应子任务卡片上，而不是缺行或落到灰色「等待」
+        sub_account_maps: Dict[str, list[str]] = {}
+        if is_combo:
+            sub_account_maps = {
+                f"{sub.get('type')} · {sub.get('task')}": [str(a) for a in accs]
+                for sub, accs in zip(combo_subs, sub_account_sets, strict=True)
+            }
         procs: list[dict] = []
         run_queue: queue.Queue = queue.Queue()
         chats_labels = [] if is_combo else self._chat_labels(task_name)
@@ -1240,20 +1256,15 @@ class TaskRunnerBlock:
 
         # 全局设置「同时扫描账号数」：单任务内同时运行的账号上限
         limit = load_account_parallel_limit(state.workdir)
-        # 跨任务排队：同一账号被其它任务占用时登记等待条位（FIFO）
-        max_entries = account_queue.queue_cap(state.workdir)
-        probe_accounts = list(accounts[:limit]) if limit > 0 else list(accounts)
-        busy_now = sum(
-            1 for a in probe_accounts if account_queue.blocked_by(a) is not None
+        lease = task_service.TaskService.session(
+            record["id"], task_name, task_type, state.workdir
         )
-        if (
-            max_entries > 0
-            and busy_now
-            and account_queue.waiting_count() + busy_now > max_entries
-        ):
+        # 跨任务排队：同一账号被其它任务占用时登记等待条位（FIFO）
+        probe_accounts = list(accounts[:limit]) if limit > 0 else list(accounts)
+        ok, waiting, max_entries = lease.headroom(probe_accounts)
+        if not ok:
             ui.notify(
-                f"排队任务已满（{account_queue.waiting_count()}/{max_entries}），"
-                "请等待运行中的任务结束",
+                f"排队任务已满（{waiting}/{max_entries}），请等待运行中的任务结束",
                 type="warning",
             )
             return False
@@ -1270,6 +1281,8 @@ class TaskRunnerBlock:
             # 组合任务：本次实际执行的子任务列表（已按勾选过滤），
             # 「组合任务」tab 据此渲染子任务进度卡片
             "combo_subs": [dict(s) for s in combo_subs] if is_combo else [],
+            # 每个子任务的参与账号映射：排队中的账号也能显示在子任务卡片里
+            "sub_account_sets": sub_account_maps,
             # 排队状态：pending=未开始申请租约，waiting=已在跨任务队列等待
             "pending": list(accounts),
             "waiting": [],
@@ -1282,7 +1295,7 @@ class TaskRunnerBlock:
         self._start_pending_accounts(run)
         if not procs and not run["pending"] and not run["waiting"]:
             self.runs.pop(record["id"], None)
-            account_queue.release_all(record["id"])
+            task_service.TaskService.release_all(record["id"])
             ui.notify("未能启动任务", type="negative")
             return False
         # 账号列展示本次任务的全部账号（含排队中的账号）
@@ -1486,20 +1499,17 @@ class TaskRunnerBlock:
             ui.notify("没有可重新加入的频道", type="warning")
             return False
         run_id = f"{time.time_ns()}"
+        lease = task_service.TaskService.session(
+            run_id, task_name, "加群 (重新加入)", state.workdir
+        )
         try:
-            _granted, busy = account_queue.request(
-                run_id,
-                task_name,
-                "加群 (重新加入)",
-                accounts,
-                max_entries=account_queue.queue_cap(state.workdir),
-            )
-        except account_queue.QueueLimitError:
+            _granted, busy = lease.request(accounts)
+        except task_service.QueueLimitError:
             ui.notify("排队任务已满，请等待运行中的任务结束", type="warning")
             return False
         if busy:
-            account_queue.release_all(run_id)
-            holder = account_queue.blocked_by(busy[0]) or "其它任务"
+            lease.release_all()
+            holder = lease.blocked_by(busy[0]) or "其它任务"
             ui.notify(
                 f"账号 {busy[0]} 正被 {holder} 占用，请稍后重试",
                 type="warning",
@@ -1575,7 +1585,7 @@ class TaskRunnerBlock:
                 for row in rows:
                     row["status"] = "失败"
                     row["note"] = "子进程启动失败"
-                account_queue.release(run_id, [account])
+                lease.release([account])
                 continue
             reader = threading.Thread(
                 target=self._join_reader,
@@ -1593,7 +1603,7 @@ class TaskRunnerBlock:
                 }
             )
         if not procs:
-            account_queue.release_all(run_id)
+            lease.release_all()
             ui.notify("未能启动加群任务", type="negative")
             return False
         record["accounts"] = ", ".join(i["account"] for i in procs)
@@ -1646,20 +1656,17 @@ class TaskRunnerBlock:
             )
             return False
         run_id = f"{time.time_ns()}"
+        lease = task_service.TaskService.session(
+            run_id, task_name, "签到 (失败重试)", state.workdir
+        )
         try:
-            _granted, busy = account_queue.request(
-                run_id,
-                task_name,
-                "签到 (失败重试)",
-                accounts,
-                max_entries=account_queue.queue_cap(state.workdir),
-            )
-        except account_queue.QueueLimitError:
+            _granted, busy = lease.request(accounts)
+        except task_service.QueueLimitError:
             ui.notify("排队任务已满，请等待运行中的任务结束", type="warning")
             return False
         if busy:
-            account_queue.release_all(run_id)
-            holder = account_queue.blocked_by(busy[0]) or "其它任务"
+            lease.release_all()
+            holder = lease.blocked_by(busy[0]) or "其它任务"
             ui.notify(
                 f"账号 {busy[0]} 正被 {holder} 占用，请稍后重试",
                 type="warning",
@@ -1729,7 +1736,7 @@ class TaskRunnerBlock:
                             "note": "子进程启动失败",
                         }
                     )
-                account_queue.release(run_id, [account])
+                lease.release([account])
                 continue
             reader = threading.Thread(
                 target=self._reader,
@@ -1755,7 +1762,7 @@ class TaskRunnerBlock:
                 }
             )
         if not procs:
-            account_queue.release_all(run_id)
+            lease.release_all()
             ui.notify("未能启动重试签到任务", type="negative")
             return False
         record["accounts"] = ", ".join(i["account"] for i in procs)
@@ -1947,7 +1954,9 @@ class TaskRunnerBlock:
         if row is not None:
             self._detail_row(row)
 
-    def _detail_row(self, row: dict) -> None:
+    def _detail_row(
+        self, row: dict
+    ) -> None:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
         """查看某条任务记录的子任务（账号 × 聊天）成功/失败明细。
 
         签到类任务的明细是「账号 × 频道」，失败项可勾选后立即重跑。
@@ -2246,7 +2255,9 @@ class TaskRunnerBlock:
         if row is not None:
             self._duplicate_row(row)
 
-    def _duplicate_row(self, row: dict) -> None:
+    def _duplicate_row(
+        self, row: dict
+    ) -> None:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
         """用历史行的参数打开「新增任务」弹窗（卡片与表格共用）。"""
         if row.get("type") in self.TASK_TYPES:
             self.type_select.value = row["type"]
@@ -2354,7 +2365,7 @@ class TaskRunnerBlock:
         run = cls.runs.pop(record_id, None)
         if run is None:
             return False  # 已被其他浏览器标签页的轮询收尾
-        account_queue.release_all(record_id)
+        task_service.TaskService.release_all(record_id)
         rcs = ", ".join(str(i["proc"].returncode) for i in run["procs"])
         ok = all(i["proc"].returncode == 0 for i in run["procs"])
         close_pending_details(run, "自动")
@@ -2392,7 +2403,7 @@ class TaskRunnerBlock:
         if waiting:
             holders: list[str] = []
             for account in waiting:
-                holder = account_queue.blocked_by(account)
+                holder = task_service.TaskService.blocked_by(account)
                 if holder and holder not in holders:
                     holders.append(holder)
             text = f"排队中 {len(waiting)} 个账号"
@@ -2507,11 +2518,14 @@ class TaskRunnerBlock:
         task_name = str(record.get("task_name") or "")
         task_type = str(record.get("task_type") or "")
         cap = int(run.get("queue_cap") or 0)
+        lease = task_service.TaskService.session(
+            task_id, task_name, task_type, state.workdir, queue_cap=cap
+        )
         # 1) 跨任务队列放行：按登记顺序转入本地待启动
         granted_now: list[str] = []
         still_waiting: list[str] = []
         for account in run.get("waiting") or []:
-            if account_queue.poll(task_id, account):
+            if lease.poll(account):
                 granted_now.append(account)
             else:
                 still_waiting.append(account)
@@ -2527,10 +2541,8 @@ class TaskRunnerBlock:
                     break
             account = pending[0]
             try:
-                granted, _queued = account_queue.request(
-                    task_id, task_name, task_type, [account], max_entries=cap
-                )
-            except account_queue.QueueLimitError:
+                granted, _queued = lease.request([account])
+            except task_service.QueueLimitError:
                 # 队列已满：保持 pending，等下次轮询（不丢弃账号）
                 break
             pending.pop(0)
@@ -2540,18 +2552,55 @@ class TaskRunnerBlock:
             try:
                 item = launcher(account)
             except Exception as exc:
-                notify_error(exc)
+                try:
+                    notify_error(exc)
+                except Exception:  # noqa: BLE001 - 服务端补位可能没有浏览器会话
+                    logger.debug("无客户端会话，跳过启动失败通知", exc_info=True)
                 item = None
             if item is not None:
                 run["procs"].append(item)
             else:
-                account_queue.release(task_id, [account])
+                lease.release([account])
 
     @classmethod
     def start_pending_accounts_all(cls) -> None:
         """为所有运行中的任务补位排队账号（与主控台页面是否打开无关）。"""
         for run in list(cls.runs.values()):
             cls._start_pending_accounts(run)
+
+    @classmethod
+    def start_pending_scheduler(cls) -> None:
+        """启动服务端常驻补位任务（进程内只启动一次，须在事件循环内调用）。
+
+        待启动账号原本只由页面轮询拉起：浏览器会话被回收（手机锁屏/切后台、
+        页面关闭）后，超出「同时扫描账号数」的账号会一直停在 pending，直到
+        页面重新连上才一次性补起。这里改为服务端后台任务定期补位，与是否
+        存在浏览器连接无关。
+        """
+        task = cls._pending_scheduler_task
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # 非事件循环上下文（单测/脚本直接调用）保持旧行为
+            return
+        cls._pending_scheduler_task = loop.create_task(cls._pending_scheduler_loop())
+
+    @classmethod
+    async def _pending_scheduler_loop(cls) -> None:
+        while True:
+            await asyncio.sleep(cls.PENDING_SCHEDULER_INTERVAL)
+            if not cls.runs:
+                continue
+            try:
+                # 没有页面时也要持续收集日志、拉起待启动账号、给已结束的运行
+                # 落终态：否则 reader 队列会积压，历史记录会永远停在「运行中」
+                cls.drain_output()
+                cls.start_pending_accounts_all()
+                cls.finalize_finished_runs()
+            except Exception:  # noqa: BLE001 - 后台任务不能因单次失败退出
+                logger.exception("服务端补位调度失败")
 
     def _check_finished_runs(self) -> None:
         finished_ids: list[str] = []
