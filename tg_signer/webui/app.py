@@ -487,8 +487,8 @@ def _build_dashboard(container) -> None:
                 refreshers.append(users_refresh)
                 # 块本身只创建空容器并返回 refresh，需立即调用一次填充内容
                 users_refresh()
-                with ui.row().classes("w-full justify-end tgs-dialog-footer"):
-                    ui.button("关闭", on_click=users_dialog.close).props("outline")
+                # 底部「关闭」与右上角 X 同作用域，删掉这个：它吸底时会盖住
+                # 最后一张账户卡片，也让弹窗多出一条操作栏占高
 
         def _ensure_logs() -> None:
             """日志对话框内容懒构建（仅首次）。"""
@@ -1456,6 +1456,14 @@ def build_ui(auth_code: str = None) -> None:
                 max-height: calc(100dvh - 32px);
                 overflow-y: auto;
                 -webkit-overflow-scrolling: touch;
+            }
+            /* 上面的限高与滚动选择器会连带命中弹窗里嵌套的子卡片
+               （如用户信息里的账户管理卡）：子卡片各自限高并长出第二个滚动条，
+               最后一张账户卡片被裁在子卡片可视区外，整卡滚到底也看不到。
+               子卡片改成随内容撑高、不裁切，滚动只由最外层弹窗卡承担 */
+            .q-dialog .q-card .q-card {
+                max-height: none !important;
+                overflow: visible !important;
             }
             /* 内含 tab 面板的弹窗（如签到配置管理）：卡片 flex 列布局并让
                tab 面板占据剩余高度，内部 .q-panel.scroll 才能在限高内滚动。

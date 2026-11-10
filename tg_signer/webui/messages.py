@@ -249,8 +249,11 @@ def message_html(m: dict) -> str:
     """
     text = escape(str(m.get("text") or ""))
     prize = escape(str(m.get("prize") or ""))
-    if prize and prize in text:
-        text = text.replace(prize, f"<b>{prize}</b>", 1)
+    if prize:
+        # 奖品文本按空白归一匹配：展示正文由原消息把换行压成空格而来，
+        # 行尾空白等会让空格数量与提取结果不一致，直接子串匹配会漏加重
+        pattern = re.compile(r"\s+".join(re.escape(part) for part in prize.split()))
+        text = pattern.sub(lambda match: f"<b>{match.group(0)}</b>", text, count=1)
     return _GROUP_REF_RE.sub(lambda match: f"<b>{match.group(0)}</b>", text)
 
 

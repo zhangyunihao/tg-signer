@@ -98,6 +98,32 @@ def test_win_prize_bolded_in_message_html(tmp_path):
     assert "<b>" not in msg["text"]
 
 
+def test_win_prize_bolded_when_value_on_next_line(tmp_path):
+    """奖品写在「赢得了奖品:」换行后的下一行时，奖品值同样加重展示。"""
+    giveaway.save_win_alerts(
+        tmp_path,
+        [
+            {
+                "account": "旭贵11",
+                "bot": "Lottery8Bot",
+                "text": (
+                    "💐💐💐你中奖了💐💐💐\n"
+                    "🤩恭喜你!旭贵onze 『叶灵儿的目录榜单回馈抽奖🎟️』"
+                    "活动中您赢得了奖品: \n"
+                    "🎁 ✌🏻500元优惠券\n"
+                    "在此表示衷心祝贺🎉"
+                ),
+                "time": "11-10 14:29:21",
+            }
+        ],
+    )
+
+    (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
+    html = message_html(msg)
+    assert "500元优惠券</b>" in html
+    assert "<b>赢得了奖品:" in html
+
+
 def test_win_alert_shows_forward_failures(tmp_path):
     """中奖提醒展示转发失败原因；旧提醒（无该字段）展示保持原样。"""
     giveaway.save_win_alerts(

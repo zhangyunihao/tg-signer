@@ -571,15 +571,35 @@ def save_win_alerts(workdir, alerts: List[dict]) -> None:
     _WIN_ALERTS.save(workdir, alerts)
 
 
-# 中奖消息中的奖品行（如「中奖奖品：18.8」，与识别过滤共用同一套措辞）：
-# 消息中心渲染时据此把奖品加重展示（format_win_alert 仍是纯文本，通知/推送不带标记）
-WIN_PRIZE_RE = re.compile(r"(?:中奖奖品|中得奖品|获得奖品)[：:][^\n]*")
+# 中奖消息中的奖品行（如「中奖奖品：18.8」「您赢得了奖品: 🎁500元优惠券」）：
+# 消息中心渲染时据此把奖品加重展示（format_win_alert 仍是纯文本，通知/推送不带标记）。
+# 奖品值可能紧跟冒号 / 冒号后空一格，也可能换行写在下一行（@Lottery8Bot
+# 「…您赢得了奖品:」换行后才是「🎁 500元优惠券」），故值先取同行、为空再取下一行。
+WIN_PRIZE_RE = re.compile(
+    r"(?:中奖奖品|中得奖品|获得奖品|赢得了?奖品)\s*[：:][ \t]*(?P<value>[^\n]*)"
+)
 
 
 def extract_win_prize(raw: str) -> str:
-    """从中奖原消息文本中取出奖品行（含「中奖奖品：」前缀）；无奖品行返回空串。"""
+    """从中奖原消息文本中取出奖品行（含标签前缀）；无奖品行返回空串。
+
+    返回值按消息中心展示用的单行形式拼装（换行归一为空格），保证能在
+    format_win_alert 压平后的正文中作为子串命中并加重。
+    """
     match = WIN_PRIZE_RE.search(raw or "")
-    return match.group(0).strip() if match else ""
+    if match is None:
+        return ""
+    value = match.group("value").strip()
+    label = match.group(0)[: match.start("value") - match.start()].rstrip()
+    if value:
+        # 值与标签同行：按原文拼接（冒号后无空格）
+        return " ".join(f"{label}{value}".split())
+    # 冒号后换行：取下一行非空内容作为奖品值，拼接时补一个空格对齐压平后的正文
+    for line in (raw or "")[match.end() :].splitlines():
+        line = line.strip()
+        if line:
+            return " ".join(f"{label} {line}".split())
+    return label
 
 
 def format_win_alert(a: dict) -> str:
