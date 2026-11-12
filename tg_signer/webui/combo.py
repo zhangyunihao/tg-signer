@@ -347,8 +347,8 @@ class _SharedRunner:
 # ---- 失败子任务重试：进度页直接重跑失败项，不重跑已成功项、不新增历史记录 ----
 # 重试任务按「原记录 id」注册在进程级注册表中，页面刷新/重建后仍能看到
 # 排队与重试中状态；服务重启后注册表丢失，但快照中的失败项仍可再次重试。
-COMBO_RETRY_QUEUED = "排队中"
-COMBO_RETRY_RUNNING = "重试中…"
+COMBO_RETRY_QUEUED = "排队重试中"
+COMBO_RETRY_RUNNING = "重试中"
 _RETRY_NOTE_MAX = 180
 # 失败项重试的输出日志：任务结束后共享缓冲可能被清理或服务重启，
 # 单独按记录缓存一份，进度页在任务结束后仍能继续展示重试日志。
@@ -1694,10 +1694,11 @@ class ComboTaskBlock:
                         combo_subs = self._run_subs(run)
                         summary = self._progress_summary(run, combo_subs)
                         counts = summary["counts"]
+                        # 运行中卡片不再因部分失败把整条进度条染红，
+                        # 失败数量看下方徽章；条本身只表示完成度
                         progress_summary(
                             summary["done"],
                             summary["total"],
-                            counts["失败"],
                             unit="步",
                         )
                         with ui.row().classes(
@@ -1878,6 +1879,24 @@ class ComboTaskBlock:
         return {"total": len(pairs), "done": done, "counts": counts}
 
     @staticmethod
+    def _correct_result_units(text: str, summary: dict) -> str:
+        """把结果文本开头的「进度 a/b」换成快照里的实际单元数。
+
+        早前版本按「子任务数 × 全部账号数」算总步数，历史记录会留下虚高的
+        分母（如实际 65 个单元写成 65/72），这里以进度快照为准保持一致。
+        文本不是「进度 …」开头（如「服务重启，任务已中断」）时原样返回。
+        """
+        total = int(summary.get("total") or 0)
+        done = int(summary.get("done") or 0)
+        if not total or not text.startswith("进度 "):
+            return text
+        head, sep, tail = text[len("进度 ") :].partition(" · ")
+        if "/" not in head:
+            return text
+        fixed = f"进度 {done}/{total}"
+        return f"{fixed}{sep}{tail}" if sep else fixed
+
+    @staticmethod
     def _account_progress(run: dict, combo_subs: list[dict]) -> list[dict]:
         """按账号汇总执行进度：子任务顺序、当前步骤、完成数与进度备注。
 
@@ -2016,17 +2035,19 @@ class ComboTaskBlock:
             self._run_elapsed_label = ui.label(time_text).classes(
                 "text-xs text-gray-600"
             )
-            if not live and rec.get("result"):
-                ui.label(f"结果：{rec['result']}").classes("text-xs text-gray-600")
             # 整体进度：一步 = 一个账号执行一个子任务，配进度条与状态徽章
             summary = self._progress_summary(run, combo_subs)
+            if not live and rec.get("result"):
+                # 已结束任务：进度分数按快照的实际单元数校正，避免早期版本
+                # 用「子任务数 × 全部账号数」算出的虚高分母（如 65/72）
+                ui.label(
+                    f"结果：{self._correct_result_units(rec['result'], summary)}"
+                ).classes("text-xs text-gray-600")
             counts = summary["counts"]
-            progress_summary(
-                summary["done"],
-                summary["total"],
-                counts["失败"],
-                unit="步",
-            )
+            # 整体进度只保留数字：单色进度条只要有一个单元失败就整条变红，
+            # 会被误读成「全部失败」，失败分布交给下面的子任务分块展示
+            self._render_progress_total(summary)
+            self._render_subtask_progress_blocks(run, combo_subs)
             # 退频道/抽奖的累计成果（多账号求和，来自子进程日志解析计数）
             sub_types = " ".join(str(s.get("type") or "") for s in combo_subs)
             left_n = sum(
@@ -2158,6 +2179,71 @@ class ComboTaskBlock:
             ui.linear_progress(value=ratio, show_value=False).props(
                 f"rounded color={color}"
             ).classes("w-full").style("height: 5px")
+
+    @staticmethod
+    def _render_progress_total(summary: dict) -> None:
+        """整体进度数字行（完成数/百分比），不再画单色进度条。"""
+        total = int(summary.get("total") or 0)
+        done = int(summary.get("done") or 0)
+        ratio = done / total if total else 0.0
+        with ui.row().classes("w-full items-center gap-2 mt-1"):
+            ui.label("整体进度").classes("text-sm font-semibold text-gray-800")
+            ui.space()
+            ui.label(f"{done}/{total} 步 · {int(ratio * 100)}%").classes(
+                "text-xs text-gray-600"
+            )
+
+    def _render_subtask_progress_blocks(
+        self, run: dict, combo_subs: list[dict]
+    ) -> None:
+        """整体进度按子任务分块：一块一个子任务，块内按账号单元着色。
+
+        之前是一条汇总进度条，任一单元失败就整条变红，看起来像全部失败。
+        改成按子任务分块后，失败只染对应单元，成功/进行中/排队中/未开始
+        各自保留自己的颜色。
+        """
+        if not combo_subs:
+            return
+        status_order = ("成功", "失败", "进行中", "中断", "排队中", "未开始")
+        with ui.column().classes("w-full gap-1 mt-1 tgs-prog-blocks"):
+            for idx, sub in enumerate(combo_subs, 1):
+                label = f"{sub.get('type')} · {sub.get('task')}"
+                accounts = self._sub_expected_accounts(run, label)
+                statuses = [self._acc_sub_status(run, acc, label) for acc in accounts]
+                total = len(statuses)
+                done = sum(1 for st in statuses if st in ("成功", "失败", "中断"))
+                status = self._sub_run_status(sub, run)
+                color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
+                with ui.column().classes("w-full gap-1 tgs-prog-block"):
+                    with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                        ui.badge(str(idx)).props(f"color={color}")
+                        ui.label(str(sub.get("type") or "子任务")).classes(
+                            "text-xs font-medium text-gray-800 tgs-prog-block-title"
+                        )
+                        ui.space()
+                        ui.label(f"{done}/{total}" if total else "—").classes(
+                            "text-xs text-gray-500 shrink-0"
+                        )
+                        ui.badge(status).props(f"color={color} outline").classes(
+                            "shrink-0"
+                        )
+                    seg_row = ui.row().classes("w-full tgs-prog-seg-row")
+                    with seg_row:
+                        if not statuses:
+                            ui.element("div").classes("tgs-prog-seg bg-grey-4")
+                        for st in statuses:
+                            ui.element("div").classes(
+                                "tgs-prog-seg bg-"
+                                f"{self.UNIT_STATUS_COLOR.get(st, 'grey-6')}"
+                            )
+                    if statuses:
+                        seg_row.tooltip(
+                            "　".join(
+                                f"{key} {statuses.count(key)}"
+                                for key in status_order
+                                if statuses.count(key)
+                            )
+                        )
 
     def _render_subtask_card(self, run: dict, sub: dict, idx: int) -> None:
         """子任务卡片：沿用其类型任务的展示字段，并附加各账号执行状态。"""
@@ -3177,6 +3263,29 @@ _PROGRESS_PAGE_STYLE = """
         text-overflow: ellipsis;
     }
     .tgs-combo-acc-card { box-shadow: none !important; }
+    /* 整体进度：按子任务分块，块内每个账号一个色块；失败只染对应单元，
+       不会再出现「只失败一部分、整条进度条全红」的观感 */
+    .tgs-prog-blocks { padding: 2px 0; }
+    .tgs-prog-block {
+        padding: 2px 0;
+        border-bottom: 1px dashed #eef0f3;
+    }
+    .tgs-prog-block:last-child { border-bottom: none; }
+    .tgs-prog-block-title {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    .tgs-prog-seg-row {
+        display: flex;
+        gap: 2px;
+        width: 100%;
+    }
+    .tgs-prog-seg {
+        flex: 1 1 0;
+        min-width: 2px;
+        height: 6px;
+        border-radius: 3px;
+    }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {
         position: sticky;

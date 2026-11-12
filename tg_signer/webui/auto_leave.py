@@ -150,11 +150,7 @@ def _config_path(workdir) -> Path:
     return Path(workdir) / CONFIG_NAME
 
 
-def load_config(
-    workdir,
-) -> (
-    Dict
-):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
+def load_config(workdir) -> Dict:
     """读取自动退群配置，文件缺失或损坏时返回默认值"""
     defaults = {
         "session_dir": ".",
@@ -176,11 +172,7 @@ def load_config(
     return defaults
 
 
-def save_config(
-    workdir, cfg: Dict
-) -> (
-    None
-):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
+def save_config(workdir, cfg: Dict) -> None:
     try:
         atomic_write_json(_config_path(workdir), cfg)
     except Exception:
@@ -218,11 +210,7 @@ def _scan_types_of(obj: Dict) -> str:
     return "both" if obj.get("include_groups") else "channel"
 
 
-def load_leave_tasks(
-    workdir,
-) -> (
-    List[Dict] | None
-):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
+def load_leave_tasks(workdir) -> List[Dict] | None:
     """读取退频道任务列表；缺失时尝试从旧版单配置迁移出一条默认任务。
 
     文件不存在 → 走旧版迁移（正常路径）；存在但不可读/解析失败 → 返回 None，
@@ -260,11 +248,7 @@ def load_leave_tasks(
     return []
 
 
-def save_leave_tasks(
-    workdir, tasks: List[Dict]
-) -> (
-    None
-):  # tgs-io-allow: 小体积任务/配置 JSON；已移除 3 秒轮询，仅用户操作与任务收尾读写
+def save_leave_tasks(workdir, tasks: List[Dict]) -> None:
     try:
         atomic_write_json(_tasks_path(workdir), tasks)
     except Exception:
@@ -991,7 +975,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             if done_keys:
                 _fire_refresh_stats(workdir, session_dir, leaving_accounts)
 
-    def delete_task(task_id: str) -> None:  # tgs-io-allow: 对话框/用户操作时一次性读取
+    def delete_task(task_id: str) -> None:
         task = find_task(task_id)
         st = task_states.get(task_id)
         if not task:
@@ -1019,9 +1003,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         log(f"已删除任务 #{seq}")
         render_list()
 
-    def open_create_dialog(
-        prefill: Dict | None = None,
-    ) -> None:  # tgs-io-allow: 对话框打开时一次性读取
+    def open_create_dialog(prefill: Dict | None = None) -> None:
         prefill = prefill or {}
         names = list_session_names(session_dir, workdir)
         # 填充页面级持久新建/复制弹窗（不在事件槽位里动态创建弹窗）
@@ -1258,9 +1240,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                 "text-xs text-gray-500"
             )
 
-    def open_detail_dialog(
-        task_id: str,
-    ) -> None:  # tgs-io-allow: 对话框打开时一次性读取
+    def open_detail_dialog(task_id: str) -> None:
         task = find_task(task_id)
         if not task:
             return

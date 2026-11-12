@@ -250,6 +250,25 @@ def _combo_sub_accounts(sub: dict, workdir) -> list[str]:
     return []
 
 
+def combo_total_units(
+    combo_subs: list[dict], sub_account_sets: list[list[str]], accounts: list[str]
+) -> int:
+    """组合任务总步数：按「(账号, 子任务) 单元」去重计数。
+
+    每个子任务只在自己绑定的账号上执行，用「子任务数 × 全部账号数」会把
+    没绑定该子任务的账号也算进去，导致总数虚高（如实际 65 个单元算成 72）；
+    同名子任务重复出现时也只计一次。
+    """
+    labels = [f"{s.get('type')} · {s.get('task')}" for s in combo_subs]
+    account_set = {str(a) for a in accounts}
+    units: set[tuple[str, str]] = set()
+    for label, accs in zip(labels, sub_account_sets, strict=True):
+        for acc in accs:
+            if str(acc) in account_set:
+                units.add((str(acc), label))
+    return len(units)
+
+
 # 组合任务抽奖事件文件轮询间隔（秒），与独立抽奖任务的 GiveawayProcess 一致
 COMBO_EVENTS_POLL_INTERVAL = 0.2
 
@@ -1268,9 +1287,10 @@ class TaskRunnerBlock:
                 type="warning",
             )
             return False
-        total_units = (len(combo_subs) if is_combo else len(chats_labels)) * len(
-            accounts
-        )
+        if is_combo:
+            total_units = combo_total_units(combo_subs, sub_account_sets, accounts)
+        else:
+            total_units = len(chats_labels) * len(accounts)
         run = {
             "record": record,
             "procs": procs,

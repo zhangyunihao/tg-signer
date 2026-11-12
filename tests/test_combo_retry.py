@@ -150,13 +150,13 @@ def test_retry_state_registry_reports_queue_and_running():
             "thread": None,
             "client": None,
         }
-    assert combo.combo_retry_unit_state(rid, LABEL_A, "alice") == "排队中"
-    assert combo.combo_retry_unit_state(rid, LABEL_B, "alice") == "重试中…"
+    assert combo.combo_retry_unit_state(rid, LABEL_A, "alice") == "排队重试中"
+    assert combo.combo_retry_unit_state(rid, LABEL_B, "alice") == "重试中"
     assert combo.combo_retry_unit_state(rid, LABEL_A, "bob") == ""
     assert combo.combo_retry_active_count(rid) == 2
     assert combo.combo_retry_signature(rid) == (
-        (LABEL_A, "alice", "排队中"),
-        (LABEL_B, "alice", "重试中…"),
+        (LABEL_A, "alice", "排队重试中"),
+        (LABEL_B, "alice", "重试中"),
     )
     with combo._retry_lock:
         combo._retry_jobs[rid]["units"][(LABEL_A, "alice")]["state"] = "成功"
@@ -612,3 +612,23 @@ def test_missing_giveaway_config_reports_task_and_file(tmp_path, monkeypatch):
     assert combo._retry_jobs == {}
     assert messages and "G1" in messages[-1][0]
     assert "giveaway_tasks.json" in messages[-1][0]
+
+
+def test_correct_result_units_rewrites_stale_denominator():
+    """历史结果里的「进度 a/b」按快照实际单元数校正；非进度文本保持原样。"""
+    summary = {"done": 65, "total": 65}
+    text = "进度 65/72 · 失败 0，返回码: 0，耗时 37分10秒"
+    assert (
+        combo.ComboTaskBlock._correct_result_units(text, summary)
+        == "进度 65/65 · 失败 0，返回码: 0，耗时 37分10秒"
+    )
+    # 中断记录没有进度分数，原样展示
+    assert (
+        combo.ComboTaskBlock._correct_result_units("服务重启，任务已中断", summary)
+        == "服务重启，任务已中断"
+    )
+    # 快照里没有任何单元时不做校正，避免把分母改写为 0
+    assert (
+        combo.ComboTaskBlock._correct_result_units(text, {"done": 0, "total": 0})
+        == text
+    )

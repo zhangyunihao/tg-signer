@@ -4657,6 +4657,17 @@ def test_win_regex_matches_real_bot_samples():
     )
     assert WIN_MESSAGE_RE.search(yujie)
     assert WIN_PERSONAL_RE.search(yujie)
+    # @xichahelp_bot（喜茶福利）：无「中奖提醒」标题，仅「恭喜你，中奖啦」
+    xicha = (
+        "🎉🎉 恭喜你，中奖啦~ 🎉🎉\n\n"
+        "🎁奖品: 现金红包18*1\n\n"
+        "🤖活动链接: \nhttps://t.me/xichafuli/2751\n\n"
+        "📒领奖说明: 将此中奖信息截图，并发送给 @xxxx9288 兑换奖品！"
+        "开奖7天内兑奖，过期无效。\n\n"
+        "⏰当前时间: 2026-11-11 22:43:27"
+    )
+    assert WIN_MESSAGE_RE.search(xicha)
+    assert WIN_PERSONAL_RE.search(xicha)
     # 参与清单/规则说明类消息不误报
     assert not WIN_MESSAGE_RE.search("恭喜您获得参与资格")
     assert not WIN_MESSAGE_RE.search("🎫 加入-某频道 ❌\n└  🔑 发送口令﹝出击宝宝﹞")
@@ -5034,6 +5045,71 @@ def test_sweep_bot_wins_min_count_extends_past_watermark(tmp_path):
     assert state.win_watermark("acc", "LotteryBestBot") == 11
 
     # 再次回扫：已处理的旧消息被状态去重，不重复推送
+    asyncio.run(engine._sweep_bot_wins("acc", client))
+    assert len(events) == 1
+
+
+def test_sweep_discovers_win_bot_missing_from_records(tmp_path):
+    """未在参与记录里的 bot 发来中奖私信：按会话最新消息补捡并提醒一次。"""
+    import asyncio
+
+    class DiscoveryClient(FakeClient):
+        """按会话分别返回历史，并可用 get_dialogs 暴露主列表/归档会话。"""
+
+        def __init__(self):
+            super().__init__(bot_users={"xichahelp_bot"})
+            self.histories = {}
+            self.dialogs = {"main": [], "archive": []}
+            self.history_calls = []
+
+        async def get_dialogs(self, limit=None, from_archive=None):
+            return self.dialogs["archive" if from_archive else "main"]
+
+        def get_chat_history(self, chat, limit=None, max_id=0):
+            self.history_calls.append(chat)
+            return self._chat_history(chat, limit)
+
+        async def _chat_history(self, chat, limit=None):
+            items = list(self.histories.get(chat, []))
+            if limit is not None:
+                items = items[:limit]
+            for m in items:
+                yield m
+
+    engine, _state = _engine(tmp_path)
+    client = DiscoveryClient()
+    win_text = (
+        "🎉🎉 恭喜你，中奖啦~ 🎉🎉\n\n"
+        "🎁奖品: 现金红包18*1\n\n"
+        "📒领奖说明: 将此中奖信息截图，并发送给 @xxxx9288 兑换奖品！"
+    )
+    client.histories["xichahelp_bot"] = [_msg(text=win_text, id=12)]
+    # 中奖 bot 私聊被归档：归档会话里同样要能补捡到
+    client.dialogs["archive"] = [
+        SimpleNamespace(
+            entity=SimpleNamespace(bot=True, username="xichahelp_bot"),
+            message=_msg(text=win_text, id=12),
+        ),
+    ]
+    client.dialogs["main"] = [
+        # 最新消息不是中奖的 bot 不纳入回扫（避免多余历史拉取）
+        SimpleNamespace(
+            entity=SimpleNamespace(bot=True, username="other_bot"),
+            message=_msg(text="请点击按钮参与抽奖", id=3),
+        ),
+    ]
+    events: list = []
+    engine.on_event = events.append
+    logs: list = []
+    engine.log = logs.append
+
+    asyncio.run(engine._sweep_bot_wins("acc", client))
+    assert client.forwarded == [("me", -1001234567890, (12,))]
+    assert len(events) == 1
+    assert any("补捡" in line and "xichahelp_bot" in line for line in logs)
+    assert client.history_calls == ["xichahelp_bot"]
+
+    # 再次回扫：同一中奖消息被状态去重，不重复提醒
     asyncio.run(engine._sweep_bot_wins("acc", client))
     assert len(events) == 1
 

@@ -240,6 +240,10 @@ WIN_SWEEP_PAGE_MAX = 20  # 增量回扫最多翻页数（防水位线异常时�
 # GetHistory，把连接打到 Transport flood 429
 WIN_SWEEP_BOT_GAP_RANGE = (1.0, 2.0)
 
+# 中奖 bot 补捡：每账号最多遍历的会话条数。参与记录只覆盖通过本工具参与过
+# 的 bot，会话列表里最新一条消息命中中奖特征的其他 bot 也要纳入本轮回扫
+WIN_DISCOVERY_DIALOGS = 300
+
 # 429 明细日志：同账号 60 秒内只记一条；60 秒窗口内 ≥3 个账号被 429 视为
 # 「共享出口/IP 层风控」，否则视为单账号请求过密
 TRANSPORT_FLOOD_LOG_INTERVAL = 60
@@ -346,6 +350,17 @@ def _is_transport_flood(exc: BaseException) -> bool:
     """
     msg = str(exc).lower()
     return any(k in msg for k in ("transport flood", "429", "please slow down"))
+
+
+def _is_win_text(text: str) -> bool:
+    """文本是否具备个人中奖特征（开奖公告与虚拟积分奖品不算）。"""
+    if not text or not WIN_MESSAGE_RE.search(text):
+        return False
+    # 开奖结果公告（含防伪编号但恭喜的是别人）：跳过，不按中奖处理
+    if WIN_ANNOUNCE_RE.search(text) and not WIN_PERSONAL_RE.search(text):
+        return False
+    # 奖品为站内虚拟积分「嫩妹币」：不转发、不推送
+    return not WIN_IGNORE_PRIZE_RE.search(text)
 
 
 # Transport flood 429 出现后多久内发生的会话重连/请求失败，视为该账号被限流
@@ -2148,13 +2163,7 @@ class GiveawayEngine:
         if not self.win_detect:
             return
         text = _message_text(message)
-        if not text or not WIN_MESSAGE_RE.search(text):
-            return
-        # 开奖结果公告（含防伪编号但恭喜的是别人）：跳过，不按中奖处理
-        if WIN_ANNOUNCE_RE.search(text) and not WIN_PERSONAL_RE.search(text):
-            return
-        # 奖品为站内虚拟积分「嫩妹币」：不转发、不推送
-        if WIN_IGNORE_PRIZE_RE.search(text):
+        if not _is_win_text(text):
             return
         mid = getattr(message, "id", None)
         if not self._mark_win_handled(account, bot_username, mid, text):
@@ -2417,6 +2426,16 @@ class GiveawayEngine:
             return
         if bots is None:
             bots = self._win_sweep_bots(account)
+        bots = list(bots)
+        # 进度分母只统计已知 bot：补捡出来的 bot 不计入进度，避免 N/N+1 错位
+        counted = len(bots)
+        discovered = await self._discover_win_bots(account, client, bots)
+        if discovered:
+            self.log(
+                f"[{account}] 回扫：补捡未记录的 bot 中奖私信 "
+                + "、".join(f"@{b}" for b in discovered)
+            )
+            bots.extend(discovered)
         if not bots:
             # 无任何交互记录（含保留的 win: 去重）时没有回扫目标，等账号参与后重建
             self.log(f"[{account}] 回扫：暂无 bot 记录（等待账号参与后重建）")
@@ -2432,8 +2451,63 @@ class GiveawayEngine:
             if idx > 0:
                 await asyncio.sleep(random.uniform(*WIN_SWEEP_BOT_GAP_RANGE))
             await self._sweep_bot_messages(account, client, bot)
-            if progress is not None:
+            if progress is not None and idx < counted:
                 self._advance_win_sweep(progress)
+
+    async def _discover_win_bots(
+        self, account: str, client: Any, known: List[str]
+    ) -> List[str]:
+        """补捡回扫列表之外的 bot 中奖私信。
+
+        参与记录只覆盖通过本工具参与过的 bot：账号手动参与、或中奖通知由另一个
+        bot 发出时，该 bot 永远进不了回扫列表。这里只读会话列表里每个会话的最
+        新一条消息（不额外拉历史），命中中奖特征才纳入本轮回扫；读取失败静默
+        跳过，不影响原有回扫。
+        """
+        known_keys = {str(b).strip().lstrip("@").lower() for b in known}
+        found: List[str] = []
+        try:
+            dialogs = await self._recent_dialogs(client)
+        except Exception:
+            logger.debug(f"[{account}] 读取会话列表失败", exc_info=True)
+            return found
+        for dlg in dialogs:
+            entity = getattr(dlg, "entity", None)
+            if not getattr(entity, "bot", False):
+                continue
+            username = str(getattr(entity, "username", "") or "").strip()
+            if not username or username.lower() in known_keys:
+                continue
+            if not _is_win_text(_message_text(getattr(dlg, "message", None))):
+                continue
+            known_keys.add(username.lower())
+            found.append(username)
+        return found
+
+    @staticmethod
+    async def _recent_dialogs(client: Any) -> List[Any]:
+        """拉取账号最近会话（主列表 + 归档），兼容列表与异步迭代器两种返回形式。
+
+        bot 私聊常被用户归档，只查主列表会漏掉这些中奖通知；不支持
+        from_archive 的实现（测试桩/旧客户端）退化为只查默认列表。
+        """
+        getter = getattr(client, "get_dialogs", None)
+        if getter is None:
+            return []
+        try:
+            results = [
+                getter(limit=WIN_DISCOVERY_DIALOGS, from_archive=False),
+                getter(limit=WIN_DISCOVERY_DIALOGS, from_archive=True),
+            ]
+        except TypeError:
+            results = [getter(limit=WIN_DISCOVERY_DIALOGS)]
+        dialogs: List[Any] = []
+        for result in results:
+            if hasattr(result, "__aiter__"):
+                dialogs.extend([dlg async for dlg in result])
+            else:
+                dialogs.extend(list(await result))
+        return dialogs
 
     async def _sweep_bot_messages(self, account: str, client: Any, bot: str) -> None:
         """回扫单个 bot 的私聊消息：拉取批次并按时间正序处理、推进水位线。
@@ -2454,7 +2528,10 @@ class GiveawayEngine:
                     client, bot, watermark, min_count=self.win_sweep_limit
                 )
             await self._process_sweep_batch(account, client, bot, watermark, batch)
-        except Exception:
+        except Exception as exc:
+            # 记一行可见日志：回扫失败时该 bot 的中奖通知会被整轮跳过，
+            # 只有调试日志的话界面上完全看不出来
+            self.log(f"[{account}] 回扫 @{bot} 私聊失败（本轮跳过）: {str(exc)[:120]}")
             logger.debug(f"回扫 @{bot} 私聊中奖消息失败", exc_info=True)
 
     async def _process_sweep_batch(

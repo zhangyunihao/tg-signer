@@ -1111,3 +1111,20 @@ def test_find_leave_task_by_name(tmp_path):
     assert task is not None and task["id"] == "leave_t1"
     assert task["rows"] == [{"key": "a", "title": "频道A", "account": "alice"}]
     assert _find_leave_task("不存在", tmp_path) is None
+
+
+def test_combo_total_units_counts_bound_account_pairs():
+    """组合任务总步数只算「该子任务绑定的账号」，不再用子任务数 × 全部账号数。"""
+    subs = [
+        {"type": "签到 (run-once)", "task": "A"},
+        {"type": "自动抽奖", "task": "B"},
+        {"type": "批量退频道 (auto leave)", "task": "C"},
+    ]
+    # 子任务 B 只绑 1 个账号：实际 2 + 1 + 2 = 5 个单元，而非 3 × 2 = 6
+    sets = [["alice", "bob"], ["alice"], ["alice", "bob"]]
+    assert sign_mod.combo_total_units(subs, sets, ["alice", "bob"]) == 5
+    # 不在可用账号列表里的绑定账号不计入
+    assert sign_mod.combo_total_units(subs, sets, ["alice"]) == 3
+    # 子任务重复出现、账号重复绑定时，同一单元只计一次
+    dup_subs = [subs[1], subs[1]]
+    assert sign_mod.combo_total_units(dup_subs, [["alice"], ["alice"]], ["alice"]) == 1

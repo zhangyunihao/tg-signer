@@ -51,9 +51,7 @@ def _chat_type(chat) -> str:
     return str(getattr(chat, "type", "")).upper().replace("CHATTYPE.", "")
 
 
-def load_stats(
-    workdir,
-) -> Dict:  # tgs-io-allow: 频道统计 JSON 为 KB 级；页面构建/刷新收尾时读写
+def load_stats(workdir) -> Dict:
     """读取上次统计结果；文件缺失或损坏时返回空结构。"""
     data: Dict = {"updated_at": "", "accounts": {}}
     try:
@@ -68,9 +66,7 @@ def load_stats(
     return data
 
 
-def save_stats(
-    workdir, data: Dict
-) -> None:  # tgs-io-allow: 频道统计 JSON 为 KB 级；页面构建/刷新收尾时读写
+def save_stats(workdir, data: Dict) -> None:
     try:
         atomic_write_json(Path(workdir) / STATS_FILE, data)
     except Exception:
@@ -83,9 +79,7 @@ def _stats_log_path(workdir) -> Path:
     return Path(workdir) / STATS_LOG_FILE
 
 
-def append_stats_log(
-    workdir, message: str
-) -> None:  # tgs-io-allow: 单行追加日志，耗时 <1ms
+def append_stats_log(workdir, message: str) -> None:
     """把统计执行日志追加到 channel_stats.log。
 
     手动更新与后台自动刷新（退频道/组合任务结束）都会写入，
