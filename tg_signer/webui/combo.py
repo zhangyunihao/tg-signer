@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timedelta
 from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 from nicegui import app, ui
@@ -349,6 +350,21 @@ class _SharedRunner:
 # 排队与重试中状态；服务重启后注册表丢失，但快照中的失败项仍可再次重试。
 COMBO_RETRY_QUEUED = "排队重试中"
 COMBO_RETRY_RUNNING = "重试中"
+# 组合任务「失败自动重试次数」：任务因失败结束后，自动重试失败的
+# 「子任务 × 账号」；0=不自动重试，默认 1 次。按模板配置并随运行记录保存。
+COMBO_AUTO_RETRY_DEFAULT = 1
+COMBO_AUTO_RETRY_MAX = 20
+
+
+def normalize_auto_retry_times(value) -> int:
+    """归一化自动重试次数：非法值回退默认 1，越界夹到 0..COMBO_AUTO_RETRY_MAX。"""
+    try:
+        times = int(value)
+    except (TypeError, ValueError):
+        return COMBO_AUTO_RETRY_DEFAULT
+    return max(0, min(COMBO_AUTO_RETRY_MAX, times))
+
+
 _RETRY_NOTE_MAX = 180
 # 失败项重试的输出日志：任务结束后共享缓冲可能被清理或服务重启，
 # 单独按记录缓存一份，进度页在任务结束后仍能继续展示重试日志。
@@ -612,6 +628,44 @@ def _merge_retry_updates(
         return False
 
 
+def _requeue_auto_retry(
+    record_id: str,
+    updates: dict[tuple[str, str], tuple[str, str]],
+    built_by_key: dict[tuple[str, str], dict],
+    accounts_by_key: dict[tuple[str, str], str],
+) -> int:
+    """自动重试：把本轮仍失败的单元重新排入同一重试任务。
+
+    只在自动重试预算（``auto_left``）大于 0 时生效，每次重排扣减 1 次预算；
+    返回实际重排的单元数。成功项、预算耗尽或注册表已清理时返回 0。
+    """
+    failed_keys = [
+        key for key, (status, _) in (updates or {}).items() if status == "失败"
+    ]
+    if not failed_keys:
+        return 0
+    with _retry_lock:
+        job = _retry_jobs.get(record_id)
+        if job is None:
+            return 0
+        left = int(job.get("auto_left") or 0)
+        if left <= 0:
+            return 0
+        requeued = 0
+        for key in failed_keys:
+            built = built_by_key.get(key)
+            account = accounts_by_key.get(key)
+            if not built or not account:
+                continue
+            job["units"][key] = {"state": COMBO_RETRY_QUEUED, "account": account}
+            job["spawned"][key] = built
+            job["pending"].append(key)
+            requeued += 1
+        if requeued:
+            job["auto_left"] = left - 1
+        return requeued
+
+
 def _run_account_retry(
     record_id: str,
     task_name: str,
@@ -835,15 +889,18 @@ def _retry_worker(record_id: str) -> None:
                 task_name = str(job.get("task_name") or "")
                 client = job.get("client")
                 groups: dict[str, list[tuple[tuple[str, str], dict]]] = {}
+                built_by_key: dict[tuple[str, str], dict] = {}
+                accounts_by_key: dict[tuple[str, str], str] = {}
                 for key in keys:
                     built = job["spawned"].get(key)
                     unit = job["units"].get(key)
                     if built is None or unit is None:
                         continue
                     unit["state"] = COMBO_RETRY_RUNNING
-                    groups.setdefault(str(unit.get("account") or ""), []).append(
-                        (key, built)
-                    )
+                    account = str(unit.get("account") or "")
+                    groups.setdefault(account, []).append((key, built))
+                    built_by_key[key] = built
+                    accounts_by_key[key] = account
                 groups.pop("", None)
             if not groups:
                 continue
@@ -866,6 +923,25 @@ def _retry_worker(record_id: str) -> None:
                 if first_reason:
                     msg += f"；失败原因：{first_reason[:120]}"
             _safe_notify(client, msg, type_="positive" if not bad else "warning")
+            # 自动重试：本轮仍失败且预算未用完时，把失败项重新排入下一轮；
+            # 写回失败时不再自动重排，避免结果未落地就重复执行
+            requeued = (
+                _requeue_auto_retry(record_id, updates, built_by_key, accounts_by_key)
+                if merged and bad
+                else 0
+            )
+            if requeued:
+                with _retry_lock:
+                    job = _retry_jobs.get(record_id) or {}
+                    left = int(job.get("auto_left") or 0)
+                    total = int(job.get("auto_total") or 0)
+                round_no = total - left if total else 0
+                _safe_notify(
+                    client,
+                    f"自动重试：仍失败 {requeued} 项，继续第 {round_no}/{total}"
+                    " 次自动重试",
+                    "warning",
+                )
     except Exception as exc:
         logger.exception("失败项重试线程异常: %s", record_id)
         _abort_retry_units(
@@ -904,11 +980,16 @@ def request_combo_retry(
     combo_subs: list[dict],
     units: list[tuple[str, str]],
     client=None,
+    auto_retries: int = 0,
 ) -> int:
     """提交失败项重试，返回实际排入的失败项数量。
 
     只接受仍处于「失败」的项；原组合任务还在运行（或刚启动）时先排队，
     待进程结束后自动执行，避免与运行中的任务并发写同一会话与状态。
+
+    ``auto_retries`` > 0 表示由「失败自动重试」发起：本轮结束后若仍有失败项，
+    在同一重试任务内自动再重试，直到用完该次数（首次提交算 1 次）。
+    手动点击重试不传该参数，只执行一轮。
     """
     record = run.get("record") or {}
     record_id = str(record.get("id") or "")
@@ -981,9 +1062,15 @@ def request_combo_retry(
     start_error = ""
     with _retry_lock:
         job = _retry_jobs.get(record_id)
+        auto_total = normalize_auto_retry_times(auto_retries) if auto_retries else 0
+        auto_left = max(0, auto_total - 1)
         if job is not None:
             accepted = [a for a in accepted if a[0] not in job["units"]]
             duplicate_only = not accepted
+            if auto_total:
+                # 已有重试任务（例如运行中手动点过重试）：补足自动重试预算
+                job["auto_left"] = max(int(job.get("auto_left") or 0), auto_left)
+                job["auto_total"] = max(int(job.get("auto_total") or 0), auto_total)
         if not duplicate_only:
             if job is None:
                 job = {
@@ -994,6 +1081,8 @@ def request_combo_retry(
                     "pending": [],
                     "thread": None,
                     "client": client,
+                    "auto_left": auto_left,
+                    "auto_total": auto_total,
                 }
                 _retry_jobs[record_id] = job
             else:
@@ -1046,6 +1135,53 @@ def request_combo_retry(
         msg += "；已跳过：" + "；".join(skipped[:2])
     _safe_notify(client, msg, "warning" if skipped else "positive")
     return count
+
+
+def schedule_auto_retry(
+    record_id: str, combo_subs: list[dict], workdir, retries
+) -> None:
+    """组合任务因失败结束：后台自动提交失败项重试（不阻塞轮询回调）。
+
+    ``retries`` 为模板配置的自动重试次数（0=关闭，默认 1）。放到后台线程
+    执行，避免在任务收尾的轮询回调里做任务历史读取与子任务配置构建。
+    """
+    times = normalize_auto_retry_times(retries)
+    if times <= 0 or not record_id or not combo_subs:
+        return
+    threading.Thread(
+        target=_auto_retry_worker,
+        args=(record_id, [dict(s) for s in combo_subs], str(workdir), times),
+        daemon=True,
+        name=f"combo-auto-retry-{record_id}",
+    ).start()
+
+
+def _auto_retry_worker(
+    record_id: str, combo_subs: list[dict], workdir: str, times: int
+) -> None:
+    """自动重试后台线程：读取已收尾的记录，只重跑仍失败的单元。"""
+    try:
+        from tg_signer.webui.task_history import load_task_history
+
+        rec = next(
+            (r for r in load_task_history() if str(r.get("id") or "") == record_id),
+            None,
+        )
+        if rec is None or str(rec.get("status") or "") != "失败":
+            return
+        details = rec.get("details") or []
+        units = combo_failed_units(details, combo_subs)
+        if not units:
+            return
+        request_combo_retry(
+            SimpleNamespace(workdir=workdir),
+            {"record": rec, "details": details},
+            combo_subs,
+            units,
+            auto_retries=times,
+        )
+    except Exception:
+        logger.exception("组合任务自动重试提交失败: %s", record_id)
 
 
 # 签到动作代码 -> 描述（见 tg_signer.config.SupportAction）
@@ -1306,6 +1442,17 @@ def _sub_task_display(sub: dict, workdir) -> str:
     if "退频道" in str(sub.get("type") or ""):
         return _leave_task_display(task_name, workdir)
     return task_name
+
+
+def _sub_block_title(sub: dict) -> str:
+    """分块标题：类型去掉括号里的执行方式，再带任务名（如「自动抽奖 · 1」）。"""
+    type_text = str(sub.get("type") or "子任务")
+    for sep in (" (", "（"):
+        if sep in type_text:
+            type_text = type_text.split(sep, 1)[0]
+            break
+    task = str(sub.get("task") or "")
+    return f"{type_text} · {task}" if task else type_text
 
 
 def _giveaway_sub_type_text(sub: dict, workdir) -> str:
@@ -2205,7 +2352,7 @@ class ComboTaskBlock:
         if not combo_subs:
             return
         status_order = ("成功", "失败", "进行中", "中断", "排队中", "未开始")
-        with ui.column().classes("w-full gap-1 mt-1 tgs-prog-blocks"):
+        with ui.column().classes("w-full gap-2 mt-1 tgs-prog-blocks"):
             for idx, sub in enumerate(combo_subs, 1):
                 label = f"{sub.get('type')} · {sub.get('task')}"
                 accounts = self._sub_expected_accounts(run, label)
@@ -2216,9 +2363,12 @@ class ComboTaskBlock:
                 color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
                 with ui.column().classes("w-full gap-1 tgs-prog-block"):
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
-                        ui.badge(str(idx)).props(f"color={color}")
-                        ui.label(str(sub.get("type") or "子任务")).classes(
-                            "text-xs font-medium text-gray-800 tgs-prog-block-title"
+                        ui.label(f"#{idx}").classes(
+                            "text-xs text-gray-400 shrink-0 tgs-prog-block-no"
+                        )
+                        ui.label(_sub_block_title(sub)).classes(
+                            "text-xs font-medium text-gray-800 "
+                            "truncate min-w-0 tgs-prog-block-title"
                         )
                         ui.space()
                         ui.label(f"{done}/{total}" if total else "—").classes(
@@ -2227,17 +2377,19 @@ class ComboTaskBlock:
                         ui.badge(status).props(f"color={color} outline").classes(
                             "shrink-0"
                         )
-                    seg_row = ui.row().classes("w-full tgs-prog-seg-row")
-                    with seg_row:
+                    # 每个账号一个色块，拼成一条整条无间隙的条：
+                    # 部分失败只占对应比例，不再把整块染红
+                    bar = ui.element("div").classes("w-full tgs-prog-seg-row")
+                    with bar:
                         if not statuses:
-                            ui.element("div").classes("tgs-prog-seg bg-grey-4")
+                            ui.element("div").classes("tgs-prog-seg bg-grey-3")
                         for st in statuses:
                             ui.element("div").classes(
                                 "tgs-prog-seg bg-"
                                 f"{self.UNIT_STATUS_COLOR.get(st, 'grey-6')}"
                             )
                     if statuses:
-                        seg_row.tooltip(
+                        bar.tooltip(
                             "　".join(
                                 f"{key} {statuses.count(key)}"
                                 for key in status_order
@@ -2451,6 +2603,14 @@ class ComboTaskBlock:
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
                         ui.label(name).classes("text-base font-semibold")
                         ui.badge(f"{len(subs)} 个子任务").props("color=grey-6 outline")
+                        auto_times = normalize_auto_retry_times(
+                            c.get("auto_retry_times")
+                        )
+                        ui.badge(
+                            "自动重试关闭"
+                            if auto_times <= 0
+                            else f"自动重试 {auto_times} 次"
+                        ).props("color=grey-6 outline")
                         ui.space()
                         ui.button(
                             "编辑", on_click=lambda cc=c: self.open_combo_dialog(cc)
@@ -2781,6 +2941,17 @@ class ComboTaskBlock:
                 "text-xs text-gray-500"
             )
             self.combo_name_input = ui.input(label="组合名称").classes("w-full")
+            self.combo_auto_retry_input = ui.number(
+                label="失败自动重试次数（0=关闭）",
+                value=COMBO_AUTO_RETRY_DEFAULT,
+                min=0,
+                max=COMBO_AUTO_RETRY_MAX,
+                step=1,
+                precision=0,
+            ).classes("w-full")
+            ui.label(
+                "任务因失败结束后，自动重试失败的「子任务 × 账号」；默认 1 次。"
+            ).classes("text-xs text-gray-500")
             ui.label("子任务（按添加顺序执行，可用箭头调整）").classes(
                 "text-sm text-gray-600"
             )
@@ -2810,6 +2981,11 @@ class ComboTaskBlock:
             f"编辑组合任务: {self._editing_name}" if combo else "新增组合任务"
         )
         self.combo_name_input.value = self._editing_name or ""
+        self.combo_auto_retry_input.set_value(
+            normalize_auto_retry_times(
+                combo.get("auto_retry_times") if combo else COMBO_AUTO_RETRY_DEFAULT
+            )
+        )
         if combo:
             self._combo_subs = [
                 {
@@ -2919,6 +3095,17 @@ class ComboTaskBlock:
                 type="warning",
             )
             return False
+        try:
+            auto_retry_times = int(self.combo_auto_retry_input.value)
+        except (TypeError, ValueError):
+            ui.notify("失败自动重试次数需为整数", type="warning")
+            return False
+        if not 0 <= auto_retry_times <= COMBO_AUTO_RETRY_MAX:
+            ui.notify(
+                f"失败自动重试次数需在 0~{COMBO_AUTO_RETRY_MAX} 之间",
+                type="warning",
+            )
+            return False
         items = self._load() or []
         updated = any(c.get("name") == name for c in items)
         items = [c for c in items if c.get("name") != name]
@@ -2926,6 +3113,7 @@ class ComboTaskBlock:
             {
                 "name": name,
                 "created_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+                "auto_retry_times": auto_retry_times,
                 "subs": subs,
             }
         )
@@ -3266,25 +3454,23 @@ _PROGRESS_PAGE_STYLE = """
     /* 整体进度：按子任务分块，块内每个账号一个色块；失败只染对应单元，
        不会再出现「只失败一部分、整条进度条全红」的观感 */
     .tgs-prog-blocks { padding: 2px 0; }
-    .tgs-prog-block {
-        padding: 2px 0;
-        border-bottom: 1px dashed #eef0f3;
-    }
-    .tgs-prog-block:last-child { border-bottom: none; }
+    .tgs-prog-block { padding: 0; }
+    .tgs-prog-block-no { width: 1.75rem; }
     .tgs-prog-block-title {
         min-width: 0;
         overflow-wrap: anywhere;
     }
     .tgs-prog-seg-row {
         display: flex;
-        gap: 2px;
         width: 100%;
+        height: 8px;
+        border-radius: 4px;
+        overflow: hidden;
+        background: #eef0f3;
     }
     .tgs-prog-seg {
         flex: 1 1 0;
         min-width: 2px;
-        height: 6px;
-        border-radius: 3px;
     }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {

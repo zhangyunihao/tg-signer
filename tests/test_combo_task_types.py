@@ -1027,6 +1027,7 @@ def test_combo_save_ignores_double_click(tmp_path, monkeypatch):
     view.combo_save_btn = _Btn()
     view.combo_dialog = type("D", (), {"close": lambda s: None})()
     view.combo_name_input = type("V", (), {"value": " 测试组合 "})()
+    view.combo_auto_retry_input = type("V", (), {"value": 1})()
     view._combo_subs = [{"type": "抽奖", "task": "t1"}]
     view._render_template_list = lambda: None
     view._save = saves.append

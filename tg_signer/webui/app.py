@@ -1923,6 +1923,9 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
         build_ui,
         title="TG Signer WebUI",
         favicon="⚙️",
+        # 使用中文 Quasar 语言包：分页区「Records per page / of」等组件默认文案
+        # 否则是英文，与全站中文界面不一致
+        language="zh-CN",
         reload=False,
         host=host,
         port=port,

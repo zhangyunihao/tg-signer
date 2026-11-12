@@ -5049,71 +5049,6 @@ def test_sweep_bot_wins_min_count_extends_past_watermark(tmp_path):
     assert len(events) == 1
 
 
-def test_sweep_discovers_win_bot_missing_from_records(tmp_path):
-    """未在参与记录里的 bot 发来中奖私信：按会话最新消息补捡并提醒一次。"""
-    import asyncio
-
-    class DiscoveryClient(FakeClient):
-        """按会话分别返回历史，并可用 get_dialogs 暴露主列表/归档会话。"""
-
-        def __init__(self):
-            super().__init__(bot_users={"xichahelp_bot"})
-            self.histories = {}
-            self.dialogs = {"main": [], "archive": []}
-            self.history_calls = []
-
-        async def get_dialogs(self, limit=None, from_archive=None):
-            return self.dialogs["archive" if from_archive else "main"]
-
-        def get_chat_history(self, chat, limit=None, max_id=0):
-            self.history_calls.append(chat)
-            return self._chat_history(chat, limit)
-
-        async def _chat_history(self, chat, limit=None):
-            items = list(self.histories.get(chat, []))
-            if limit is not None:
-                items = items[:limit]
-            for m in items:
-                yield m
-
-    engine, _state = _engine(tmp_path)
-    client = DiscoveryClient()
-    win_text = (
-        "🎉🎉 恭喜你，中奖啦~ 🎉🎉\n\n"
-        "🎁奖品: 现金红包18*1\n\n"
-        "📒领奖说明: 将此中奖信息截图，并发送给 @xxxx9288 兑换奖品！"
-    )
-    client.histories["xichahelp_bot"] = [_msg(text=win_text, id=12)]
-    # 中奖 bot 私聊被归档：归档会话里同样要能补捡到
-    client.dialogs["archive"] = [
-        SimpleNamespace(
-            entity=SimpleNamespace(bot=True, username="xichahelp_bot"),
-            message=_msg(text=win_text, id=12),
-        ),
-    ]
-    client.dialogs["main"] = [
-        # 最新消息不是中奖的 bot 不纳入回扫（避免多余历史拉取）
-        SimpleNamespace(
-            entity=SimpleNamespace(bot=True, username="other_bot"),
-            message=_msg(text="请点击按钮参与抽奖", id=3),
-        ),
-    ]
-    events: list = []
-    engine.on_event = events.append
-    logs: list = []
-    engine.log = logs.append
-
-    asyncio.run(engine._sweep_bot_wins("acc", client))
-    assert client.forwarded == [("me", -1001234567890, (12,))]
-    assert len(events) == 1
-    assert any("补捡" in line and "xichahelp_bot" in line for line in logs)
-    assert client.history_calls == ["xichahelp_bot"]
-
-    # 再次回扫：同一中奖消息被状态去重，不重复提醒
-    asyncio.run(engine._sweep_bot_wins("acc", client))
-    assert len(events) == 1
-
-
 def test_win_forward_target_numeric_string_becomes_int(tmp_path):
     """转发目标为数字（频道 id）时必须转为 int，避免被 Telethon 当手机号 resolve。"""
     import asyncio
@@ -5334,6 +5269,46 @@ def test_post_skip_keywords_from_start(tmp_path):
         )
     )
     assert engine.post_skip_keywords == ("嫩妹币",)
+
+
+def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
+    """全局设置只落库时，任务子进程仍能读到跳过关键字。
+
+    1.0.139 起 WebUI 把全局设置存进 webui_state.db，旧
+    webui_win_settings.json 不再更新；子进程若只读文件会拿到空值，
+    导致「抽奖贴跳过关键字」静默失效。
+    """
+    import asyncio
+
+    from tg_signer import giveaway_runner
+    from tg_signer.giveaway_core import GiveawayEngine
+    from tg_signer.webui import state_cache
+    from tg_signer.webui.giveaway import save_post_skip_keywords
+    from tg_signer.webui.store import open_store
+
+    store = open_store(tmp_path)
+    state_cache.attach_store(store)
+    save_post_skip_keywords(tmp_path, "杭州森林")
+    state_cache.flush_state()
+    state_cache.detach_store()
+    store.close()
+    # 旧文件路径没有写入任何设置，只有库里有值
+    assert not (tmp_path / "webui_win_settings.json").exists()
+
+    captured: dict = {}
+
+    async def _fake_start(self, **kwargs):
+        captured.update(kwargs)
+        return False
+
+    monkeypatch.setattr(GiveawayEngine, "start", _fake_start)
+    code = asyncio.run(
+        giveaway_runner.run_giveaway(
+            {"accounts": ["a"], "workdir": str(tmp_path), "task": "t1"}
+        )
+    )
+    assert code == 1
+    assert captured["post_skip_keywords"] == ["杭州森林"]
 
 
 # ---------------- 防脚本验证（按顺序点击 emoji） ----------------

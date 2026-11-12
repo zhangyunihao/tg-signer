@@ -632,3 +632,107 @@ def test_correct_result_units_rewrites_stale_denominator():
         combo.ComboTaskBlock._correct_result_units(text, {"done": 0, "total": 0})
         == text
     )
+
+
+# ---- 失败自动重试 ----
+
+
+def test_normalize_auto_retry_times_defaults_and_clamps():
+    """自动重试次数：默认 1 次，非整数回退默认，负数归零，过大夹到上限。"""
+    assert combo.normalize_auto_retry_times(None) == 1
+    assert combo.normalize_auto_retry_times("") == 1
+    assert combo.normalize_auto_retry_times("3") == 3
+    assert combo.normalize_auto_retry_times(0) == 0
+    assert combo.normalize_auto_retry_times(-5) == 0
+    assert combo.normalize_auto_retry_times(999) == combo.COMBO_AUTO_RETRY_MAX
+
+
+@pytest.mark.parametrize(("auto_retries", "rounds"), [(0, 1), (1, 1), (2, 2), (3, 3)])
+def test_auto_retry_rounds_follow_budget(tmp_path, monkeypatch, auto_retries, rounds):
+    """自动重试轮数 = 配置次数：首次提交算 1 轮，用完后保留失败项。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = f"rid-auto-{auto_retries}"
+    details = [_detail(label, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "自动重试",
+        "accounts": "alice",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    calls: list[list[tuple[str, str]]] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        keys = [key for items in groups.values() for key, _ in items]
+        calls.append(keys)
+        return dict.fromkeys(keys, ("失败", "重试失败：超时"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+    units = combo.combo_failed_units(record["details"], subs)
+    run = {"record": record, "details": record["details"]}
+    count = combo.request_combo_retry(view, run, subs, units, auto_retries=auto_retries)
+    assert count == 1
+    _wait_retry_idle(rid)
+
+    assert len(calls) == rounds
+    assert rid not in combo._retry_jobs
+    assert combo.combo_retry_active_count(rid) == 0
+    rec = _current_record(rid)
+    assert rec["status"] == "失败"
+    assert combo.combo_failed_units(rec["details"], subs) == [(label, "alice")]
+
+
+def test_schedule_auto_retry_retries_failed_record(tmp_path, monkeypatch):
+    """收尾后自动重试：读取失败记录，自动跑一轮并回写成功。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-auto-schedule"
+    details = [_detail(label, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "自动重试提交",
+        "accounts": "alice",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    calls: list[list[tuple[str, str]]] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        keys = [key for items in groups.values() for key, _ in items]
+        calls.append(keys)
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+    combo.schedule_auto_retry(rid, subs, tmp_path, 1)
+
+    deadline = time.time() + 5.0
+    while not calls and time.time() < deadline:
+        time.sleep(0.02)
+    _wait_retry_idle(rid)
+    assert calls == [[(label, "alice")]]
+    rec = _current_record(rid)
+    assert rec["status"] == "已完成"
+
+
+def test_schedule_auto_retry_skips_when_disabled(tmp_path, monkeypatch):
+    """自动重试次数为 0 时不提交任何重试任务。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-auto-off"
+    details = [_detail(label, "alice", "失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "关闭自动重试",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    combo.schedule_auto_retry(rid, subs, tmp_path, 0)
+    time.sleep(0.1)
+    assert rid not in combo._retry_jobs

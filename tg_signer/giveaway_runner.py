@@ -22,6 +22,7 @@ spec 为所选抽奖任务配置加上账号与工作目录::
 
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -30,6 +31,8 @@ from tg_signer import NET_UNFINISHED_EXIT_CODE
 from tg_signer.giveaway_core import GiveawayEngine
 from tg_signer.giveaway_state import GiveawayState
 from tg_signer.logger import make_task_logger
+
+logger = logging.getLogger(__name__)
 
 # 网络异常导致本轮扫描未完成时的退出码（来自 tg_signer 包根）：组合任务按
 # 「退出码非 0 即失败」展示进度，若不区分，网络超时导致的空扫描会被当成成功子任务；
@@ -142,6 +145,30 @@ def unfinished_net_exit_code(engine: GiveawayEngine) -> int:
     return NET_UNFINISHED_EXIT_CODE if engine.net_interrupted else 0
 
 
+def _attach_settings_store(workdir: str):
+    """读全局设置前临时接入 WebUI Store；无库或打开失败返回 None。
+
+    1.0.139 起 WebUI 的全局设置只写入 ``webui_state.db``，旧
+    ``webui_win_settings.json`` 不再更新。子进程若继续按文件读取，会把
+    「跳过关键字」「中奖转发目标」等设置读成空，导致配置静默失效。
+    """
+    if not (Path(workdir) / "webui_state.db").is_file():
+        return None
+    from tg_signer.webui import state_cache
+    from tg_signer.webui.store import open_store
+
+    try:
+        store = open_store(workdir, import_legacy=False)
+    except Exception:  # noqa: BLE001 - 打开失败沿用旧文件路径
+        logger.warning("打开 WebUI 存储失败，全局设置回退旧文件", exc_info=True)
+        return None
+    if not store.available:
+        store.close()
+        return None
+    state_cache.attach_store(store)
+    return store
+
+
 async def run_giveaway(spec: dict) -> int:
     account = str(spec.get("account") or "")
     accounts = spec.get("accounts")
@@ -173,23 +200,40 @@ async def run_giveaway(spec: dict) -> int:
     kwargs["chats"] = [
         parse_chat_id(c) if parse_chat_id(c) is not None else c for c in kwargs["chats"]
     ]
+    # 全局设置在 1.0.139 之后只落 webui_state.db：临时接入 Store 读取，
+    # 读完立即断开，避免子进程长时间占用数据库连接
+    settings_store = _attach_settings_store(workdir)
+    try:
+        win_targets = load_win_forward_targets(workdir)
+        win_sweep_limit = load_win_sweep_limit(workdir)
+        win_extra_bots = load_win_extra_bots(workdir)
+        post_skip_keywords = load_post_skip_keywords(workdir)
+        scan_cap = load_giveaway_scan_cap(workdir)
+        global_qps = load_giveaway_global_qps(workdir)
+        max_concurrent = load_giveaway_max_concurrent(workdir)
+        two_way_accounts = sorted(load_two_way_accounts(workdir))
+    finally:
+        if settings_store is not None:
+            from tg_signer.webui import state_cache
+
+            state_cache.detach_store()
+            settings_store.close()
     # 中奖消息转发目标：全局设置（右上角「设置」弹窗配置），多目标列表
     # 数字目标（如 -100xxx 频道 id）需转为 int，否则 Telethon 会当作手机号 resolve
     kwargs["win_forward_target"] = [
-        parse_chat_id(t) if parse_chat_id(t) is not None else t
-        for t in load_win_forward_targets(workdir)
+        parse_chat_id(t) if parse_chat_id(t) is not None else t for t in win_targets
     ]
     # 中奖回扫条数：全局设置，回扫各 bot 私聊最近 N 条消息找中奖通知
-    kwargs["win_sweep_limit"] = load_win_sweep_limit(workdir)
+    kwargs["win_sweep_limit"] = win_sweep_limit
     # 中奖扫描额外机器人：全局设置，除任务扫到的 bot 外也回扫这些 bot
-    kwargs["win_extra_bots"] = load_win_extra_bots(workdir)
+    kwargs["win_extra_bots"] = win_extra_bots
     # 抽奖贴跳过关键字：全局设置，扫描时命中任一关键字的帖子不参与
-    kwargs["post_skip_keywords"] = load_post_skip_keywords(workdir)
+    kwargs["post_skip_keywords"] = post_skip_keywords
     # 频道/群组单轮扫描上限：全局设置，关键词未命中时也按此条数截断
-    kwargs["scan_cap"] = load_giveaway_scan_cap(workdir)
+    kwargs["scan_cap"] = scan_cap
     # 全局调用节奏：右上角「设置」配置，覆盖任务级旧配置（跨账号共享）
-    kwargs["global_qps"] = load_giveaway_global_qps(workdir)
-    kwargs["max_concurrent_accounts"] = load_giveaway_max_concurrent(workdir)
+    kwargs["global_qps"] = global_qps
+    kwargs["max_concurrent_accounts"] = max_concurrent
     engine = GiveawayEngine()
     finished = asyncio.Event()
 
@@ -208,7 +252,7 @@ async def run_giveaway(spec: dict) -> int:
     kwargs["on_finish"] = _on_finish
     kwargs["on_event"] = lambda ev: emit({"kind": "event", "event": ev})
     started = await engine.start(
-        two_way_accounts=sorted(load_two_way_accounts(workdir)),
+        two_way_accounts=two_way_accounts,
         chat_usernames=chat_username_map(workdir),
         **kwargs,
     )

@@ -28,7 +28,11 @@ from tg_signer.webui.auto_leave import _scan_types_of as _leave_scan_types
 from tg_signer.webui.auto_leave import load_config as _load_leave_config
 from tg_signer.webui.auto_leave import load_default_keywords as _load_leave_keywords
 from tg_signer.webui.auto_leave import load_leave_tasks as _load_leave_tasks
-from tg_signer.webui.combo import load_composite_tasks
+from tg_signer.webui.combo import (
+    load_composite_tasks,
+    normalize_auto_retry_times,
+    schedule_auto_retry,
+)
 from tg_signer.webui.common import (
     SELECT_ALL_KEY,
     SOURCE_ROOT,
@@ -473,11 +477,11 @@ class TaskRunnerBlock:
                 "新增任务", icon="add", color="primary", on_click=self.open_dialog
             )
 
-        self.status_label = ui.label("空闲").classes("text-sm text-gray-500")
+        self.status_label = ui.label("当前状态：空闲").classes("text-sm text-gray-500")
 
         # ---- 任务历史 ----
         ui.separator().classes("my-2")
-        self.history_summary = ui.label("").classes("text-sm text-gray-600")
+        self.history_summary = ui.html("").classes("text-sm text-gray-600")
         self.history_table = (
             ui.table(
                 columns=[
@@ -555,6 +559,15 @@ class TaskRunnerBlock:
             "props.row.status === '运行中' || props.row.status === '排队中' "
             "? 'info' : 'grey-6'\">"
             "{{ props.row.status }}</q-badge></q-td>",
+        )
+        # 账号列：多账号只显示「N 个：前几个…」，完整列表放 title，避免撑爆宽表
+        self.history_table.add_slot(
+            "body-cell-accounts",
+            '<q-td :props="props">'
+            '<span :title="props.row.accounts_full" '
+            'style="display: block; max-width: 220px; overflow: hidden; '
+            'text-overflow: ellipsis; white-space: nowrap;">'
+            "{{ props.row.accounts_short }}</span></q-td>",
         )
         # 执行时长列：运行中用 run_javascript 直接改写文本（data-rundur=<任务id>）
         self.history_table.add_slot(
@@ -860,31 +873,55 @@ class TaskRunnerBlock:
             status = r.get("status", "未知")
             if status in counts:
                 counts[status] += 1
-        summary = f"总任务数 {len(visible)} | 运行中 {counts['运行中']} | 已完成 {counts['已完成']} | 失败 {counts['失败']} | 已停止 {counts['已停止']}"
-        self.history_summary.text = summary
+        self.history_summary.content = self._history_summary_html(len(visible), counts)
         self.history_summary.update()
 
         def _id_key(r: dict) -> int:
             v = str(r.get("id") or "")
             return int(v) if v.isdigit() else 0
 
-        rows = [
-            {
-                "id": r.get("id", ""),
-                "time": r.get("start_time", ""),
-                "type": r.get("task_type", ""),
-                "task": r.get("task_name", ""),
-                "accounts": r.get("accounts", ""),
-                "status": r.get("status", ""),
-                "duration": r.get("duration") or "—",
-                "result": r.get("result", ""),
-            }
-            for r in sorted(visible, key=_id_key, reverse=True)
-        ]
+        rows = []
+        for r in sorted(visible, key=_id_key, reverse=True):
+            acc_short, acc_full = list_field_summary(r.get("accounts"))
+            rows.append(
+                {
+                    "id": r.get("id", ""),
+                    "time": r.get("start_time", ""),
+                    "type": r.get("task_type", ""),
+                    "task": r.get("task_name", ""),
+                    "accounts": r.get("accounts", ""),
+                    # 桌面表格只展示缩略账号，完整列表放 title；移动端卡片另行缩略
+                    "accounts_short": acc_short,
+                    "accounts_full": acc_full,
+                    "status": r.get("status", ""),
+                    "duration": r.get("duration") or "—",
+                    "result": r.get("result", ""),
+                }
+            )
         self.history_rows = rows
         self.history_table.rows = rows
         self.history_table.update()
         self._render_history_cards()
+
+    @staticmethod
+    def _history_summary_html(total: int, counts: dict[str, int]) -> str:
+        """历史统计行：标签浅灰、数值加粗，运行中/失败/已完成用状态色区分。"""
+        colors = {
+            "运行中": "#1976d2",
+            "已完成": "#2e7d32",
+            "失败": "#c10015",
+            "已停止": "#111827",
+        }
+        cells = [
+            f'<span style="color: #6b7280">总任务数</span> '
+            f'<b style="color: #111827">{total}</b>'
+        ]
+        for name, value in counts.items():
+            cells.append(
+                f'<span style="color: #6b7280">{name}</span> '
+                f'<b style="color: {colors[name]}">{value}</b>'
+            )
+        return '<span style="color: #d1d5db"> | </span>'.join(cells)
 
     @staticmethod
     def _status_color(status: str) -> str:
@@ -1136,6 +1173,11 @@ class TaskRunnerBlock:
         }
         if start_at:
             record["result"] = f"等待开始时间 {start_at}"
+        if is_combo:
+            # 失败自动重试次数随本次运行记录保存：任务收尾时据此自动重试失败项
+            record["auto_retry_times"] = normalize_auto_retry_times(
+                combo.get("auto_retry_times")
+            )
         # 每个子任务的参与账号（含尚未启动、仍在排队的账号）：进度页据此
         # 把排队中的账号落到对应子任务卡片上，而不是缺行或落到灰色「等待」
         sub_account_maps: Dict[str, list[str]] = {}
@@ -2401,6 +2443,20 @@ class TaskRunnerBlock:
         parts.append(f"耗时 {record['duration']}")
         record["result"] = "，".join(parts)
         update_task_history(record)
+        # 组合任务因失败结束：按模板配置自动重试失败项（后台线程，避免阻塞轮询）
+        if (
+            "组合" in str(record.get("task_type") or "")
+            and str(record.get("status") or "") == "失败"
+        ):
+            try:
+                schedule_auto_retry(
+                    record_id,
+                    run.get("combo_subs") or [],
+                    state.workdir,
+                    record.get("auto_retry_times"),
+                )
+            except Exception:
+                logger.debug("安排组合任务失败自动重试失败", exc_info=True)
         return True
 
     def _finalize_run(self, record_id: str) -> None:
@@ -2456,7 +2512,7 @@ class TaskRunnerBlock:
 
     def _update_status(self) -> None:
         if not self.runs:
-            self.status_label.text = "空闲"
+            self.status_label.text = "当前状态：空闲"
         else:
             parts = []
             for run in self.runs.values():
@@ -2471,8 +2527,8 @@ class TaskRunnerBlock:
                         f"{rec['task_name']}（{rec['accounts']}）已运行 "
                         f"{self._format_duration_ts(run['start_ts'])}"
                     )
-            self.status_label.text = f"运行中 {len(self.runs)} 个任务: " + "; ".join(
-                parts
+            self.status_label.text = (
+                f"当前状态：运行中 {len(self.runs)} 个任务: " + "; ".join(parts)
             )
         self.status_label.update()
 
