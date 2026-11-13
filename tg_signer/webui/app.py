@@ -23,7 +23,7 @@ from tg_signer.webui import io_guard, state_cache, task_service
 from tg_signer.webui.activity import install_activity_tracking, set_active_tab
 from tg_signer.webui.auto_leave import auto_leave_block
 from tg_signer.webui.changelog import changelog_block
-from tg_signer.webui.channel_stats import channel_stats_block
+from tg_signer.webui.channel_stats import CHANNEL_STATS_PAGE_PATH
 from tg_signer.webui.combo import (
     attach_combo_store,
     combo_block,
@@ -453,15 +453,6 @@ def _build_dashboard(container) -> None:
         with (
             ui.dialog().props(
                 "transition-show=fade transition-hide=fade"
-            ) as stats_dialog,
-            ui.card().classes("w-full max-w-4xl") as stats_card,
-        ):
-            pass
-        add_dialog_close_button(stats_dialog)
-
-        with (
-            ui.dialog().props(
-                "transition-show=fade transition-hide=fade"
             ) as changelog_dialog,
             ui.card().classes("w-full max-w-2xl tgs-dialog-card") as changelog_card,
         ):
@@ -471,7 +462,6 @@ def _build_dashboard(container) -> None:
         _users_built = False
         _logs_built = False
         _configs_built = False
-        _stats_built = False
         _changelog_built = False
 
         def _ensure_users() -> None:
@@ -503,18 +493,6 @@ def _build_dashboard(container) -> None:
                 logs_refresh()
                 with ui.row().classes("w-full justify-end tgs-dialog-footer"):
                     ui.button("关闭", on_click=logs_dialog.close).props("outline")
-
-        def _ensure_stats() -> None:
-            """频道统计对话框内容懒构建（仅首次）。"""
-            nonlocal _stats_built
-            if _stats_built:
-                return
-            _stats_built = True
-            with stats_card:
-                ui.label("频道 / 群组统计").classes("text-lg font-semibold")
-                channel_stats_block(state.workdir)
-                with ui.row().classes("w-full justify-end tgs-dialog-footer"):
-                    ui.button("关闭", on_click=stats_dialog.close).props("outline")
 
         def _ensure_changelog() -> None:
             """更新日志对话框内容懒构建（仅首次）。"""
@@ -953,7 +931,8 @@ def _build_dashboard(container) -> None:
                     "用户信息", on_click=lambda: (_ensure_users(), users_dialog.open())
                 )
                 ui.menu_item(
-                    "频道统计", on_click=lambda: (_ensure_stats(), stats_dialog.open())
+                    "频道统计",
+                    on_click=lambda: ui.navigate.to(CHANNEL_STATS_PAGE_PATH),
                 )
                 ui.menu_item(
                     "日志", on_click=lambda: (_ensure_logs(), logs_dialog.open())

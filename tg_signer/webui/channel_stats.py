@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List
 
-from nicegui import ui
+from nicegui import app, ui
 
 from tg_signer.core import get_client, safe_disconnect, timeout_aiter
 from tg_signer.utils import atomic_write_json
@@ -25,6 +25,7 @@ from tg_signer.webui.common import (
     copy_text_to_clipboard,
     format_duration,
     load_account_parallel_limit,
+    state,
     with_select_all,
 )
 from tg_signer.webui.components import (
@@ -33,9 +34,11 @@ from tg_signer.webui.components import (
     exit_fullscreen_button,
 )
 from tg_signer.webui.random_chat import build_account_options, list_session_names
+from tg_signer.webui.theme import MOBILE_DESIGN_CSS
 
 logger = logging.getLogger(__name__)
 
+CHANNEL_STATS_PAGE_PATH = "/channel-stats"
 STATS_FILE = "channel_stats.json"
 STATS_LOG_FILE = "channel_stats.log"
 # 单次网络调用超时（秒）：代理僵死时明确失败而不是永久挂起
@@ -586,3 +589,49 @@ def channel_stats_block(workdir) -> None:
     # 退出全屏悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
     exit_full_btn = exit_fullscreen_button(toggle_fullscreen)
     fullscreen = LogFullscreen(log_area, exit_full_btn)
+
+
+# 频道统计独立页面：与主控台同源的浅色渐变背景 + 白色卡片风格
+_STATS_PAGE_HEAD_STYLE = """
+<style>
+    body { background: linear-gradient(180deg, #eef1f5 0%, #e3e7ee 100%) fixed !important; }
+    .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
+    .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
+</style>
+"""
+
+
+def _build_stats_page() -> None:
+    """在当前页面上下文渲染频道统计内容（更新按钮、图表、进度、日志）。"""
+    with ui.row().classes("w-full items-center gap-2 no-wrap tgs-page-head"):
+        ui.button(icon="arrow_back").props("flat round dense").tooltip(
+            "返回主控台"
+        ).on_click(lambda: ui.navigate.to("/", new_tab=False))
+        ui.label("频道统计").classes("text-xl font-semibold")
+    with ui.card().classes("w-full shadow-sm"):
+        channel_stats_block(state.workdir)
+
+
+@ui.page(CHANNEL_STATS_PAGE_PATH)
+def channel_stats_page() -> None:
+    """频道统计独立页面（菜单打开），与主控台共用同一套访问授权。"""
+    # 延迟导入避免与 app.py 循环依赖（app 模块加载时导入本模块）
+    from tg_signer.webui.app import AUTH_STORAGE_KEY, _auth_gate, _resolve_auth_code
+
+    ui.dark_mode(False)
+    ui.page_title("频道统计 - TG Signer")
+    ui.add_head_html(_STATS_PAGE_HEAD_STYLE)
+    ui.add_head_html(MOBILE_DESIGN_CSS)
+    root = ui.column().classes("w-full gap-3")
+
+    def render_page() -> None:
+        root.clear()
+        with root:
+            _build_stats_page()
+
+    auth_code = _resolve_auth_code(None)
+    if auth_code and app.storage.user.get(AUTH_STORAGE_KEY) != auth_code:
+        # 未通过主控台授权：复用同一个授权验证门，验证通过后原地渲染
+        _auth_gate(root, auth_code, render_page)
+        return
+    render_page()

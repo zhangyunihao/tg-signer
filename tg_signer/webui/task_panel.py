@@ -490,6 +490,8 @@ class TaskRunnerBlock:
                         "label": "执行时间",
                         "field": "time",
                         "align": "left",
+                        # 时间不允许换行：任务名过长时列宽会被挤压，时间断成多行很难读
+                        "style": "white-space: nowrap; min-width: 132px;",
                     },
                     {
                         "name": "type",
@@ -559,6 +561,15 @@ class TaskRunnerBlock:
             "props.row.status === '运行中' || props.row.status === '排队中' "
             "? 'info' : 'grey-6'\">"
             "{{ props.row.status }}</q-badge></q-td>",
+        )
+        # 任务名列：单行截断，完整名称放 title，避免长名字把其他列挤变形
+        self.history_table.add_slot(
+            "body-cell-task",
+            '<q-td :props="props">'
+            '<span :title="props.row.task" '
+            'style="display: block; max-width: 220px; overflow: hidden; '
+            'text-overflow: ellipsis; white-space: nowrap;">'
+            "{{ props.row.task }}</span></q-td>",
         )
         # 账号列：多账号只显示「N 个：前几个…」，完整列表放 title，避免撑爆宽表
         self.history_table.add_slot(

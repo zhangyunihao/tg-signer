@@ -24,6 +24,14 @@ class ReleaseNote:
 # 版本从新到旧排列；首条为最近的变更记录
 RELEASES: tuple[ReleaseNote, ...] = (
     ReleaseNote(
+        "1.0.144",
+        "2026-11-13",
+        (
+            "频道统计由弹窗改为独立页面 /channel-stats，菜单入口直接跳转",
+            "任务历史表格执行时间列不再换行，任务名超长单行省略并悬浮显示全名",
+        ),
+    ),
+    ReleaseNote(
         "1.0.143",
         "2026-11-13",
         (

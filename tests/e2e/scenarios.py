@@ -69,6 +69,7 @@ MAIN_TABS = (
 STANDALONE_PAGES = (
     Scenario("messages", "消息中心", path="/messages"),
     Scenario("combo-progress", "组合任务进度页", path="/combo-progress"),
+    Scenario("channel-stats", "频道统计页", path="/channel-stats"),
 )
 
 MENU_ENTRIES = (
