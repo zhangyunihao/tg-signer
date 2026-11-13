@@ -278,6 +278,16 @@ def _record_text(name: str, rec: Dict) -> str:
     return f"{name}：更新失败 — {rec.get('error') or '无数据'}"
 
 
+def _label_width(text: str) -> int:
+    """估算账号名在图表左侧占用的像素宽度（中文按 11px、其他按 7px）。"""
+    return sum(11 if ord(ch) > 127 else 7 for ch in text)
+
+
+def _chart_height(row_count: int) -> int:
+    """横向条形图高度随账号数增长，避免条目过密导致标签重叠。"""
+    return max(340, 80 + 30 * row_count)
+
+
 def _chart_options(rows: List[tuple]) -> Dict:
     names = [name for name, _ in rows]
     channel = [int(rec.get("channel") or 0) for _, rec in rows]
@@ -286,22 +296,28 @@ def _chart_options(rows: List[tuple]) -> Dict:
         max(0, int(rec.get("limit") or _FREE_LIMIT) - int(rec.get("joined") or 0))
         for _, rec in rows
     ]
+    grid_left = min(max(64, max((_label_width(n) for n in names), default=0) + 12), 150)
     return {
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "legend": {"data": ["频道", "超级群组", "剩余名额"], "top": 4},
-        "grid": {"left": 56, "right": 18, "top": 40, "bottom": 84},
-        "xAxis": {
+        "grid": {"left": grid_left, "right": 18, "top": 40, "bottom": 28},
+        "xAxis": {"type": "value", "minInterval": 1},
+        "yAxis": {
             "type": "category",
             "data": names,
-            "axisLabel": {"rotate": 30, "fontSize": 11},
+            "inverse": True,
+            "axisLabel": {
+                "fontSize": 11,
+                "width": grid_left - 12,
+                "overflow": "truncate",
+            },
         },
-        "yAxis": {"type": "value", "minInterval": 1},
         "series": [
             {
                 "name": "频道",
                 "type": "bar",
                 "stack": "limit",
-                "barMaxWidth": 48,
+                "barMaxWidth": 20,
                 "data": channel,
                 "itemStyle": {"color": "#3b82f6"},
                 "emphasis": {"focus": "series"},
@@ -310,7 +326,7 @@ def _chart_options(rows: List[tuple]) -> Dict:
                 "name": "超级群组",
                 "type": "bar",
                 "stack": "limit",
-                "barMaxWidth": 48,
+                "barMaxWidth": 20,
                 "data": supergroup,
                 "itemStyle": {"color": "#14b8a6"},
                 "emphasis": {"focus": "series"},
@@ -319,7 +335,7 @@ def _chart_options(rows: List[tuple]) -> Dict:
                 "name": "剩余名额",
                 "type": "bar",
                 "stack": "limit",
-                "barMaxWidth": 48,
+                "barMaxWidth": 20,
                 "data": remain,
                 "itemStyle": {"color": "#e5e7eb"},
                 "emphasis": {"focus": "series"},
@@ -364,7 +380,9 @@ def channel_stats_block(workdir) -> None:
                     "text-sm text-gray-400 tgs-empty"
                 )
                 return
-            ui.echart(_chart_options(rows)).classes("w-full").style("height: 340px")
+            ui.echart(_chart_options(rows)).classes("w-full").style(
+                f"height: {_chart_height(len(rows))}px"
+            )
 
     def render_summary() -> None:
         summary_box.clear()

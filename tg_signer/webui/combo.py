@@ -2145,6 +2145,7 @@ class ComboTaskBlock:
                     "done": done,
                     "total": total,
                     "note": note,
+                    "statuses": statuses,
                 }
             )
         return entries
@@ -2301,12 +2302,16 @@ class ComboTaskBlock:
         return list(dict.fromkeys(a for a in accounts if a))
 
     def _render_account_progress_row(self, entry: dict) -> None:
-        """账号进度行：账号、当前步骤、完成数与进度条。"""
+        """账号进度行：账号、当前步骤、完成数与按子任务单元着色的分块进度条。
+
+        进度条与「整体进度」的子任务分块保持一致：一个子任务一个色块，
+        颜色取该账号在这个子任务上的单元状态，部分失败只染对应色块。
+        """
         status = str(entry.get("status") or "未开始")
         color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
         total = int(entry.get("total") or 0)
         done = int(entry.get("done") or 0)
-        ratio = done / total if total else 0.0
+        statuses = [str(st) for st in entry.get("statuses") or []]
         with (
             ui.card()
             .classes("w-full border gap-1 tgs-combo-acc-card")
@@ -2323,9 +2328,29 @@ class ComboTaskBlock:
                 ui.label(str(entry["note"])).classes(
                     "text-xs font-medium text-gray-500"
                 )
-            ui.linear_progress(value=ratio, show_value=False).props(
-                f"rounded color={color}"
-            ).classes("w-full").style("height: 5px")
+            bar = ui.element("div").classes("w-full tgs-prog-seg-row")
+            with bar:
+                if not statuses:
+                    ui.element("div").classes("tgs-prog-seg bg-grey-3")
+                for st in statuses:
+                    ui.element("div").classes(
+                        f"tgs-prog-seg bg-{self.UNIT_STATUS_COLOR.get(st, 'grey-6')}"
+                    )
+            if statuses:
+                bar.tooltip(
+                    "　".join(
+                        f"{key} {statuses.count(key)}"
+                        for key in (
+                            "成功",
+                            "失败",
+                            "进行中",
+                            "中断",
+                            "排队中",
+                            "未开始",
+                        )
+                        if statuses.count(key)
+                    )
+                )
 
     @staticmethod
     def _render_progress_total(summary: dict) -> None:
