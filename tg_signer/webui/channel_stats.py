@@ -251,6 +251,30 @@ async def refresh_stats_for_accounts(
     return store
 
 
+def fire_refresh_stats(workdir, session_dir, accounts) -> None:
+    """在运行中的事件循环里异步刷新指定账号的频道统计（fire-and-forget）。
+
+    抽奖自动加频道、签到明细「重新加入」完成后调用：不阻塞调用方，
+    刷新失败只记 debug 日志，不影响原任务状态。
+    """
+    accounts = [str(a) for a in (accounts or []) if str(a)]
+    if not accounts:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        logger.debug("无运行事件循环，跳过频道统计自动刷新")
+        return
+
+    async def _runner() -> None:
+        try:
+            await refresh_stats_for_accounts(accounts, workdir, session_dir)
+        except Exception:
+            logger.debug("自动刷新频道统计失败", exc_info=True)
+
+    loop.create_task(_runner())
+
+
 def _ordered_records(store: Dict, names: List[str]) -> List[tuple]:
     """按账号管理中的顺序返回统计记录（未知账号排在最后）。"""
     order = {name: idx for idx, name in enumerate(names)}

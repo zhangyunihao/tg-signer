@@ -137,6 +137,22 @@ def giveaway_type_label(cfg: dict) -> str:
     return SOURCE_TYPE_LABELS[giveaway_source_type(cfg)]
 
 
+# 回扫进度文案形如「中奖回扫 (3/19)」「中奖回扫完成 (19/19)」
+_SWEEP_PROGRESS_RE = re.compile(r"\((\d+)/(\d+)\)")
+
+
+def summarize_win_sweep_text(text: str) -> str:
+    """把中奖回扫进度（可能含多账号多段进度）汇总为一条总进度。"""
+    pairs = _SWEEP_PROGRESS_RE.findall(str(text or ""))
+    if not pairs:
+        return str(text or "").strip()
+    done = sum(int(a) for a, _ in pairs)
+    total = sum(int(b) for _, b in pairs)
+    if total <= 0:
+        return str(text or "").strip()
+    return f"已回扫 {done}/{total} 个 bot"
+
+
 # 百宝箱机器人任务默认关键词与回扫条数（已达标消息才可点「点击参与抽奖」）
 BAIBAOXIANG_KEYWORD = "您已获得抽奖资格（已达标）"
 BAIBAOXIANG_SCAN_LIMIT = 200
@@ -1565,8 +1581,13 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         """中奖消息回扫进度（与频道扫描分开展示），结束后展示上次完成进度。"""
         engine = get_engine(name)
         if engine is not None and engine.running:
-            return (getattr(engine, "win_sweep_text", "") or "").strip()
-        return str((tasks.get(name) or {}).get("last_sweep") or "").strip()
+            text = (getattr(engine, "win_sweep_text", "") or "").strip()
+        else:
+            text = str((tasks.get(name) or {}).get("last_sweep") or "").strip()
+        if giveaway_source_type(tasks.get(name) or {}) == SOURCE_WIN:
+            # 中奖扫描：12 个账号各跑一条回扫，汇总成一条总进度展示
+            return summarize_win_sweep_text(text)
+        return text
 
     def joined_count(name: str) -> int:
         """本次运行（运行中实时）或上次运行（结束后持久化）新参与抽奖总数"""
@@ -1745,6 +1766,8 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         last_saved = {"joined": -1, "ts": 0.0}
         # 卡片状态刷新的去重标记：进度没变就不重绘，避免每秒无谓更新
         last_status = {"sig": None}
+        # 本轮真正加入过频道/群组的账号：任务结束后刷新这些账号的频道统计
+        joined_accounts: Set[str] = set()
         # 本次运行序号与日志句柄：反复启动时用「第 N 次启动/结束」分隔线切分日志，
         # 同一份共用日志里也能一眼看出每段属于第几次运行
         run_no = int(cfg.get("run_count") or 0) + 1
@@ -1810,6 +1833,13 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             cb = _GLOBAL_STATUS_CBS.get(engine_key(_n))
             if cb is not None:
                 _apply_status(cb, False)
+            # 本轮有账号自动加入了频道/群组：结束后自动刷新这些账号的频道统计，
+            # 让统计页同步反映最新已加入数量（无实际加入则不触发，避免多余扫描）
+            if joined_accounts:
+                from tg_signer.webui.channel_stats import fire_refresh_stats
+
+                session_dir = str((cfg_done or cfg).get("session_dir") or ".")
+                fire_refresh_stats(workdir, session_dir, sorted(joined_accounts))
 
         def _account_busy(acct: str) -> bool:
             """该账号是否仍被其他运行中的抽奖任务占用（不能并行建立连接）。"""
@@ -1852,6 +1882,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
 
         def _on_event(ev: dict) -> None:
             """引擎事件 → 顶部通知/消息中心 + 持久化（按事件类型分发，见 handle_giveaway_event）"""
+            if ev.get("type") == "join_success":
+                acct = str(ev.get("account") or "").strip()
+                if acct:
+                    joined_accounts.add(acct)
             handle_giveaway_event(client, workdir, ev)
             if ev.get("type") == "channels_full":
                 _start_channels_full_leave(ev)
@@ -2269,11 +2303,22 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                         + ("…" if len(chat_names) > 3 else ""),
                         "chats_summary": _list_text(chat_names, 3),
                         "chats_full": _list_text(chat_names),
-                        "keywords": "、".join(cfg.get("keywords") or []) or "全部链接",
-                        "ignore_hist": (
-                            "是" if cfg.get("ignore_history", True) else "否"
+                        # 中奖扫描不参与抽奖：关键词/重复参与/新参加均无意义
+                        "keywords": (
+                            "—"
+                            if source_type == SOURCE_WIN
+                            else ("、".join(cfg.get("keywords") or []) or "全部链接")
                         ),
-                        "joined": f"{joined_count(name)} 个",
+                        "ignore_hist": (
+                            "—"
+                            if source_type == SOURCE_WIN
+                            else ("是" if cfg.get("ignore_history", True) else "否")
+                        ),
+                        "joined": (
+                            "—"
+                            if source_type == SOURCE_WIN
+                            else f"{joined_count(name)} 个"
+                        ),
                         "last_time": str(cfg.get("last_start_time") or "") or "—",
                         "duration": duration_text,
                         "sweep": _sweep_text(name),
@@ -2486,26 +2531,45 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                                 f"color={_badge_color(running, row['status'])}"
                             )
                             card_badges[n] = badge
-                        card_fields = [
-                            ("类型", row["task_type"]),
-                            ("重复参与", row["ignore_hist"]),
-                            (
-                                "账号",
-                                row["accounts_summary"],
-                                True,
-                                True,
-                                row["accounts_full"],
-                            ),
-                            (
-                                "监控对象",
-                                row["chats_summary"],
-                                True,
-                                True,
-                                row["chats_full"],
-                            ),
-                            ("关键词", row["keywords"], True),
-                        ]
-                        card_fields.append(("新参加", f"{row['joined']}抽奖"))
+                        if row["source_type"] == SOURCE_WIN:
+                            # 中奖扫描只回扫 bot 私聊：隐藏重复参与/关键词/新参加
+                            card_fields = [
+                                (
+                                    "账号",
+                                    row["accounts_summary"],
+                                    True,
+                                    True,
+                                    row["accounts_full"],
+                                ),
+                                (
+                                    "监控对象",
+                                    row["chats_summary"],
+                                    True,
+                                    True,
+                                    row["chats_full"],
+                                ),
+                            ]
+                        else:
+                            card_fields = [
+                                ("类型", row["task_type"]),
+                                ("重复参与", row["ignore_hist"]),
+                                (
+                                    "账号",
+                                    row["accounts_summary"],
+                                    True,
+                                    True,
+                                    row["accounts_full"],
+                                ),
+                                (
+                                    "监控对象",
+                                    row["chats_summary"],
+                                    True,
+                                    True,
+                                    row["chats_full"],
+                                ),
+                                ("关键词", row["keywords"], True),
+                            ]
+                            card_fields.append(("新参加", f"{row['joined']}抽奖"))
                         mobile_card_fields(card_fields)
                         # 中奖回扫：所有任务都显示是否开启，开启时展示回扫进度
                         sweep_text = _card_sweep_state(n)

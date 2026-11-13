@@ -4071,6 +4071,10 @@ class GiveawayEngine:
             chat = await client.join_chat(target)
             title = str(getattr(chat, "title", "") or target)
             self.log(f"[{account}] 已加入 {title}（来自 {label}）")
+            # 发生真实加入：WebUI 据此在任务结束后刷新该账号的频道统计
+            self._emit(
+                {"type": "join_success", "account": account, "chat": str(target)}
+            )
             return True, False
         except Exception as exc:
             msg = str(exc)
@@ -4284,6 +4288,13 @@ class GiveawayEngine:
             try:
                 await client.join_chat(send_target)
                 self.log(f"[{account}] 已加入口令群「{group_name}」")
+                self._emit(
+                    {
+                        "type": "join_success",
+                        "account": account,
+                        "chat": str(send_target),
+                    }
+                )
                 # 成员状态同步后再发言，避免 bot 侧校验不到
                 await asyncio.sleep(3)
             except Exception as exc:
@@ -4428,6 +4439,13 @@ class GiveawayEngine:
             chat = getattr(r, "chat", None)
             if chat is None:
                 await client.join_chat(invite_link)
+                self._emit(
+                    {
+                        "type": "join_success",
+                        "account": account,
+                        "chat": str(invite_link),
+                    }
+                )
                 await asyncio.sleep(3)
                 r = await client.invoke(
                     _raw.functions.messages.CheckChatInvite(hash=invite_hash)
@@ -4532,6 +4550,9 @@ class GiveawayEngine:
                 self.log(f"[{account}] 未加入监控对象「{title}」，已自动加入")
                 self._emit(
                     {"type": "join_resolved", "account": account, "chat": str(chat)}
+                )
+                self._emit(
+                    {"type": "join_success", "account": account, "chat": str(chat)}
                 )
                 return
             except Exception as exc:

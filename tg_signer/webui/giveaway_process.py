@@ -31,6 +31,9 @@ STOP_TIMEOUT = 5.0
 # 读取 events 文件的轮询间隔（秒）
 EVENTS_POLL_INTERVAL = 0.2
 
+# 子进程回报的中奖回扫进度文案形如「中奖回扫 (3/19)」「中奖回扫完成 (19/19)」
+_SWEEP_PROGRESS_RE = re.compile(r"\((\d+)/(\d+)\)")
+
 
 class GiveawayProcess:
     """管理一个抽奖任务子进程，接口与 GiveawayEngine 的展示部分保持一致。
@@ -417,7 +420,23 @@ class GiveawayTaskRunner:
             text = engine.win_sweep_text
             if text and text not in texts:
                 texts.append(text)
+        if str(self._cfg.get("source_type") or "") == "win":
+            # 中奖扫描：把各账号的本轮回扫进度汇总成一条，避免堆多段 x/y
+            done, total = self._win_sweep_counts()
+            if total > 0:
+                return f"已回扫 {done}/{total} 个 bot"
         return "；".join(texts[:3])
+
+    def _win_sweep_counts(self) -> tuple[int, int]:
+        """汇总各账号子进程的本轮回扫进度（已扫 bot 数 / 待扫 bot 数）。"""
+        done = total = 0
+        for engine in self._engines.values():
+            match = _SWEEP_PROGRESS_RE.search(engine.win_sweep_text or "")
+            if match is None:
+                continue
+            done += int(match.group(1))
+            total += int(match.group(2))
+        return done, total
 
     def progress_text(self) -> str:
         active = [engine for engine in self._engines.values() if engine.running]
