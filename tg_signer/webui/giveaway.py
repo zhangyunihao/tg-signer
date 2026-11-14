@@ -166,6 +166,10 @@ SPEAK_ALERTS_MAX = 200
 SPEAK_RETRY_LOGS_FILE = "webui_speak_retry_logs.json"
 SPEAK_RETRY_LOGS_MAX_KEYS = 100
 SPEAK_RETRY_LOGS_MAX_LINES = 200
+# 批量「重发口令」执行日志（纯文本逐行追加，消息中心点「重发中 x/y」查看）
+SPEAK_RETRY_BATCH_LOG_FILE = "webui_speak_retry_batch.log"
+SPEAK_RETRY_BATCH_LOG_MAX_BYTES = 512_000
+SPEAK_RETRY_BATCH_LOG_KEEP_LINES = 1000
 # 报名成功后仍未达标的发言数任务（持久化，消息中心提示还需发言条数）
 SPEECH_ALERTS_FILE = "webui_speech_alerts.json"
 SPEECH_ALERTS_MAX = 200
@@ -476,29 +480,77 @@ async def retry_speak_alert(workdir, alert: dict) -> Tuple[bool, str]:
     return True, f"已在「{group}」重新发送口令「{password}」"
 
 
+def append_speak_batch_log(
+    workdir, message: str
+) -> str:  # tgs-io-allow: 批量重发时单行追加，耗时 <1ms
+    """追加一行批量重发日志，返回带时间戳的整行供界面实时展示。"""
+    line = f"{_alert_time()} {message}"
+    path = Path(workdir) / SPEAK_RETRY_BATCH_LOG_FILE
+    try:
+        if path.exists() and path.stat().st_size >= SPEAK_RETRY_BATCH_LOG_MAX_BYTES:
+            kept = path.read_text(encoding="utf-8").splitlines()[
+                -SPEAK_RETRY_BATCH_LOG_KEEP_LINES:
+            ]
+            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        logger.debug("写入批量重发日志失败", exc_info=True)
+    return line
+
+
+def load_speak_batch_log(
+    workdir, limit: int = SPEAK_RETRY_BATCH_LOG_KEEP_LINES
+) -> List[str]:  # tgs-io-allow: 仅在用户打开重发日志弹窗时读取
+    path = Path(workdir) / SPEAK_RETRY_BATCH_LOG_FILE
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        logger.debug("读取批量重发日志失败", exc_info=True)
+        return []
+    return lines[-limit:]
+
+
 async def retry_all_speak_alerts(
     workdir,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, List[str]]:
     """一键重发：按当前提醒顺序串行重发全部口令，成功即消除该提醒。
 
     串行执行以复用 retry_speak_alert 的账号级重试锁（并发会撞 session
-    数据库锁并阻塞事件循环）；on_progress(当前序号, 总数) 用于界面进度。
+    数据库锁并阻塞事件循环）；on_progress(当前序号, 总数) 用于界面进度，
+    on_log(带时间戳的行) 用于界面实时展示并同步落盘批量重发日志。
     返回 (成功条数, 失败详情列表，每项「群组：原因」)。
     """
     alerts = load_speak_alerts(workdir)
     total = len(alerts)
     ok_count = 0
     failures: List[str] = []
+
+    def _log(text: str) -> None:
+        line = append_speak_batch_log(workdir, text)
+        if on_log is not None:
+            on_log(line)
+
     for idx, alert in enumerate(alerts, 1):
         if on_progress is not None:
             on_progress(idx, total)
+        _log(
+            f"[{idx}/{total}] 账号 {alert.get('account') or ''}"
+            f"「{alert.get('group') or ''}」开始重发口令"
+        )
         ok, detail = await retry_speak_alert(workdir, alert)
         if ok:
             remove_speak_alert(workdir, alert)
             ok_count += 1
+            _log(f"[{idx}/{total}] 成功：{detail}")
         else:
             failures.append(f"{alert.get('group') or ''}：{detail}")
+            _log(f"[{idx}/{total}] 失败：{detail}")
+    _log(f"重发结束：成功 {ok_count} 条，失败 {len(failures)} 条")
     return ok_count, failures
 
 

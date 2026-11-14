@@ -4,9 +4,10 @@
 - 中奖提醒：webui_win_alerts.json（抽奖引擎识别到 bot 私聊中奖消息时写入）
 - 抽奖任务监控对象加入失败提醒：webui_join_alerts.json（加入成功后由任务自动消除）
 - 抽奖过程中记录的未完成发言任务（口令发送失败）：webui_speak_alerts.json
-  （口令发送成功后由任务自动消除）
+  （口令发送成功后由任务自动消除；消息标为已读时同样删除该口令提醒）
 - 口令重试日志：webui_speak_retry_logs.json（「重试」/「重发口令」执行时逐阶段
   追加，消息中心「显示日志」弹窗查看；刷新页面、重启服务后仍保留）
+- 批量重发日志：webui_speak_retry_batch.log（顶部「重发中 x/y」点击查看）
 - 报名成功后仍未达标的发言数任务（还需发言 N 条）：webui_speech_alerts.json
 - 置顶抽奖帖点击参与被弹窗拦下（发言数不够）：webui_speech_insufficient_alerts.json
 - 账号频道/群组已满（自动触发退频道任务）：webui_channels_full_alerts.json
@@ -57,6 +58,7 @@ from tg_signer.webui.giveaway import (
     load_join_alerts,
     load_scan_cap_alerts,
     load_speak_alerts,
+    load_speak_batch_log,
     load_speak_retry_logs,
     load_speech_alerts,
     load_speech_insufficient_alerts,
@@ -520,6 +522,8 @@ def _build_center_page() -> None:
     shown = {"n": READ_PAGE_SIZE}
     # 分批渲染状态：token 递增使旧批次失效，task 指向当前未完成的分批任务
     pending_render = {"token": 0, "task": None}
+    # 批量重发进行中标记：按钮保持可点，点击改为查看实时日志而不是再起一轮
+    retrying = {"on": False}
 
     def visible_messages(messages: List[dict]) -> List[dict]:
         """按当前用户/类型过滤条件取可见消息（未排序）。"""
@@ -531,12 +535,36 @@ def _build_center_page() -> None:
             messages = [m for m in messages if m.get("tag") == type_sel_value]
         return messages
 
+    def refresh_retry_all_btn() -> None:
+        """同步「重发口令（N）」按钮：无待重发时隐藏，重发中不被刷新覆盖进度文案。"""
+        pending_count = len(load_speak_alerts(state.workdir))
+        retry_all_btn.set_visibility(bool(pending_count) or retrying["on"])
+        if not retrying["on"]:
+            retry_all_btn.set_text(
+                f"重发口令（{pending_count}）" if pending_count else "重发口令"
+            )
+
+    def dismiss_speak_alert(m: dict) -> None:
+        """口令失败消息「标为已读」时删除对应口令提醒，不再参与「重发口令」。"""
+        alert = m.get("retry")
+        if alert:
+            remove_speak_alert(state.workdir, alert)
+
     def mark_one(m: dict) -> None:
         keys = message_keys(m)
         if all(key in read_keys for key in keys):
+            # 已读的口令提醒允许再点一次清除：账号被禁言等永久失败否则会一直占着
+            if m.get("retry"):
+                dismiss_speak_alert(m)
+                refresh_retry_all_btn()
+                render_list()
+                refresh_unread_badge()
             return
         read_keys.update(keys)
         save_read_keys(state.workdir, read_keys)
+        if m.get("retry"):
+            dismiss_speak_alert(m)
+            refresh_retry_all_btn()
         render_list()
         refresh_unread_badge()
 
@@ -545,6 +573,9 @@ def _build_center_page() -> None:
         keys = message_keys(m)
         if any(key not in read_keys for key in keys):
             read_keys.update(keys)
+            if m.get("retry"):
+                dismiss_speak_alert(m)
+                refresh_retry_all_btn()
         else:
             for key in keys:
                 read_keys.discard(key)
@@ -553,9 +584,15 @@ def _build_center_page() -> None:
         refresh_unread_badge()
 
     def mark_all_read() -> None:
+        dismissed = False
         for m in visible_messages(collect_messages(state.workdir)):
             read_keys.update(message_keys(m))
+            if m.get("retry"):
+                dismiss_speak_alert(m)
+                dismissed = True
         save_read_keys(state.workdir, read_keys)
+        if dismissed:
+            refresh_retry_all_btn()
         render_list()
         refresh_unread_badge()
 
@@ -590,24 +627,35 @@ def _build_center_page() -> None:
         ui.notify(detail, type="positive" if ok else "negative", multi_line=True)
 
     async def retry_all_speak() -> None:
-        """一键重发：串行重发全部口令提醒，逐条成功消除，结束汇总。"""
+        """一键重发：串行重发全部口令提醒，逐条成功消除，结束汇总。
+
+        重发过程中按钮保持可点并显示「重发中 x/y」，再次点击打开日志弹窗，
+        查看当前进度与每条结果（此前按钮被禁用且无日志入口，看起来像卡死）。
+        """
+        if retrying["on"]:
+            open_retry_all_log()
+            return
         alerts = load_speak_alerts(state.workdir)
         if not alerts:
             ui.notify("没有待重发的口令提醒", type="info")
             return
-        retry_all_btn.disable()
+        retrying["on"] = True
+        retry_all_btn.set_text("重发中…")
         try:
-            retry_all_btn.set_text("重发中…")
 
             def _on_progress(idx: int, total: int) -> None:
                 retry_all_btn.set_text(f"重发中 {idx}/{total}")
 
+            def _on_log(line: str) -> None:
+                # 弹窗未打开时只落盘，打开后按当前会话继续追加
+                retry_all_log_view.push(line)
+
             ok_count, failures = await retry_all_speak_alerts(
-                state.workdir, on_progress=_on_progress
+                state.workdir, on_progress=_on_progress, on_log=_on_log
             )
         finally:
+            retrying["on"] = False
             retry_all_btn.set_text("重发口令")
-            retry_all_btn.enable()
             refresh_all()
         if failures:
             ui.notify(
@@ -786,8 +834,9 @@ def _build_center_page() -> None:
             type_sel.value = ALL_TYPES
             app.storage.user[TYPE_FILTER_STORAGE_KEY] = ALL_TYPES
         type_sel.update()
-        # 只要还有口令提醒就显示「重发口令」（重发成功后随提醒消除自动隐藏）
-        retry_all_btn.set_visibility(bool(load_speak_alerts(state.workdir)))
+        # 只要还有口令提醒就显示「重发口令」（重发成功后随提醒消除自动隐藏）；
+        # 括号内为待重发条数，重发中保持进度文案不被刷新覆盖
+        refresh_retry_all_btn()
         render_list(messages)
         refresh_unread_badge(messages)
 
@@ -850,6 +899,36 @@ def _build_center_page() -> None:
             retry_log_view.push(line)
         retry_log_dialog.open()
 
+    # 批量重发日志弹窗：重发过程中点顶部「重发中 x/y」打开，
+    # 逐条显示账号/群组与成功、失败原因，内容同时落盘，刷新后仍可回看
+    with (
+        ui.dialog().props(
+            "transition-show=fade transition-hide=fade"
+        ) as retry_all_log_dialog,
+        ui.card().classes("w-full max-w-2xl"),
+    ):
+        add_dialog_close_button(retry_all_log_dialog)
+        ui.label("重发口令日志").classes("text-lg font-semibold")
+        retry_all_log_view = (
+            ui.log(max_lines=1000).classes(LOG_AREA_CLASS).style("height: 360px")
+        )
+        retry_all_log_empty = (
+            ui.label("暂无重发日志")
+            .classes("w-full text-sm tgs-log-empty")
+            .style("padding: 1rem")
+        )
+        retry_all_log_empty.set_visibility(False)
+
+    def open_retry_all_log() -> None:
+        """弹窗展示批量重发日志（正在重发时打开可看到实时追加的进度）。"""
+        lines = load_speak_batch_log(state.workdir)
+        retry_all_log_view.clear()
+        retry_all_log_view.set_visibility(bool(lines))
+        retry_all_log_empty.set_visibility(not lines)
+        for line in lines:
+            retry_all_log_view.push(line)
+        retry_all_log_dialog.open()  # tgs-io-allow: NiceGUI 对话框 open()，非文件 IO
+
     with ui.column().classes("w-full gap-3"):
         with ui.row().classes("w-full items-center gap-2 no-wrap tgs-page-head"):
             ui.button(icon="arrow_back").props("flat round dense").on_click(
@@ -860,8 +939,10 @@ def _build_center_page() -> None:
             ui.space()
             with ui.row().classes("items-center gap-1 no-wrap tgs-page-actions"):
                 # 重发口令：与右侧单条重试同数据源，仅存在口令提醒时显示
-                retry_all_btn = ui.button("重发口令", on_click=retry_all_speak).props(
-                    "outline dense color=primary"
+                retry_all_btn = (
+                    ui.button("重发口令", on_click=retry_all_speak)
+                    .props("outline dense color=primary")
+                    .tooltip("重发全部口令提醒；重发中点击可查看日志")
                 )
                 ui.button("全部已读", on_click=mark_all_read).props("outline dense")
                 ui.button(icon="refresh").props("flat round dense").on_click(

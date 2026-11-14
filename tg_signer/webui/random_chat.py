@@ -19,7 +19,7 @@ from nicegui import ui
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
 from tg_signer.utils import atomic_write_json, atomic_write_text
-from tg_signer.webui import task_service
+from tg_signer.webui import state_cache, task_service
 from tg_signer.webui.activity import (
     create_poll_task,
     is_client_alive,
@@ -1513,6 +1513,48 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ui.button(
             "添加任务", icon="add", on_click=lambda: add_dlg.open()
         )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
+
+    # —— 备忘录：纯文本记录，输入后防抖自动保存，失焦立即保存 ——
+    memo_field = "random_chat_memo"
+    memo_text = {"value": str(state_cache.get_setting(workdir, memo_field, "") or "")}
+    memo_task: Dict[str, Optional[asyncio.Task]] = {"handle": None}
+
+    async def _persist_memo() -> None:
+        await asyncio.sleep(0.8)
+        await asyncio.to_thread(
+            state_cache.update_settings, workdir, **{memo_field: memo_text["value"]}
+        )
+
+    def _cancel_memo_task() -> None:
+        handle = memo_task.get("handle")
+        if handle is not None and not handle.done():
+            handle.cancel()
+        memo_task["handle"] = None
+
+    def _on_memo_change(e) -> None:
+        memo_text["value"] = str(e.value or "")
+        _cancel_memo_task()
+        memo_task["handle"] = asyncio.create_task(_persist_memo())
+
+    def _flush_memo() -> None:
+        _cancel_memo_task()
+        asyncio.create_task(
+            asyncio.to_thread(
+                state_cache.update_settings,
+                workdir,
+                **{memo_field: memo_text["value"]},
+            )
+        )
+
+    with ui.card().classes("w-full"):
+        ui.label("备忘录").classes("text-sm font-semibold text-gray-600")
+        ui.textarea(
+            placeholder="随手记录，内容自动保存",
+            value=memo_text["value"],
+        ).classes("w-full").props("borderless autogrow").on_value_change(
+            _on_memo_change
+        ).on("blur", lambda _e: _flush_memo())
+
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
     mobile_state = {"show_all": False}
