@@ -626,32 +626,37 @@ def _build_center_page() -> None:
         refresh_all()
         ui.notify(detail, type="positive" if ok else "negative", multi_line=True)
 
-    async def retry_all_speak() -> None:
-        """一键重发：串行重发全部口令提醒，逐条成功消除，结束汇总。
+    async def retry_all_speak(alerts: Optional[List[dict]] = None) -> None:
+        """按传入（或全部）口令提醒串行重发，逐条成功消除，结束汇总。
 
         重发过程中按钮保持可点并显示「重发中 x/y」，再次点击打开日志弹窗，
-        查看当前进度与每条结果（此前按钮被禁用且无日志入口，看起来像卡死）。
+        查看当前进度与每条结果；重试日志弹窗在开始时打开并清空，只显示本轮。
         """
         if retrying["on"]:
             open_retry_all_log()
             return
-        alerts = load_speak_alerts(state.workdir)
+        if alerts is None:
+            alerts = load_speak_alerts(state.workdir)
         if not alerts:
             ui.notify("没有待重发的口令提醒", type="info")
             return
         retrying["on"] = True
         retry_all_btn.set_text("重发中…")
+        # 清空日志区并打开弹窗：只显示本轮输出（落盘文件保留历史，可回看）
+        retry_all_log_view.clear()
+        retry_all_log_view.set_visibility(True)
+        retry_all_log_empty.set_visibility(False)
+        retry_all_log_dialog.open()  # tgs-io-allow: NiceGUI 弹窗 open()，非文件 IO
         try:
 
             def _on_progress(idx: int, total: int) -> None:
                 retry_all_btn.set_text(f"重发中 {idx}/{total}")
 
             def _on_log(line: str) -> None:
-                # 弹窗未打开时只落盘，打开后按当前会话继续追加
                 retry_all_log_view.push(line)
 
             ok_count, failures = await retry_all_speak_alerts(
-                state.workdir, on_progress=_on_progress, on_log=_on_log
+                state.workdir, alerts=alerts, on_progress=_on_progress, on_log=_on_log
             )
         finally:
             retrying["on"] = False
@@ -929,6 +934,162 @@ def _build_center_page() -> None:
             retry_all_log_view.push(line)
         retry_all_log_dialog.open()  # tgs-io-allow: NiceGUI 对话框 open()，非文件 IO
 
+    # 待发口令弹窗：点击「重发口令」先列出全部待发口令并支持勾选，
+    # 点「重试」按所选条目重发，日志在「重发口令日志」弹窗中实时展示
+    pending: dict = {"alerts": [], "selected": set(), "boxes": []}
+
+    def _pending_selected() -> List[dict]:
+        selected = pending["selected"]
+        return [a for a in pending["alerts"] if speak_retry_log_key(a) in selected]
+
+    def _refresh_pending_state() -> None:
+        """同步「全部勾选」、各行勾选状态、已选计数与重试按钮可用性。"""
+        total = len(pending["alerts"])
+        selected = len(pending["selected"])
+        pending_count_label.set_text(f"已选 {selected}/{total}")
+        all_on = total > 0 and selected == total
+        if pending_select_all.value != all_on:
+            pending_select_all.value = all_on
+        for key, box in pending["boxes"]:
+            if box.value != (key in pending["selected"]):
+                box.value = key in pending["selected"]
+        pending_retry_btn.set_enabled(selected > 0)
+
+    def _pending_toggle(key: str, checked: bool) -> None:
+        if checked:
+            pending["selected"].add(key)
+        else:
+            pending["selected"].discard(key)
+        _refresh_pending_state()
+
+    def _pending_select_all(checked: bool) -> None:
+        if checked:
+            pending["selected"] = {speak_retry_log_key(a) for a in pending["alerts"]}
+        else:
+            pending["selected"] = set()
+        _refresh_pending_state()
+
+    def render_pending_rows() -> None:
+        """按当前待发列表重建行（勾选、已选计数与按钮状态一并同步）。"""
+        pending["boxes"] = []
+        pending_list.clear()
+        with pending_list:
+            for alert in pending["alerts"]:
+                key = speak_retry_log_key(alert)
+                with ui.row().classes("w-full items-start gap-2 no-wrap py-1"):
+                    box = (
+                        ui.checkbox(
+                            value=key in pending["selected"],
+                            on_change=lambda e, k=key: _pending_toggle(
+                                k, bool(e.value)
+                            ),
+                        )
+                        .props("dense")
+                        .classes("mt-0.5")
+                    )
+                    with (
+                        ui.column()
+                        .classes("gap-0 min-w-0 flex-1")
+                        .style("cursor: pointer;")
+                        .on(
+                            "click",
+                            lambda _e, k=key: _pending_toggle(
+                                k, k not in pending["selected"]
+                            ),
+                        )
+                    ):
+                        ui.label(
+                            f"账号 {alert.get('account') or ''}"
+                            f"「{alert.get('group') or ''}」"
+                            f"口令「{alert.get('password') or ''}」"
+                        ).classes("text-sm").style("overflow-wrap: anywhere;")
+                        ui.label(
+                            f"{alert.get('error') or ''}（{alert.get('time') or ''}）"
+                        ).classes("text-xs text-gray-500").style(
+                            "overflow-wrap: anywhere;"
+                        )
+                    ui.button(
+                        icon="delete_outline",
+                        on_click=lambda _e, a=alert: _pending_delete(a),
+                    ).props("flat round dense color=negative").classes("mt-0.5").style(
+                        "min-width: 44px; min-height: 44px"
+                    ).tooltip("删除该待发口令提醒")
+                pending["boxes"].append((key, box))
+        _refresh_pending_state()
+
+    def _pending_delete(alert: dict) -> None:
+        """删除单条口令提醒（不再参与重发），并同步消息中心与顶部按钮计数。"""
+        remove_speak_alert(state.workdir, alert)
+        key = speak_retry_log_key(alert)
+        pending["alerts"] = [
+            a for a in pending["alerts"] if speak_retry_log_key(a) != key
+        ]
+        pending["selected"].discard(key)
+        refresh_all()
+        if not pending["alerts"]:
+            speak_pending_dialog.close()
+            ui.notify("已删除全部待发口令提醒", type="positive")
+            return
+        render_pending_rows()
+        ui.notify(
+            f"已删除：账号 {alert.get('account') or ''}「{alert.get('group') or ''}」",
+            type="positive",
+        )
+
+    def open_speak_pending() -> None:
+        """打开待发口令列表：默认全部勾选，可逐条取消或一键全选。"""
+        alerts = load_speak_alerts(state.workdir)
+        if not alerts:
+            ui.notify("没有待重发的口令提醒", type="info")
+            return
+        pending["alerts"] = alerts
+        pending["selected"] = {speak_retry_log_key(a) for a in alerts}
+        render_pending_rows()
+        speak_pending_dialog.open()  # tgs-io-allow: NiceGUI 弹窗 open()，非文件 IO
+
+    async def _on_pending_retry() -> None:
+        """按勾选条目重发并关闭列表弹窗，日志在重发口令日志弹窗中展示。"""
+        alerts = _pending_selected()
+        if not alerts:
+            ui.notify("请先勾选要重发的口令", type="info")
+            return
+        speak_pending_dialog.close()
+        await retry_all_speak(alerts)
+
+    def on_retry_all_click() -> None:
+        if retrying["on"]:
+            open_retry_all_log()
+            return
+        open_speak_pending()
+
+    with (
+        ui.dialog().props(
+            "transition-show=fade transition-hide=fade"
+        ) as speak_pending_dialog,
+        ui.card().classes("w-full max-w-2xl"),
+    ):
+        add_dialog_close_button(speak_pending_dialog)
+        ui.label("待发口令").classes("text-lg font-semibold")
+        with ui.row().classes("w-full items-center gap-2 no-wrap"):
+            pending_select_all = ui.checkbox(
+                "全部勾选",
+                value=True,
+                on_change=lambda e: _pending_select_all(bool(e.value)),
+            ).props("dense")
+            pending_count_label = ui.label("").classes("text-xs text-gray-500 ml-auto")
+        pending_list = (
+            ui.column()
+            .classes("w-full gap-0 overflow-y-auto")
+            .style("max-height: 46dvh")
+        )
+        with ui.row().classes(
+            "w-full items-center justify-end gap-2 tgs-dialog-footer"
+        ):
+            ui.button("取消", on_click=speak_pending_dialog.close).props("flat dense")
+            pending_retry_btn = ui.button("重试", on_click=_on_pending_retry).props(
+                "unelevated color=primary dense"
+            )
+
     with ui.column().classes("w-full gap-3"):
         with ui.row().classes("w-full items-center gap-2 no-wrap tgs-page-head"):
             ui.button(icon="arrow_back").props("flat round dense").on_click(
@@ -938,11 +1099,11 @@ def _build_center_page() -> None:
             unread_badge = ui.badge("0").props("color=red").classes("text-[10px]")
             ui.space()
             with ui.row().classes("items-center gap-1 no-wrap tgs-page-actions"):
-                # 重发口令：与右侧单条重试同数据源，仅存在口令提醒时显示
+                # 重发口令：先打开待发口令列表勾选，点「重试」执行并展示日志
                 retry_all_btn = (
-                    ui.button("重发口令", on_click=retry_all_speak)
+                    ui.button("重发口令", on_click=on_retry_all_click)
                     .props("outline dense color=primary")
-                    .tooltip("重发全部口令提醒；重发中点击可查看日志")
+                    .tooltip("查看待发口令并勾选重试；重发中点击查看日志")
                 )
                 ui.button("全部已读", on_click=mark_all_read).props("outline dense")
                 ui.button(icon="refresh").props("flat round dense").on_click(

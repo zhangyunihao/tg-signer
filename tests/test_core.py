@@ -402,6 +402,28 @@ async def test_login_bootstrap_is_shared_between_concurrent_workers(
 
 
 @pytest.mark.asyncio
+async def test_login_zero_dialogs_skips_fetch_and_cache(monkeypatch, signer_factory):
+    """签到 login(0)：不拉对话列表，也不写 latest_chats.json。"""
+    import tg_signer.core as core
+
+    calls = {"get_dialogs": 0}
+
+    async def fake_get_dialogs(self, limit):
+        del self, limit
+        calls["get_dialogs"] += 1
+        for _ in ():
+            yield
+
+    patch_client_methods(monkeypatch, core, get_dialogs=fake_get_dialogs)
+    signer = signer_factory()
+
+    await signer.login(0, print_chat=False)
+
+    assert calls["get_dialogs"] == 0
+    assert not (signer.get_user_dir(signer.user) / "latest_chats.json").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("folder_selector", ["Sign", "7"])
 async def test_login_loads_explicit_folder_chats(
     monkeypatch, signer_factory, folder_selector

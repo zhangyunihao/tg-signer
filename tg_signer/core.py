@@ -802,69 +802,75 @@ class BaseUserWorker(Generic[ConfigT]):
                 async with app:
                     me = await self._call_telegram_api("users.GetFullUser", app.get_me)
 
-                    async def load_latest_chats():
-                        selected_folder = None
-                        if folder is None:
-                            chats = []
-                            async for dialog in app.get_dialogs(limit=num_of_dialogs):
-                                chats.append(dialog.chat)
-                        else:
-                            folders = await app.get_folders()
-                            selected_folder = _select_chat_folder(folders, folder)
-                            chats = _explicit_folder_chats(selected_folder)
+                    # 签到只需要发消息，不需要对话列表：num_of_dialogs<=0 时
+                    # 跳过拉取，既省一次 GetDialogs，也避免覆盖频道统计写入的全量缓存
+                    if num_of_dialogs > 0:
 
-                        latest_chats = [
-                            {
-                                "id": chat.id,
-                                "title": chat.title,
-                                "type": chat.type,
-                                "username": chat.username,
-                                "first_name": chat.first_name,
-                                "last_name": chat.last_name,
-                            }
-                            for chat in chats
-                        ]
-                        return chats, latest_chats, selected_folder
+                        async def load_latest_chats():
+                            selected_folder = None
+                            if folder is None:
+                                chats = []
+                                async for dialog in app.get_dialogs(
+                                    limit=num_of_dialogs
+                                ):
+                                    chats.append(dialog.chat)
+                            else:
+                                folders = await app.get_folders()
+                                selected_folder = _select_chat_folder(folders, folder)
+                                chats = _explicit_folder_chats(selected_folder)
 
-                    (
-                        chats,
-                        latest_chats,
-                        selected_folder,
-                    ) = await self._call_telegram_api(
-                        "messages.GetDialogFilters"
-                        if folder is not None
-                        else "messages.GetDialogs",
-                        load_latest_chats,
-                    )
+                            latest_chats = [
+                                {
+                                    "id": chat.id,
+                                    "title": chat.title,
+                                    "type": chat.type,
+                                    "username": chat.username,
+                                    "first_name": chat.first_name,
+                                    "last_name": chat.last_name,
+                                }
+                                for chat in chats
+                            ]
+                            return chats, latest_chats, selected_folder
 
-                    if print_chat:
-                        if selected_folder is not None:
-                            print_to_user(
-                                f"Folder: id: {selected_folder.id}, "
-                                f"name: {selected_folder.name}"
-                            )
-                        for chat in chats:
-                            print_to_user(readable_chat(chat))
-                            if chat_has_forum_topics(chat):
-                                try:
-                                    topics = await asyncio.wait_for(
-                                        self.get_forum_topics(chat.id, limit=20),
-                                        timeout=5,
-                                    )
-                                    for topic in topics:
-                                        print_to_user(f"  {readable_topic(topic)}")
-                                except (asyncio.TimeoutError, errors.RPCError):
-                                    # Keep login robust: many chats don't support
-                                    # forum topics or the current account may not
-                                    # have permissions to read them.
-                                    pass
+                        (
+                            chats,
+                            latest_chats,
+                            selected_folder,
+                        ) = await self._call_telegram_api(
+                            "messages.GetDialogFilters"
+                            if folder is not None
+                            else "messages.GetDialogs",
+                            load_latest_chats,
+                        )
 
-                    atomic_write_json(
-                        self.get_user_dir(me).joinpath("latest_chats.json"),
-                        latest_chats,
-                        indent=4,
-                        default=Object.default,
-                    )
+                        if print_chat:
+                            if selected_folder is not None:
+                                print_to_user(
+                                    f"Folder: id: {selected_folder.id}, "
+                                    f"name: {selected_folder.name}"
+                                )
+                            for chat in chats:
+                                print_to_user(readable_chat(chat))
+                                if chat_has_forum_topics(chat):
+                                    try:
+                                        topics = await asyncio.wait_for(
+                                            self.get_forum_topics(chat.id, limit=20),
+                                            timeout=5,
+                                        )
+                                        for topic in topics:
+                                            print_to_user(f"  {readable_topic(topic)}")
+                                    except (asyncio.TimeoutError, errors.RPCError):
+                                        # Keep login robust: many chats don't support
+                                        # forum topics or the current account may not
+                                        # have permissions to read them.
+                                        pass
+
+                        atomic_write_json(
+                            self.get_user_dir(me).joinpath("latest_chats.json"),
+                            latest_chats,
+                            indent=4,
+                            default=Object.default,
+                        )
                     await self._call_telegram_api(
                         "auth.ExportAuthorization", self.app.save_session_string
                     )
@@ -1263,7 +1269,9 @@ class UserSigner(BaseUserWorker[SignConfigV3]):
         folder: Optional[str] = None,
     ):
         if self.user is None:
-            await self.login(num_of_dialogs, print_chat=True, folder=folder)
+            # 签到只发消息，不需要对话列表：跳过 GetDialogs，避免拖慢启动，
+            # 也不再覆盖频道统计写入的 latest_chats.json 全量缓存
+            await self.login(0, print_chat=False)
 
         config = self.load_config(self.cfg_cls)
         if config.requires_ai:

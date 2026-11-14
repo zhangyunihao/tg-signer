@@ -203,8 +203,6 @@ def build_combo_sub_spec(account: str, sub: dict, workdir) -> Optional[dict]:
         args = ["-w", str(workdir), "-a", account, "run-once", task_name]
     elif "run 定时" in sub_type:
         args = ["-w", str(workdir), "-a", account, "run", task_name]
-    elif "自动化" in sub_type:
-        args = ["-w", str(workdir), "-a", account, "automation", "run", task_name]
     else:
         return None
     return {"label": label, "args": args}
@@ -404,7 +402,7 @@ def stop_run_core(record_id: str) -> tuple[str, Optional[dict]]:
 
 
 def stop_all_runs() -> int:
-    """停止所有运行中的签到/自动化/组合任务，返回实际停止的数量。"""
+    """停止所有运行中的签到/组合任务，返回实际停止的数量。"""
     count = 0
     for record_id in list(TaskRunnerBlock.runs.keys()):
         outcome, _ = stop_run_core(record_id)
@@ -414,12 +412,11 @@ def stop_all_runs() -> int:
 
 
 class TaskRunnerBlock:
-    """签到页执行面板：运行签到/自动化任务；组合任务由「组合任务」tab 复用 _launch 执行"""
+    """签到页执行面板：运行签到任务；组合任务由「组合任务」tab 复用 _launch 执行"""
 
     TASK_TYPES = [
         "签到 (run-once)",
         "签到 (run 定时)",
-        "自动化 (automation run)",
     ]
 
     # 服务进程级共享：所有浏览器标签页看到并管理同一批运行中的任务，
@@ -706,11 +703,6 @@ class TaskRunnerBlock:
         workdir = state.workdir
         if "签到" in task_type:
             return list_task_names("signer", workdir)
-        elif "自动化" in task_type:
-            root = get_workdir(workdir) / "automations"
-            if not root.is_dir():
-                return []
-            return sorted(p.name for p in root.iterdir() if p.is_dir())
         elif "抽奖" in task_type:
             store = _load_giveaway_store(state.workdir)
             return sorted(
@@ -1037,8 +1029,6 @@ class TaskRunnerBlock:
             return ["-w", workdir, "-a", account, "run-once", task_name]
         elif "run 定时" in task_type:
             return ["-w", workdir, "-a", account, "run", task_name]
-        elif "自动化" in task_type:
-            return ["-w", workdir, "-a", account, "automation", "run", task_name]
         return []
 
     def start_task(self) -> None:

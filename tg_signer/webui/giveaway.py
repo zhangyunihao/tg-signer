@@ -514,17 +514,21 @@ def load_speak_batch_log(
 
 async def retry_all_speak_alerts(
     workdir,
+    alerts: Optional[List[dict]] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
     on_log: Optional[Callable[[str], None]] = None,
 ) -> Tuple[int, List[str]]:
-    """一键重发：按当前提醒顺序串行重发全部口令，成功即消除该提醒。
+    """批量重发：按传入提醒顺序串行重发口令，成功即消除该提醒。
 
-    串行执行以复用 retry_speak_alert 的账号级重试锁（并发会撞 session
-    数据库锁并阻塞事件循环）；on_progress(当前序号, 总数) 用于界面进度，
-    on_log(带时间戳的行) 用于界面实时展示并同步落盘批量重发日志。
+    alerts 为空时取当前全部口令提醒（旧的「一键重发」行为）；消息中心
+    「待发口令」弹窗会传入勾选后的子集。串行执行以复用 retry_speak_alert
+    的账号级重试锁（并发会撞 session 数据库锁并阻塞事件循环）；
+    on_progress(当前序号, 总数) 用于界面进度，on_log(带时间戳的行) 用于
+    界面实时展示并同步落盘批量重发日志。
     返回 (成功条数, 失败详情列表，每项「群组：原因」)。
     """
-    alerts = load_speak_alerts(workdir)
+    if alerts is None:
+        alerts = load_speak_alerts(workdir)
     total = len(alerts)
     ok_count = 0
     failures: List[str] = []

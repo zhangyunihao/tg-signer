@@ -1220,7 +1220,7 @@ def _check_auth_code(input_code: str, auth_code: str) -> tuple[bool, str]:
 
 
 # —— 页面初始化科学上网检查 ——
-# 所有任务功能（签到/自动化/监控/抽奖等）都依赖能连上 Telegram，
+# 所有任务功能（签到/抽奖等）都依赖能连上 Telegram，
 # 页面初始化时通过 TG_PROXY（未配置则直连）对 Telegram DC 做一次 TCP 握手验证。
 _NETWORK_CHECK_TIMEOUT = 8.0
 

@@ -195,6 +195,32 @@ async def test_retry_all_speak_alerts_keeps_failed_alerts(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_retry_all_speak_alerts_accepts_selected_subset(tmp_path, monkeypatch):
+    """消息中心「待发口令」勾选后重试：只重发传入的提醒，未勾选的保留。"""
+    alerts = [
+        {**_speak_alert(tmp_path), "group": "群A", "password": "口令A"},
+        {**_speak_alert(tmp_path), "group": "群B", "password": "口令B"},
+    ]
+    for a in alerts:
+        giveaway._handle_speak_event(None, tmp_path, {"type": "speak_failed", **a})
+
+    client = _FakeClient()
+    monkeypatch.setattr(giveaway, "get_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(giveaway, "safe_disconnect", _noop_disconnect)
+
+    selected = [a for a in giveaway.load_speak_alerts(tmp_path) if a["group"] == "群B"]
+    ok_count, failures = await giveaway.retry_all_speak_alerts(
+        tmp_path, alerts=selected
+    )
+    assert ok_count == 1
+    assert failures == []
+    # 只有勾选的「群B」被重发并消除提醒，「群A」仍留在待发列表
+    assert [m for _chat, m in client.sent] == ["口令B"]
+    remaining = giveaway.load_speak_alerts(tmp_path)
+    assert [a["group"] for a in remaining] == ["群A"]
+
+
+@pytest.mark.asyncio
 async def test_retry_logs_persist_for_log_button(tmp_path, monkeypatch):
     """重试日志落盘：清内存缓存重读（等价刷新/重启）后日志按钮数据源仍在。"""
     alert = _speak_alert(tmp_path)

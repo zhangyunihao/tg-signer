@@ -13,32 +13,25 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
 
 ## Current Code Facts
 - Project type: Python 3.10+ tool whose only user-facing entry is the WebUI. The console script `tg-signer-plus = tg_signer.__main__:signer` only exposes the `webgui` start command; all task operations happen in the WebUI, whose subprocesses run via `tg_signer/task_runner.py`.
-- The main capabilities are split into 3 parts:
+- The main capabilities are split into 2 parts:
   - Check-in: `UserSigner` in `tg_signer/core.py`
-  - Automation rule engine: `tg_signer/automation/`
   - Optional WebUI: `tg_signer/webui/`
-- The legacy `monitor` module (`UserMonitor` / `MonitorConfig`) has been removed. Message-watching capabilities live in the `automation` subsystem (`external_forward`, `ai_reply`, etc.). Legacy `monitors/` directories and `monitor` entries in old backups are simply ignored.
+- The legacy `monitor` module (`UserMonitor` / `MonitorConfig`) and the `automation` rule engine have both been removed. Legacy `monitors/` and `automations/` directories in old workdirs are simply ignored.
 - Check-in history/record persistence has been removed. `UserSigner` tracks the current day's sign state only in memory; after a process restart it signs once if that day's scheduled time has already passed.
-- Automation configs support `config.json`, `config.yaml`, and `config.yml`. Resolution order is JSON first, then YAML. YAML requires `pyyaml`.
 - LLM configuration supports two sources:
   - Environment variables: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`
   - Workdir file: `<workdir>/.openai_config.json`
 - The current default model in code is `gpt-4o` (see `tg_signer/ai_tools.py`).
-- The current WebUI manages signer configs; it is not an automation config editor.
+- The current WebUI manages signer configs.
 
 ## Key Directories
 - `tg_signer/cli/`: Start command (`webgui`) definition only. All other CLI commands have been removed; internal task subprocesses use `tg_signer/task_runner.py`.
-- `tg_signer/task_runner.py`: Internal subprocess entry (`python -m tg_signer.task_runner`) used by the WebUI to run sign run/run-once and automation run; not a user-facing command.
+- `tg_signer/task_runner.py`: Internal subprocess entry (`python -m tg_signer.task_runner`) used by the WebUI to run sign run/run-once; not a user-facing command.
 - `tg_signer/core.py`: `BaseUserWorker`, `UserSigner`, Telegram API wrappers, rate limiting, and FloodWait retry handling.
-- `tg_signer/config.py`: Pydantic config models and backward-compatibility migration logic for check-in and automation.
-- `tg_signer/automation/engine.py`: Automation executor `UserAutomation`.
-- `tg_signer/automation/handlers.py`: Built-in handlers, template rendering, and plugin loading.
-- `tg_signer/automation/models.py`: `Event`, `AutomationContext`, and `RuleStateStore`.
+- `tg_signer/config.py`: Pydantic config models and backward-compatibility migration logic for check-in.
 - `tg_signer/ai_tools.py`: OpenAI configuration and image/text capability wrappers.
 - `tg_signer/webui/`: NiceGUI WebUI; data read/write logic is mainly in `webui/data.py`.
-- `docs/automation_usage.md`: Automation usage documentation.
-- `docs/automation_design.md`: Internal automation design documentation.
-- `tests/`: pytest test suite; there is already coverage for CLI, automation, and message thread id behavior.
+- `tests/`: pytest test suite; there is already coverage for CLI and message thread id behavior.
 
 ## Local Environment Conventions (Must Follow)
 - Always prefer the repository virtual environment (`.venv` or `venv`). Do not use the system Python directly.
@@ -60,14 +53,10 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
 - Internal task subprocess entry (used by the WebUI/combo_runner, not for direct use):
   - `python -m tg_signer.task_runner -w <workdir> -a <account> run-once <task_name>`
   - `python -m tg_signer.task_runner -w <workdir> -a <account> run <task_name>`
-  - `python -m tg_signer.task_runner -w <workdir> -a <account> automation run <task_name>`
 
 ## Config And State Paths
 - The default CLI workdir is `.signer`, overridable via the global `--workdir`.
 - Check-in config: `<workdir>/signs/<task>/config.json`
-- Automation config: `<workdir>/automations/<task>/config.json|yaml|yml`
-- Automation state: `<workdir>/automations/<task>/state.json`
-- Automation plugins: `<workdir>/handlers/*.py`
 - User cache:
   - `<workdir>/users/<user_id>/me.json`
   - `<workdir>/users/<user_id>/latest_chats.json`
@@ -98,11 +87,11 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
 - 产物位置：`dist/tg_signer_plus-{version}-py3-none-any.whl` 和 `dist/tg_signer_plus-{version}.tar.gz`。
 
 ## Change Strategy
-- Automation first: new rule-driven capabilities should go into `tg_signer/automation/`. Do not reintroduce the removed `monitor` module.
+- Do not reintroduce the removed `monitor` / `automation` subsystems.
 - Preserve compatibility: when changing config models, keep the `BaseJSONConfig.load()` compatibility chain working, especially the migration logic for `SignConfigV1/V2/V3`.
 - Telegram API calls must reuse existing wrappers: prefer `BaseUserWorker._call_telegram_api()`, `get_client()`, and `get_proxy()`. Do not bypass the unified rate limiting and FloodWait handling.
 - Do not reintroduce user-facing CLI commands: the CLI surface is intentionally limited to `webgui`; task execution goes through `tg_signer/task_runner.py`.
-- Confirm WebUI scope before changing it: `webui/data.py` currently only handles `signer` configs. Do not assume it already covers `automation`.
+- Confirm WebUI scope before changing it: `webui/data.py` currently only handles `signer` configs.
 
 ## Security And Privacy
 - Never commit any sessions or sensitive information, for example:
@@ -117,8 +106,6 @@ This file guides agents/developers collaborating in the `tg-signer` repository. 
 - When CLI parameters, capability boundaries, directory structure, or config formats change, at minimum check and update:
   - `README.md`
   - `README_EN.md` (if the change is user-facing)
-  - `docs/automation_usage.md` (if automation is involved)
-  - `docs/automation_design.md` (if internal automation mechanics are involved)
   - The corresponding tests in `tests/`
 - When adding or fixing CLI behavior, prefer adding/updating existing CLI tests first.
 

@@ -4,7 +4,6 @@
 
     python -m tg_signer.task_runner -w <workdir> -a <account> run-once <task>
     python -m tg_signer.task_runner -w <workdir> -a <account> run <task> [task...]
-    python -m tg_signer.task_runner -w <workdir> -a <account> automation run <task>
 
 执行逻辑与原 CLI 对应命令完全一致：日志写入 stdout 由 WebUI 解析，
 任一异常以非 0 退出码结束。
@@ -36,9 +35,6 @@ def _parse(argv: list[str]) -> tuple[str, str, list[str]]:
         else:
             break
     rest = argv[i:]
-    # "automation run" 两段式动作归一为单段
-    if rest and rest[0] == "automation" and len(rest) >= 2 and rest[1] == "run":
-        rest = [f"{rest[0]}-run", *rest[2:]]
     return workdir, account, rest
 
 
@@ -68,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     workdir, account, rest = _parse(list(sys.argv[1:] if argv is None else argv))
     if not rest:
         print(
-            "缺少任务动作参数（run-once / run / automation run）",
+            "缺少任务动作参数（run-once / run）",
             file=sys.stderr,
             flush=True,
         )
@@ -92,8 +88,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from tg_signer.locks import acquire_task_locks, release_task_locks
 
-    lock_kind = "automation" if action == "automation-run" else "sign"
-    locks = acquire_task_locks(workdir, [account], lock_kind, task_names)
+    locks = acquire_task_locks(workdir, [account], "sign", task_names)
     if locks is None:
         print(
             f"任务已在运行，拒绝重复启动: {account} / {', '.join(task_names)}",
@@ -107,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             from tg_signer.core import UserSigner
 
             # 进程级兜底超时：代理长时间不可用时任务能明确失败退出，
-            # 而不是永远停留在"运行中"（长驻型 run/automation-run 不限时长）
+            # 而不是永远停留在"运行中"（长驻型 run 不限时长）
             try:
                 run_once_timeout = float(
                     os.environ.get("TG_SIGNER_RUN_ONCE_TIMEOUT") or 1800
@@ -143,11 +138,6 @@ def main(argv: list[str] | None = None) -> int:
                 loop.run_until_complete(asyncio.gather(*coros))
             finally:
                 loop.close()
-        elif action == "automation-run":
-            from tg_signer.automation import UserAutomation
-
-            automation = UserAutomation(task_name=task_names[0], **kwargs)
-            automation.app_run(automation.run())
         else:
             print(f"未知任务动作: {action}", file=sys.stderr, flush=True)
             return 2

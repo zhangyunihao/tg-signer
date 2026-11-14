@@ -21,7 +21,7 @@ async def stop_all_tasks(workdir) -> Dict[str, int]:
 
     counts: Dict[str, int] = {}
     # 子进程类任务需要等进程真正退出（每个最长 5 秒），放线程里避免阻塞界面
-    counts["签到/组合/自动化"] = await asyncio.to_thread(stop_all_runs)
+    counts["签到/组合"] = await asyncio.to_thread(stop_all_runs)
     counts["自动抽奖"] = await asyncio.to_thread(stop_all_giveaway_tasks, workdir)
     counts["随机发言"] = await stop_all_random_chat_tasks(workdir)
     counts["批量退频道"] = stop_all_leave_tasks(workdir)
