@@ -179,8 +179,6 @@ class GiveawayProcess:
             "delay_min": cfg.get("delay_min") or 0,
             "delay_max": cfg.get("delay_max") or 0,
             "confirm_wait": cfg.get("confirm_wait") or 8,
-            "rescue_interval_min": cfg.get("rescue_interval_min") or 0,
-            "rescue_limit": cfg.get("rescue_limit") or 10,
             "win_detect": bool(cfg.get("win_detect", True)),
             # 限流保护：加入/解析节奏与配额（None 表示沿用引擎默认值）
             "join_pace_min": cfg.get("join_pace_min"),

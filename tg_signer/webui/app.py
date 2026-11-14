@@ -763,6 +763,9 @@ def _build_dashboard(container) -> None:
                     except Exception as exc:  # noqa: BLE001
                         notify_error(exc)
                         return
+                    # 设置写入是 0.5 秒防抖：这里立即落库，避免用户马上启动
+                    # 任务时子进程仍读到旧值（表现为「改了设置没生效」）
+                    await run.io_bound(state_cache.flush_state)
                     ui.notify("设置已保存，新启动的抽奖任务生效", type="positive")
                     dialog.close()
 

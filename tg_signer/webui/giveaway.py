@@ -2,7 +2,7 @@
 
 任务分三种类型：频道/群组扫描、百宝箱扫描（直接扫机器人私聊的已达标消息）、
 中奖扫描（只回扫机器人私聊的中奖通知，不参与抽奖）。
-触发方式：任务启动时自动扫描历史消息，开启补漏后按间隔周期性重拉最近消息。
+触发方式：任务启动时扫描一次历史消息并完成参与，扫描完成后任务结束。
 账号会话/授权检测/从 TG 更新对话列表等能力复用 random_chat 模块。
 """
 
@@ -66,7 +66,6 @@ from tg_signer.webui.random_chat import (
     list_session_names,
     parse_chat_id,
     schedule_auth_checks,
-    update_account_chats,
 )
 from tg_signer.webui.store import runtime as store_runtime
 
@@ -1265,8 +1264,6 @@ _CFG_FIELDS = {
     "delay_max": lambda: 10,
     "confirm_wait": lambda: 8,
     "max_joins": lambda: None,
-    "rescue_interval_min": lambda: 0,  # 补漏扫描间隔（分钟），0=关闭（默认关闭）
-    "rescue_limit": lambda: 10,  # 每次补漏每频道重拉条数
     "win_detect": lambda: True,  # 中奖识别：bot 私聊命中关键词时转发提醒
     "pinned": lambda: False,  # 列表置顶：仅影响任务展示顺序
     # —— 限流保护（任务级）——
@@ -1462,8 +1459,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 "delay_max": int(cfg.get("delay_max") or 0),
                 "confirm_wait": int(cfg.get("confirm_wait") or 0),
                 "max_joins": (int(cfg["max_joins"]) if cfg.get("max_joins") else None),
-                "rescue_interval_min": max(0, int(cfg.get("rescue_interval_min") or 0)),
-                "rescue_limit": max(1, int(cfg.get("rescue_limit") or 10)),
                 # 中奖识别配置（转发目标/Server酱为消息中心全局设置）
                 "win_detect": bool(cfg.get("win_detect", True)),
                 # 列表置顶（仅影响任务展示顺序）
@@ -1711,9 +1706,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         ignore_hist_switch.value = bool(cfg.get("ignore_history", True))
         delay_min_input.value = cfg["delay_min"]
         delay_max_input.value = cfg["delay_max"]
-        rescue_interval_input.value = cfg.get("rescue_interval_min") or 30
-        rescue_limit_input.value = cfg.get("rescue_limit") or 10
-        rescue_switch.value = bool(cfg.get("rescue_interval_min"))
         win_switch.value = bool(cfg.get("win_detect", True))
         join_pace_min_input.value = cfg.get("join_pace_min")
         join_pace_max_input.value = cfg.get("join_pace_max")
@@ -1722,7 +1714,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         join_flood_buffer_input.value = cfg.get("join_flood_buffer")
         resolve_pace_min_input.value = cfg.get("resolve_pace_min")
         resolve_pace_max_input.value = cfg.get("resolve_pace_max")
-        _apply_rescue_visibility()
         _apply_source_visibility()
         for el in (
             account_select,
@@ -1738,8 +1729,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             ignore_hist_switch,
             delay_min_input,
             delay_max_input,
-            rescue_interval_input,
-            rescue_limit_input,
             win_switch,
             join_pace_min_input,
             join_pace_max_input,
@@ -1760,6 +1749,8 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         add_dlg_submit.update()
 
     def open_add_dialog() -> None:  # tgs-io-allow: 对话框打开时一次性读取
+        # 打开前重读本地账号/频道缓存，替代原来的刷新图标
+        refresh_options()
         _set_dialog_mode(None)
         add_dlg.open()
 
@@ -1767,6 +1758,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         cfg = tasks.get(name)
         if cfg is None:
             return
+        refresh_options()
         _fill_form(cfg)
         _set_dialog_mode(None)
         ui.notify("已复制任务参数，可修改后点击「确定添加」", type="positive")
@@ -1780,6 +1772,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         if task_running(name):
             ui.notify(f"任务 #{name} 正在运行，请先停止再编辑", type="warning")
             return
+        refresh_options()
         _fill_form(cfg)
         _set_dialog_mode(str(name))
         add_dlg.open()
@@ -2040,12 +2033,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             )
             delay_min = max(0, int(delay_min_input.value or 0))
             delay_max = max(0, int(delay_max_input.value or 0))
-            rescue_interval_min = (
-                max(0, int(rescue_interval_input.value or 0))
-                if rescue_switch.value
-                else 0
-            )
-            rescue_limit = max(1, int(rescue_limit_input.value or 10))
             join_pace_min = max(0, int(join_pace_min_input.value or 0))
             join_pace_max = max(0, int(join_pace_max_input.value or 0))
             join_hourly_cap = max(0, int(join_hourly_cap_input.value or 0))
@@ -2059,7 +2046,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 else None
             )
         except (TypeError, ValueError):
-            ui.notify("参与上限/延迟/补漏/限流参数需为数字", type="warning")
+            ui.notify("参与上限/延迟/限流参数需为数字", type="warning")
             return None
         if delay_min > delay_max:
             delay_min, delay_max = delay_max, delay_min
@@ -2094,8 +2081,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             "delay_min": delay_min,
             "delay_max": delay_max,
             "confirm_wait": 8,
-            "rescue_interval_min": rescue_interval_min,
-            "rescue_limit": rescue_limit,
             "win_detect": True if is_win else bool(win_switch.value),
             "pinned": False,
             "join_pace_min": join_pace_min,
@@ -2392,11 +2377,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             # 移动端卡片操作按钮：随状态变化切换「启动/停止」显隐
             card_start_btns: dict = {}
             card_stop_btns: dict = {}
-            # 「排队中」也算运行态（橙色）；「扫描中」/「常驻待命中」也是运行态
+            # 「排队中」也算运行态（橙色）；「扫描中」也是运行态
             running_expr = (
                 "props.row.status.startsWith('运行中')"
                 " || props.row.status.startsWith('扫描中')"
-                " || props.row.status.startsWith('常驻待命中')"
                 " || props.row.status.startsWith('停止中')"
                 " || props.row.status.startsWith('排队中')"
             )
@@ -3018,40 +3002,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 .props("use-chips")
             )
             attach_select_all(account_select)
-            ui.button(icon="refresh", on_click=lambda: refresh_options()).props(
-                "flat round"
-            ).tooltip("刷新账号/频道")
-
-            async def update_chats_from_tg() -> None:
-                accounts = list(account_select.value or [])
-                if not accounts:
-                    accounts = list_session_names(
-                        Path(default_session_dir or "."), workdir
-                    )
-                if not accounts:
-                    ui.notify("没有可用账号", type="warning")
-                    return
-                update_btn.disable()
-
-                def _log(msg: str) -> None:
-                    log_buf.append(f"{datetime.now():%H:%M:%S} {msg}")
-
-                try:
-                    _log(f"开始从 Telegram 更新 {len(accounts)} 个账号的对话列表...")
-                    for a in accounts:
-                        await update_account_chats(
-                            a, Path(default_session_dir or "."), workdir, _log
-                        )
-                    refresh_options()
-                    ui.notify("频道列表已从 Telegram 更新", type="positive")
-                finally:
-                    update_btn.enable()
-
-            update_btn = (
-                ui.button(icon="sync", on_click=update_chats_from_tg)
-                .props("flat round")
-                .tooltip("从TG更新频道")
-            )
 
         with ui.column().classes("w-full gap-2") as channel_pick_row:
             with ui.row().classes("items-end w-full gap-2 no-wrap"):
@@ -3121,36 +3071,15 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 )
             return low_input, high_input
 
-        # 高级参数（参与延迟、补漏节奏、限流配额）统一收进折叠区：
+        # 高级参数（参与延迟、限流配额）统一收进折叠区：
         # 添加任务默认只需填频道与关键词，首屏不再被这些调优项撑出一屏滚动
-        with ui.expansion("高级参数（延迟、补漏与限流）", icon="shield").classes(
+        with ui.expansion("高级参数（延迟与限流）", icon="shield").classes(
             "w-full"
         ) as rate_limit_expansion:
-            rescue_switch = ui.switch(
-                "启用历史补漏扫描",
-                value=False,
-                on_change=lambda: _apply_rescue_visibility(),
-            )
             with ui.row().classes("items-end w-full gap-3 flex-wrap") as delay_row:
                 delay_min_input, delay_max_input = _range_inputs(
                     "参与前随机延迟（秒）", low=3, high=10, max_value=600
                 )
-
-            with ui.row().classes("items-end w-full gap-3 flex-wrap"):
-                rescue_interval_input = ui.number(
-                    label="补漏扫描间隔（分钟）",
-                    value=30,
-                    min=1,
-                    max=1440,
-                    format="%d",
-                ).classes("w-52")
-                rescue_limit_input = ui.number(
-                    label="补漏重拉条数/频道",
-                    value=10,
-                    min=1,
-                    max=100,
-                    format="%d",
-                ).classes("w-44")
 
             with ui.row().classes("items-end w-full gap-3 flex-wrap") as join_limit_row:
                 join_pace_min_input, join_pace_max_input = _range_inputs(
@@ -3197,18 +3126,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 value=True,
             )
 
-        def _apply_rescue_visibility() -> None:
-            """补漏项：中奖扫描没有频道可重拉，只保留回扫间隔。"""
-            source_type = str(source_type_toggle.value or SOURCE_CHANNEL)
-            is_win = source_type == SOURCE_WIN
-            visible = bool(rescue_switch.value)
-            rescue_interval_input.visible = visible
-            rescue_limit_input.visible = visible and not is_win
-            # 中奖扫描只剩补漏间隔可调：未开补漏时整块高级参数区没有可调项，
-            # 隐藏折叠栏避免白占高度；其余任务类型始终保留入口
-            if is_win:
-                rate_limit_expansion.visible = visible
-
         def _apply_source_visibility() -> None:
             """按任务类型切换表单项：机器人任务只保留与回扫相关的配置。
 
@@ -3224,8 +3141,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             bot_scan_limit_input.visible = is_bot_like
             channel_pick_row.visible = not is_bot_like
             auto_join_switch.visible = not is_bot_like
-            # 机器人任务不自动加群：TG 频道列表更新与加入配额/节奏都无意义
-            update_btn.visible = not is_bot_like
+            # 机器人任务不自动加群：加入配额/节奏选项都无意义
             join_limit_row.visible = not is_bot_like
             join_flood_buffer_input.visible = not is_bot_like
             # 中奖扫描：参与/频道相关选项一律隐藏
@@ -3246,7 +3162,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             if is_win:
                 auto_join_switch.value = False
                 auto_scan_switch.value = True
-            _apply_rescue_visibility()
             for el in (
                 bot_username_input,
                 bot_scan_limit_input,
@@ -3259,18 +3174,14 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 delay_row,
                 rate_limit_expansion,
                 win_switch,
-                update_btn,
                 join_limit_row,
                 join_flood_buffer_input,
-                rescue_interval_input,
-                rescue_limit_input,
             ):
                 try:
                     el.update()
                 except Exception:
                     logger.debug("切换任务类型表单项失败", exc_info=True)
 
-        _apply_rescue_visibility()
         _apply_source_visibility()
 
         with ui.expansion("参与规则与风险", icon="help_outline").classes("w-full"):
@@ -3285,11 +3196,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 "消息并点击「点击参与抽奖」，无需监控频道、也不会自动加群。\n"
                 "「中奖扫描」只回扫该 bot 私聊里的中奖通知并提醒，不参与抽奖、不加群；"
                 "机器人用户名留空时回扫全部已知机器人（即抽奖任务参与过的 bot）。\n"
-                "补漏扫描按设定间隔重拉各频道最近若干条消息，捞回因网络异常/中断漏掉"
-                "的抽奖帖；连续多轮失败会自动暂停一段时间。\n"
                 "中奖识别会在 bot 私聊出现中奖消息时转发提醒并写入消息中心；转发目标"
-                "与微信推送（Server酱）在右上角消息中心统一设置，任务启动与每轮补漏时"
-                "也会回扫各 bot 私聊，补捡停机期间的中奖通知。\n"
+                "与微信推送（Server酱）在右上角消息中心统一设置，任务启动时也会回扫"
+                "各 bot 私聊，补捡停机期间的中奖通知。\n"
                 "请确保账号已加入所监控的频道。"
             ).classes("text-xs text-gray-500").style("white-space: pre-line")
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):

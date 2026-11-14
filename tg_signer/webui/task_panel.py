@@ -186,8 +186,6 @@ def build_combo_sub_spec(account: str, sub: dict, workdir) -> Optional[dict]:
                 "delay_min": gcfg.get("delay_min") or 0,
                 "delay_max": gcfg.get("delay_max") or 0,
                 "confirm_wait": int(gcfg.get("confirm_wait") or 8),
-                "rescue_interval_min": int(gcfg.get("rescue_interval_min") or 0),
-                "rescue_limit": int(gcfg.get("rescue_limit") or 10),
                 "win_detect": bool(gcfg.get("win_detect", True)),
                 # 限流保护：加入/解析节奏与配额（任务级配置）
                 "join_pace_min": gcfg.get("join_pace_min"),
@@ -481,7 +479,6 @@ class TaskRunnerBlock:
 
         # ---- 任务历史 ----
         ui.separator().classes("my-2")
-        self.history_summary = ui.html("").classes("text-sm text-gray-600")
         self.history_table = (
             ui.table(
                 columns=[
@@ -877,15 +874,6 @@ class TaskRunnerBlock:
         # 组合任务的历史只在「组合任务」tab 展示，签到页列表不混入组合任务记录；
         # 孤儿「运行中」校正仍按全量数据处理，避免组合任务状态残留。
         visible = [r for r in items if "组合" not in str(r.get("task_type") or "")]
-        counts: dict[str, int] = dict.fromkeys(
-            ("运行中", "已完成", "失败", "已停止"), 0
-        )
-        for r in visible:
-            status = r.get("status", "未知")
-            if status in counts:
-                counts[status] += 1
-        self.history_summary.content = self._history_summary_html(len(visible), counts)
-        self.history_summary.update()
 
         def _id_key(r: dict) -> int:
             v = str(r.get("id") or "")
@@ -913,26 +901,6 @@ class TaskRunnerBlock:
         self.history_table.rows = rows
         self.history_table.update()
         self._render_history_cards()
-
-    @staticmethod
-    def _history_summary_html(total: int, counts: dict[str, int]) -> str:
-        """历史统计行：标签浅灰、数值加粗，运行中/失败/已完成用状态色区分。"""
-        colors = {
-            "运行中": "#1976d2",
-            "已完成": "#2e7d32",
-            "失败": "#c10015",
-            "已停止": "#111827",
-        }
-        cells = [
-            f'<span style="color: #6b7280">总任务数</span> '
-            f'<b style="color: #111827">{total}</b>'
-        ]
-        for name, value in counts.items():
-            cells.append(
-                f'<span style="color: #6b7280">{name}</span> '
-                f'<b style="color: {colors[name]}">{value}</b>'
-            )
-        return '<span style="color: #d1d5db"> | </span>'.join(cells)
 
     @staticmethod
     def _status_color(status: str) -> str:
@@ -1551,7 +1519,7 @@ class TaskRunnerBlock:
                         if stats.get("sub_rounds"):
                             note += f" · 扫描 {stats['sub_rounds']} 轮"
                         _set_note(note)
-                    elif "扫描完成：本次参与" in stripped or "补漏轮次完成" in stripped:
+                    elif "扫描完成：本次参与" in stripped:
                         stats["sub_rounds"] = stats.get("sub_rounds", 0) + 1
                         note = f"已参与 {stats.get('sub_joined', 0)} 个"
                         note += f" · 扫描 {stats['sub_rounds']} 轮"

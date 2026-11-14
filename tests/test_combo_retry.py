@@ -542,7 +542,9 @@ def test_retry_batch_timeout_marks_account_units_failed(tmp_path, monkeypatch):
     gate = threading.Event()
     calls: list = []
 
-    def fake_account_retry(record_id, task_name, account, items, procs=None):
+    def fake_account_retry(
+        record_id, task_name, account, items, procs=None, heartbeat=None
+    ):
         calls.append(account)
         gate.wait(timeout=5.0)
         return {k: ("成功", "不应生效") for k, _ in items}
@@ -563,6 +565,57 @@ def test_retry_batch_timeout_marks_account_units_failed(tmp_path, monkeypatch):
     assert terminate_calls == [None]
     assert results[key][0] == "失败"
     assert "重试执行超时" in results[key][1]
+
+
+def test_retry_batch_keeps_waiting_while_output_continues(monkeypatch):
+    """只要账号还有输出就不算超时：整批耗时超过上限也不能被误杀。"""
+    label = "签到 (run-once) · A"
+    key = (label, "alice")
+    terminate_calls: list = []
+
+    def fake_account_retry(
+        record_id, task_name, account, items, procs=None, heartbeat=None
+    ):
+        # 持续输出：总耗时（0.3s）远超无输出上限（0.1s），但每次都刷新心跳
+        for _ in range(6):
+            time.sleep(0.05)
+            if heartbeat is not None:
+                heartbeat[account] = time.monotonic()
+        return {k: ("成功", "重试成功") for k, _ in items}
+
+    monkeypatch.setattr(combo, "_run_account_retry", fake_account_retry)
+    monkeypatch.setattr(combo, "_RETRY_ACCOUNT_TIMEOUT", 0.1)
+    monkeypatch.setattr(combo, "_RETRY_KILL_GRACE_SEC", 0.05)
+    monkeypatch.setattr(combo, "_terminate_retry_proc", terminate_calls.append)
+
+    groups = {"alice": [(key, {"label": label})]}
+    results = combo._run_retry_batch("rid-batch-live", "任务", groups)
+
+    assert terminate_calls == []
+    assert results[key] == ("成功", "重试成功")
+
+
+def test_terminate_retry_proc_kills_whole_tree(monkeypatch):
+    """Windows 下按进程树结束：避免只杀 combo_runner、孙进程继续跑。"""
+    calls: list = []
+
+    class _Proc:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(combo, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        combo.subprocess, "call", lambda cmd, **kwargs: calls.append(cmd) or 0
+    )
+
+    combo._terminate_retry_proc(_Proc())
+
+    assert calls == [["taskkill", "/F", "/T", "/PID", "4321"]]
 
 
 def test_missing_session_reports_account_and_file(tmp_path, monkeypatch):

@@ -256,7 +256,7 @@ class ResilientSQLiteStorage(SQLiteStorage):
     执行一次 ``VACUUM``（需要独占锁）。只要另一个任务或另一个 WebUI 实例
     正持有同一个 session，启动就会立刻抛 "database is locked"。
     这里改为 WAL（读写不互斥）+ busy_timeout，并跳过每次打开的 VACUUM。
-    同一账号被多个任务（如常驻的中奖扫描与组合子任务）同时打开时，
+    同一账号被多个任务（如中奖扫描与组合子任务）同时打开时，
     busy_timeout 只对部分锁生效（``PRAGMA journal_mode`` 与 VACUUM 类
     独占锁会立刻返回 busy），因此这里再对锁冲突做有限次重开重试。
     """

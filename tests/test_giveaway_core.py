@@ -1003,50 +1003,6 @@ def test_scan_now_group_pinned_ignores_keywords(tmp_path):
     assert client2.started == []
 
 
-def test_rescue_group_rechecks_pinned_only(tmp_path, monkeypatch):
-    """群组补漏只重查置顶消息（新置顶参与、历史不扫、旧置顶去重）。"""
-    import asyncio
-
-    import tg_signer.giveaway_core as gc
-
-    async def _nosleep(*a, **k):
-        pass
-
-    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
-
-    engine, _state = _engine(tmp_path)
-    engine.ignore_history = False  # 显式关闭忽略历史，验证已参与链接去重
-    engine.chats = [123]
-    client = FakeClient(bot_users={"LotteryBot"})
-    engine._clients = {"acc": client}
-    logs: list = []
-    engine.log = logs.append
-    # 已通过扫描阶段缓存为群组
-    engine._chat_types["123"] = True
-    client.chat_info = SimpleNamespace(
-        pinned_message=_msg(text="新置顶抽奖 https://t.me/LotteryBot?start=pin1")
-    )
-    client.history = [
-        _msg(text="历史抽奖 https://t.me/LotteryBot?start=hist1"),
-    ]
-    asyncio.run(engine._rescue_channel("acc", client, 123))
-    assert client.started == [("LotteryBot", "pin1")]
-
-    # 同一置顶再次补漏：水位线去重，不重复参与
-    asyncio.run(engine._rescue_channel("acc", client, 123))
-    assert client.started == [("LotteryBot", "pin1")]
-
-    # 群主换了新置顶：新链接参与
-    client.chat_info = SimpleNamespace(
-        pinned_message=_msg(text="换新置顶抽奖 https://t.me/LotteryBot?start=pin2")
-    )
-    asyncio.run(engine._rescue_channel("acc", client, 123))
-    assert client.started == [
-        ("LotteryBot", "pin1"),
-        ("LotteryBot", "pin2"),
-    ]
-
-
 async def _run_process(engine, client, account, message):
     import asyncio
 
@@ -2868,144 +2824,6 @@ def test_engine_join_flood_wait_suspends(tmp_path):
     assert client.calls == ["ChanA", "ChanC", "ChanD"]
 
 
-# ---------------- 历史补漏（rescue） ----------------
-
-
-def _msgid(message, mid):
-    message.id = mid
-    return message
-
-
-def test_rescue_round_dedups_seen_and_joins_new(tmp_path, monkeypatch):
-    """补漏只处理水位线之外的新消息，重复轮次不重复参与。"""
-    import asyncio
-
-    import tg_signer.giveaway_core as gc
-
-    async def _nosleep(*a, **k):
-        pass
-
-    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
-
-    engine, _state = _engine(tmp_path)
-    engine.chats = [123]
-    client = FakeClient(bot_users={"LotteryBot"})
-    engine._clients = {"acc": client}
-    logs: list = []
-    engine.log = logs.append
-
-    seen_msg = _msgid(_msg(text="抽奖 https://t.me/LotteryBot?start=old1"), 1)
-    client.history = [seen_msg]
-    asyncio.run(engine.scan_now())
-    assert client.started == [("LotteryBot", "old1")]
-
-    # 新帖到达，旧帖仍在最近列表里：补漏只参与新帖
-    new_msg = _msgid(_msg(text="抽奖 https://t.me/LotteryBot?start=new1"), 2)
-    client.history = [new_msg, seen_msg]
-    asyncio.run(engine._rescue_round())
-    assert client.started == [("LotteryBot", "old1"), ("LotteryBot", "new1")]
-
-    # 再补漏一轮：无新消息，不重复参与
-    asyncio.run(engine._rescue_round())
-    assert client.started == [("LotteryBot", "old1"), ("LotteryBot", "new1")]
-    assert any("补漏轮次完成" in line for line in logs)
-
-
-def test_rescue_respects_limit(tmp_path):
-    """补漏只重拉最近 rescue_limit 条消息。"""
-    import asyncio
-
-    engine, _state = _engine(tmp_path)
-    engine.chats = [123]
-    engine.rescue_limit = 2
-    client = FakeClient(bot_users={"LotteryBot"})
-    engine._clients = {"acc": client}
-    # 历史消息最新在前：limit=2 只拉前 2 条，最旧一条（r2）在补漏窗口之外
-    client.history = [
-        _msgid(_msg(text="无关消息"), 1),
-        _msgid(_msg(text="抽奖 https://t.me/LotteryBot?start=r1"), 2),
-        _msgid(_msg(text="抽奖 https://t.me/LotteryBot?start=r2"), 3),
-    ]
-    asyncio.run(engine._rescue_round())
-    assert client.started == [("LotteryBot", "r1")]
-
-
-class FailingHistoryClient(FakeClient):
-    """get_chat_history 始终抛异常的假客户端（模拟坏网络/RPC 故障）"""
-
-    def get_chat_history(self, chat, limit=None):
-        return self._boom()
-
-    async def _boom(self):
-        raise RuntimeError("RPC timeout")
-        yield  # pragma: no cover  使其成为 async generator
-
-
-def test_rescue_suspends_after_consecutive_failures(tmp_path):
-    """连续 RESCUE_MAX_FAILS 轮失败后熔断暂停补漏。"""
-    import asyncio
-    from datetime import datetime
-
-    engine, _state = _engine(tmp_path)
-    engine.chats = [123]
-    client = FailingHistoryClient()
-    engine._clients = {"acc": client}
-    logs: list = []
-    engine.log = logs.append
-    for _ in range(3):
-        asyncio.run(engine._rescue_round())
-    assert engine._rescue_fail_streak == 3
-    assert engine._rescue_suspended_until is not None
-    assert engine._rescue_suspended_until > datetime.now()
-    assert any("暂停" in line and "自动恢复" in line for line in logs)
-
-    # 成功后连续失败计数清零
-    engine2, _s2 = _engine(tmp_path)
-    engine2.chats = [123]
-    ok_client = FakeClient()
-    engine2._clients = {"acc": ok_client}
-    asyncio.run(engine2._rescue_round())
-    assert engine2._rescue_fail_streak == 0
-    assert engine2._rescue_suspended_until is None
-
-
-def test_rescue_tick_skips_while_suspended_then_recovers(tmp_path):
-    """熔断暂停期间单轮决策不扫描，到期后恢复并清零失败计数。"""
-    import asyncio
-    from datetime import datetime, timedelta
-    from unittest.mock import AsyncMock
-
-    engine, _state = _engine(tmp_path)
-    engine.chats = [123]
-    engine._clients = {"acc": FakeClient()}
-    engine._rescue_round = AsyncMock()
-    engine._rescue_suspended_until = datetime.now() + timedelta(seconds=60)
-
-    asyncio.run(engine._rescue_tick())
-    engine._rescue_round.assert_not_awaited()  # 暂停期间不扫描
-
-    engine._rescue_fail_streak = 3
-    engine._rescue_suspended_until = datetime.now() - timedelta(seconds=1)
-    asyncio.run(engine._rescue_tick())
-    engine._rescue_round.assert_awaited_once()  # 到期后正常补漏
-    assert engine._rescue_suspended_until is None
-    assert engine._rescue_fail_streak == 0
-
-
-def test_rescue_tick_skips_while_scanning(tmp_path):
-    """完整/手动扫描进行中时补漏让路，不重复拉取。"""
-    import asyncio
-    from unittest.mock import AsyncMock
-
-    engine, _state = _engine(tmp_path)
-    engine._clients = {"acc": FakeClient()}
-    engine.scanning = True
-    engine._rescue_round = AsyncMock()
-
-    asyncio.run(engine._rescue_tick())
-    engine._rescue_round.assert_not_awaited()
-
-
 # ---------------- LotteryBestBot 回复「加入-名称 ❌」链接解析 ----------------
 
 STATUS_REPLY = """您需加入指定的群组/频道
@@ -3710,35 +3528,8 @@ def test_win_source_sweeps_target_bot_without_history(tmp_path):
     assert engine._win_sweep_bots("deux") == ["BaibaoxiangCjBot"]
 
 
-def test_win_source_rescue_sweeps_bot_only(tmp_path):
-    """中奖扫描的补漏轮只回扫中奖通知，不读取频道/群组历史。"""
-    import asyncio
-
-    engine, _state = _win_engine(tmp_path)
-    engine.chats = ["@giveaway_channel"]
-
-    class RecordingClient(FakeClient):
-        def __init__(self):
-            super().__init__(bot_users={"BaibaoxiangCjBot"})
-            self.history_chats = []
-
-        def get_chat_history(self, chat, limit=None, max_id=0):
-            self.history_chats.append(str(chat))
-            return super().get_chat_history(chat, limit, max_id)
-
-    client = RecordingClient()
-    failures = {"n": 0}
-    done = {"n": 0}
-    sweep = engine._begin_win_sweep(1)
-
-    asyncio.run(engine._rescue_one_account("deux", client, failures, done, 1, sweep))
-
-    assert client.history_chats == ["BaibaoxiangCjBot"]
-    assert done["n"] == 0
-
-
 def test_win_sweep_progress_kept_after_complete(tmp_path):
-    """回扫结束后保留进度文案（完成/中断两种），补漏轮开始不重置。"""
+    """回扫结束后保留进度文案（完成/中断两种）。"""
     engine, _state = _bot_engine(tmp_path)
 
     progress = engine._begin_win_sweep(2)
@@ -3750,10 +3541,6 @@ def test_win_sweep_progress_kept_after_complete(tmp_path):
     engine._advance_win_sweep(progress)
     engine._advance_win_sweep(progress)
     engine._end_win_sweep()
-    assert engine.win_sweep_text == "中奖回扫完成 (2/2)"
-
-    # 补漏轮（announce=False）开始时保留上一轮完成文案，直至本轮有进展
-    engine._begin_win_sweep(2, announce=False)
     assert engine.win_sweep_text == "中奖回扫完成 (2/2)"
 
 

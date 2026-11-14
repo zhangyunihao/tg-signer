@@ -7,9 +7,8 @@
 本模块只保留引擎（连接、扫描、去重、参与）与运行期调优常量；
 纯文本/链接解析在 giveaway_parsing，参与记录持久化在 giveaway_state。
 
-触发方式：启动时可选自动扫描最近消息 + 手动扫描 + 周期性历史补漏
-（重拉最近消息捞回漏网之鱼，含连续失败熔断暂停）；同一引擎常驻连接，
-便于随时发起扫描与参与。
+触发方式：启动时自动扫描最近消息并参与，本轮扫描完成后任务结束；
+同一引擎在运行期间保持连接，便于完成本轮全部参与动作。
 """
 
 from __future__ import annotations
@@ -188,23 +187,6 @@ SCAN_HARD_CAP = 1000
 DEFAULT_SCAN_CAP = 500
 
 
-# —— 历史补漏 ——
-# 周期性重拉各频道最近若干条消息，捞回此前扫描失败/中断漏掉的抽奖帖
-RESCUE_INTERVAL = 600  # 补漏扫描间隔（秒），0 = 关闭
-
-
-RESCUE_LIMIT = 10  # 每次补漏每频道重拉的消息条数
-
-
-RESCUE_MAX_FAILS = 3  # 连续失败达该轮数后熔断暂停补漏
-
-
-RESCUE_RESUME_COOLDOWN = 1800  # 熔断后的自动恢复等待（秒）
-
-
-RESCUE_FETCH_TIMEOUT = 60  # 单频道补漏拉取消息的超时（秒）
-
-
 # —— 账号级网络超时熔断 ——
 # 同一账号连续 NET_TIMEOUT_PAUSE_STREAK 次网络超时/连接失败后，该账号本轮
 # 扫描暂停 NET_TIMEOUT_PAUSE_SECONDS 秒，避免整体断网时仍逐条硬等 30 秒
@@ -215,7 +197,7 @@ NET_TIMEOUT_PAUSE_SECONDS = 300
 
 
 # —— session 数据库被其他任务占用 ——
-# 同一账号被另一个任务（常驻中奖扫描、另一轮组合任务等）同时打开时，
+# 同一账号被另一个任务（中奖扫描、另一轮组合任务等）同时打开时，
 # session 数据库会报 "database is locked"。连接阶段遇到该错误时按退避重试，
 # 否则组合里的抽奖/中奖回扫子任务会在一次锁冲突后直接「没有可用账号，任务结束」。
 # 重试次数与等待区间（秒，区间内随机取值，避免多账号同一时刻一起重连）
@@ -258,7 +240,7 @@ TRANSPORT_FLOOD_ALERT_INTERVAL_CLUSTER = 600
 DEFAULT_GLOBAL_QPS = 8.0
 
 
-# 同时进行扫描/补漏/回扫的账号数上限；0=不限制。
+# 同时进行扫描/回扫的账号数上限；0=不限制。
 # 与 DEFAULT_GLOBAL_QPS 匹配：4 个账号并行即可打满令牌桶，再开更多只会排队。
 DEFAULT_MAX_CONCURRENT_ACCOUNTS = 4
 
@@ -736,7 +718,7 @@ class _TimeoutClient:
 
 
 class GiveawayEngine:
-    """自动抽奖后台引擎：每账号一个常驻连接，手动/启动时历史扫描并自动参与。"""
+    """自动抽奖后台引擎：每账号一个连接，启动时历史扫描并自动参与。"""
 
     CONNECT_TIMEOUT = 30
 
@@ -831,14 +813,11 @@ class GiveawayEngine:
         self._ended_bots: set = set()
         # 跳过提示去重（已开奖消息/参与上限），避免每轮扫描重复刷日志
         self._skip_logged: set = set()
-        # 历史补漏：已处理消息 id 水位线 {account|chat_key: {msg_id: None}（保序）}
+        # 已处理消息 id 水位线 {account|chat_key: {msg_id: None}（保序）}
         self._seen_msgs: Dict[str, Dict[int, None]] = {}
         # 完整扫描水位线 {account|chat_key: 上次历史扫描扫到的最大消息 id}；
         # 仅「不重复参与」（ignore_history=False）时用于到水位线提前停止
         self._scan_watermarks: Dict[str, int] = {}
-        # 补漏连续失败轮数与熔断恢复时间
-        self._rescue_fail_streak = 0
-        self._rescue_suspended_until: Optional[datetime] = None
         # 账号级网络超时熔断：{account: 连续失败次数} / {account: 暂停恢复时刻}
         self._net_timeout_streak: Dict[str, int] = {}
         self._net_paused_until: Dict[str, datetime] = {}
@@ -887,8 +866,6 @@ class GiveawayEngine:
         self.scan_cap: int = DEFAULT_SCAN_CAP
         self.keywords: Tuple[str, ...] = DEFAULT_KEYWORDS
         self.max_joins: Optional[int] = None
-        self.rescue_interval = RESCUE_INTERVAL
-        self.rescue_limit = RESCUE_LIMIT
         self.confirm_keywords: Tuple[str, ...] = DEFAULT_CONFIRM_KEYWORDS
         self.confirm_wait = 8
         self.delay_range = (3.0, 10.0)
@@ -930,16 +907,9 @@ class GiveawayEngine:
             # 中奖扫描进度：只回扫中奖通知，不展示参与数
             if self.scanning:
                 return f"中奖回扫中 {self.scan_text}".strip()
-            if self.rescue_interval > 0:
-                mins = max(1, round(self.rescue_interval / 60))
-                return f"中奖回扫待命中（每{mins}分钟）"
             return "中奖回扫完成"
         if self.scanning:
             return f"扫描中 {self.scan_text}".strip()
-        if self.rescue_interval > 0:
-            # 补漏开启时任务会常驻待命，明确展示等待语义，避免被误读为卡死
-            mins = max(1, round(self.rescue_interval / 60))
-            return f"常驻待命中（每{mins}分钟补漏扫描，已参与{self.joined}）"
         return f"运行中（已参与{self.joined}）"
 
     async def start(
@@ -957,8 +927,6 @@ class GiveawayEngine:
         auto_scan: bool = True,
         auto_join: bool = True,
         max_joins: Optional[int] = None,
-        rescue_interval: Optional[int] = None,
-        rescue_limit: Optional[int] = None,
         delay_range: Tuple[float, float] = (3.0, 10.0),
         join_pace_range: Optional[Tuple[float, float]] = None,
         resolve_pace_range: Optional[Tuple[float, float]] = None,
@@ -1031,10 +999,6 @@ class GiveawayEngine:
         # 双向账户集合：发言数要求类抽奖自动跳过
         self.two_way_accounts = {str(a) for a in (two_way_accounts or ())}
         self.max_joins = max(0, int(max_joins)) if max_joins else None
-        if rescue_interval is not None:
-            self.rescue_interval = max(0, int(rescue_interval))
-        if rescue_limit is not None:
-            self.rescue_limit = max(1, int(rescue_limit))
         lo, hi = delay_range
         self.delay_range = (min(lo, hi), max(lo, hi))
         # 限流保护参数：None 表示沿用模块默认值（UI 未传时保持原行为）
@@ -1107,8 +1071,6 @@ class GiveawayEngine:
         self._last_target_join_at.clear()
         # 监控对象 chat_id -> @username：数字 id 无法直接加入时兜底
         self.chat_usernames = self._normalize_chat_usernames(chat_usernames)
-        self._rescue_fail_streak = 0
-        self._rescue_suspended_until = None
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(accounts, bool(auto_scan)))
         if on_finish is not None:
@@ -1325,9 +1287,7 @@ class GiveawayEngine:
                         await self._sweep_all_accounts()
                     finally:
                         self.scanning = False
-                if self.rescue_interval > 0:
-                    await self._rescue_loop()
-                elif not self._stop.is_set():
+                if not self._stop.is_set():
                     self.log("中奖回扫完成，任务结束")
                 return
             mode_kw = "，".join(self.keywords) if self.keywords else "全部 bot 链接"
@@ -1344,14 +1304,10 @@ class GiveawayEngine:
             if not self._stop.is_set():
                 await self._sweep_all_accounts()
             if auto_scan and not self._stop.is_set():
-                # 首扫后不再追加第二轮回扫；首扫新增的 bot 无水位线，
-                # 下一轮回扫（补漏轮或下次任务启动）会自动按回扫条数建基线
+                # 首扫新增的 bot 无水位线，下次任务启动时会按回扫条数建基线
                 await self.scan_now()
-            if self.rescue_interval > 0:
-                await self._rescue_loop()
-            elif not self._stop.is_set():
-                # 补漏未开启：首轮扫描完成后直接结束任务，不常驻待命
-                self.log("补漏扫描未开启，本轮扫描完成，任务结束")
+            if not self._stop.is_set():
+                self.log("本轮扫描完成，任务结束")
         finally:
             for client in self._clients.values():
                 await safe_disconnect(client)
@@ -1946,7 +1902,7 @@ class GiveawayEngine:
         )
 
     def _mark_seen(self, account: str, chat_key: str, message_id: int) -> bool:
-        """记录消息已处理（水位线）。返回 False 表示此前已见过，补漏时应跳过。"""
+        """记录消息已处理（水位线）。返回 False 表示本轮此前已见过，应跳过。"""
         if message_id is None:
             return True
         key = f"{account}|{chat_key}"
@@ -1959,192 +1915,6 @@ class GiveawayEngine:
             for old in list(bucket)[: len(bucket) - SEEN_CAP_PER_CHAT]:
                 bucket.pop(old, None)
         return True
-
-    async def _rescue_loop(self) -> None:
-        """历史补漏主循环：周期性重拉各频道最近消息，捞回漏掉的抽奖帖。
-
-        网络异常/超时连续 RESCUE_MAX_FAILS 轮失败后熔断暂停
-        RESCUE_RESUME_COOLDOWN，再自动恢复，避免坏网络下无意义刷请求。
-        """
-        while not (self._stop is not None and self._stop.is_set()):
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.rescue_interval)
-                return  # 收到停止信号
-            except asyncio.TimeoutError:
-                logger.debug("历史补漏轮询等待超时，继续下一周期", exc_info=True)
-            await self._rescue_tick()
-
-    async def _rescue_tick(self) -> None:
-        """补漏循环的单轮决策（不含等待）：扫描中让路、熔断中跳过、否则执行一轮。"""
-        if self.scanning:
-            return  # 完整/手动扫描进行中，让路并重等一个周期
-        if self._rescue_suspended_until is not None:
-            if datetime.now() < self._rescue_suspended_until:
-                return
-            self._rescue_suspended_until = None
-            self._rescue_fail_streak = 0
-            self.log("历史补漏已从熔断暂停中恢复")
-        await self._rescue_round()
-
-    async def _rescue_round(self) -> None:
-        """执行一轮补漏：每账号 × 每频道重拉最近 rescue_limit 条消息（多账号并行）。"""
-        failures = {"n": 0}
-        joined_before = self.joined
-        total = len(self._clients) * max(1, len(self.chats))
-        done = {"n": 0}
-        # 中奖回扫与频道补漏分开计进度：分母为本轮全部账号待回扫的 bot 数
-        sweep = self._begin_win_sweep(
-            sum(len(self._win_sweep_bots(a)) for a in self._clients),
-            announce=False,
-        )
-        self.scanning = True
-        try:
-            account_items = list(self._clients.items())
-            tasks = []
-            for idx, (account, client) in enumerate(account_items):
-                if idx == 0:
-                    tasks.append(
-                        self._with_account_slot(
-                            self._rescue_one_account,
-                            account,
-                            client,
-                            failures,
-                            done,
-                            total,
-                            sweep,
-                        )
-                    )
-                else:
-                    tasks.append(
-                        self._rescue_one_account_delayed(
-                            idx, account, client, failures, done, total, sweep
-                        )
-                    )
-            await asyncio.gather(*tasks)
-            gained = self.joined - joined_before
-            # 每轮必记一行，便于确认补漏循环在按间隔运行
-            self.log(
-                f"补漏轮次完成：参与 {gained} 个"
-                + (f"，{failures['n']} 个频道拉取失败" if failures["n"] else "")
-            )
-        finally:
-            self.scanning = False
-            self.scan_text = ""
-            self._end_win_sweep()
-            if self._state is not None:
-                self._state.save()
-        if failures["n"] == 0:
-            self._rescue_fail_streak = 0
-            return
-        self._rescue_fail_streak += 1
-        if self._rescue_fail_streak >= RESCUE_MAX_FAILS:
-            self._rescue_suspended_until = datetime.now() + timedelta(
-                seconds=RESCUE_RESUME_COOLDOWN
-            )
-            self.log(
-                f"补漏连续 {self._rescue_fail_streak} 轮失败，暂停 "
-                f"{RESCUE_RESUME_COOLDOWN // 60} 分钟后自动恢复"
-            )
-
-    async def _rescue_one_account(
-        self,
-        account: str,
-        client: Any,
-        failures: Dict[str, int],
-        done: Dict[str, int],
-        total: int,
-        sweep: Dict[str, int],
-    ) -> None:
-        """补漏单账号子任务：逐频道重拉最近消息，顺带回扫 bot 私聊中奖消息。"""
-        if not await self._ensure_connected(client):
-            self.log(f"[{account}] 补漏：连接不可用，跳过该账号")
-            failures["n"] += 1
-            return
-        if self._is_net_paused(account):
-            self.log(f"[{account}] 网络超时暂停中，跳过该账号本轮补漏")
-            return
-        if self.source_type == "win":
-            # 中奖扫描：补漏轮只重扫中奖通知，不读取 bot 私聊里的抽奖链接
-            await self._sweep_bot_wins(
-                account, client, bots=self._win_sweep_bots(account), progress=sweep
-            )
-            return
-        for chat in self.chats:
-            if self._stop is not None and self._stop.is_set():
-                return
-            if self._is_net_paused(account):
-                self.log(f"[{account}] 网络连续超时，暂停剩余补漏扫描")
-                return
-            done["n"] += 1
-            self.scan_text = f"补漏 ({done['n']}/{total})"
-            await self._rescue_chat_safe(account, client, chat, failures)
-        # 补漏轮顺带回扫 bot 私聊中奖消息（不依赖监控对象配置）
-        await self._sweep_bot_wins(
-            account, client, bots=self._win_sweep_bots(account), progress=sweep
-        )
-
-    async def _rescue_one_account_delayed(
-        self,
-        idx: int,
-        account: str,
-        client: Any,
-        failures: Dict[str, int],
-        done: Dict[str, int],
-        total: int,
-        sweep: Dict[str, int],
-    ) -> None:
-        """错峰启动：idx > 0 的账号先 sleep idx*5 秒再进入全局账号窗口补漏。"""
-        await asyncio.sleep(idx * 5)
-        await self._with_account_slot(
-            self._rescue_one_account, account, client, failures, done, total, sweep
-        )
-
-    async def _rescue_chat_safe(
-        self, account: str, client: Any, chat: Any, failures: Dict[str, int]
-    ) -> None:
-        """补漏单频道并兜底记录失败（超时与其他异常分别计数）。"""
-        try:
-            await self._rescue_channel(account, client, chat)
-        except asyncio.TimeoutError:
-            self.log(f"[{account}] 补漏 {chat} 拉取超时（{RESCUE_FETCH_TIMEOUT}s）")
-            failures["n"] += 1
-        except Exception as exc:
-            self.log(f"[{account}] 补漏 {chat} 失败: {exc}")
-            failures["n"] += 1
-
-    async def _rescue_channel(self, account: str, client: Any, chat: Any) -> None:
-        """补漏单个频道：限时拉取最近 N 条，未处理过的消息走常规参与流程。"""
-        if self._chat_types.get(str(chat)):
-            # 群组不扫历史补漏，只重新检查置顶消息（群主可能换了新置顶抽奖帖）
-            await self._rescue_group_pinned(account, client, chat)
-            return
-        fetched: List[Any] = []
-
-        async def _fetch() -> None:
-            async for message in client.get_chat_history(chat, limit=self.rescue_limit):
-                fetched.append(message)
-
-        # 超时仅约束网络拉取；参与流程含预期内的随机延迟，不做强杀
-        await asyncio.wait_for(_fetch(), timeout=RESCUE_FETCH_TIMEOUT)
-        for message in fetched:
-            if self._stop is not None and self._stop.is_set():
-                return
-            mid = getattr(message, "id", None)
-            if not self._mark_seen(account, str(chat), mid):
-                continue  # 已处理过（水位线去重）
-            await self._process_message(account, client, message)
-
-    async def _rescue_group_pinned(self, account: str, client: Any, chat: Any) -> None:
-        """群组补漏：只重拉置顶消息并按水位线去重处理，不扫历史。"""
-        chat_info = await client.get_chat(chat)
-        pinned = getattr(chat_info, "pinned_message", None)
-        if pinned is None:
-            return
-        mid = getattr(pinned, "id", None)
-        if not self._mark_seen(account, str(chat), mid):
-            return  # 置顶未变化，此前已处理过
-        # 群组置顶不受关键词影响
-        await self._process_message(account, client, pinned, skip_keywords=True)
 
     # —— 中奖识别 ——
 
@@ -2336,15 +2106,11 @@ class GiveawayEngine:
                 bots.append(bot)
         return bots
 
-    def _begin_win_sweep(self, total: int, *, announce: bool = True) -> Dict[str, int]:
-        """开始一轮中奖回扫：记录分母，返回本轮已完成计数。
-
-        announce=False（补漏轮）不重置展示文案，让上一轮的完成进度继续
-        显示，直到本轮有 bot 回扫完成再更新为本轮进度。
-        """
+    def _begin_win_sweep(self, total: int) -> Dict[str, int]:
+        """开始一轮中奖回扫：记录分母，返回本轮已完成计数。"""
         self.win_sweep_total = total
         self.win_sweep_done = 0
-        if total and announce:
+        if total:
             self.win_sweep_text = f"中奖回扫 (0/{total})"
         return {"n": 0}
 
@@ -2410,7 +2176,7 @@ class GiveawayEngine:
     ) -> None:
         """增量回扫该账号全部已知 bot 的私聊消息，补捡错过的中奖通知。
 
-        在任务启动时与每个补漏轮执行：开奖常在参与后数日，中奖私信到达时
+        在任务启动时执行：开奖常在参与后数日，中奖私信到达时
         任务可能早已结束，靠回扫兜底。每账号 × bot 持久化水位线（上次扫到
         的消息 id），本轮只处理比水位线新的消息并推进水位线；首次见到某
         bot（无水位线）时才用回扫条数 win_sweep_limit 做初始基线。回扫条

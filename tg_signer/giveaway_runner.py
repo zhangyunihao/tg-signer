@@ -10,14 +10,13 @@ spec 为所选抽奖任务配置加上账号与工作目录::
      "session_dir": ".", "chats": [...], "keywords": [...],
      "auto_scan": true, "auto_join": true, "ignore_history": true,
      "max_joins": null, "delay_min": 3, "delay_max": 10,
-     "confirm_wait": 8, "rescue_interval_min": 0, "rescue_limit": 10,
-     "win_detect": true}
+     "confirm_wait": 8, "win_detect": true}
 
 中奖消息转发目标为全局设置（工作目录 webui_win_settings.json，右上角
 「设置」弹窗配置，多目标列表），启动时统一读取，不随任务配置传递。
 
-加载任务配置后运行 GiveawayEngine 至自然结束（补漏关闭时首轮扫描完成
-即结束），日志输出到 stdout 并同步落盘到工作目录 logs/giveaway.log。
+加载任务配置后运行 GiveawayEngine 至本轮扫描结束（扫描完成后任务结束），
+日志输出到 stdout 并同步落盘到工作目录 logs/giveaway.log。
 """
 
 import asyncio
@@ -93,12 +92,6 @@ def engine_kwargs_from_spec(spec: dict) -> Dict[str, Any]:
         "join_flood_buffer": _optional_int("join_flood_buffer"),
         "confirm_wait": (
             int(spec["confirm_wait"]) if spec.get("confirm_wait") is not None else 8
-        ),
-        "rescue_interval": max(0, int(spec.get("rescue_interval_min") or 0)) * 60,
-        "rescue_limit": (
-            max(1, int(spec["rescue_limit"]))
-            if spec.get("rescue_limit") is not None
-            else 10
         ),
         "win_detect": bool(spec.get("win_detect", True)),
     }

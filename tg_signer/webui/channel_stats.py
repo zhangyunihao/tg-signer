@@ -33,6 +33,7 @@ from tg_signer.webui.components import (
     LogFullscreen,
     exit_fullscreen_button,
 )
+from tg_signer.webui.data import invalidate_user_infos
 from tg_signer.webui.random_chat import build_account_options, list_session_names
 from tg_signer.webui.theme import MOBILE_DESIGN_CSS
 
@@ -52,6 +53,32 @@ _PREMIUM_LIMIT = 1000
 
 def _chat_type(chat) -> str:
     return str(getattr(chat, "type", "")).upper().replace("CHATTYPE.", "")
+
+
+def _write_latest_chats(workdir, user_id, chats) -> None:
+    """把扫描到的全量对话写回 users/<id>/latest_chats.json。
+
+    频道统计本身就遍历了账号全部对话，写回后各页面的群组/频道候选
+    列表无需再单独执行「从TG更新」。
+    """
+    try:
+        latest = [
+            {
+                "id": c.id,
+                "title": getattr(c, "title", None),
+                "type": str(getattr(c, "type", "")).replace("ChatType.", ""),
+                "username": getattr(c, "username", None),
+                "first_name": getattr(c, "first_name", None),
+                "last_name": getattr(c, "last_name", None),
+            }
+            for c in chats
+        ]
+        user_dir = Path(workdir) / "users" / str(user_id)
+        user_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(user_dir / "latest_chats.json", latest, indent=4)
+        invalidate_user_infos(workdir)
+    except Exception:
+        logger.debug("频道统计顺带更新 latest_chats.json 失败", exc_info=True)
 
 
 def load_stats(workdir) -> Dict:
@@ -109,6 +136,7 @@ def load_stats_log(workdir, limit: int = 300) -> List[str]:
 async def scan_account(
     account: str,
     session_dir: Path,
+    workdir,
     log: Callable[[str], None],
     progress: Callable[[str], None] | None = None,
 ) -> Dict:
@@ -132,10 +160,12 @@ async def scan_account(
             raise RuntimeError("获取账号信息超时（30 秒，网络或代理异常）") from exc
         premium = bool(getattr(me, "is_premium", False))
         channel = supergroup = basic = private = scanned = 0
+        chats = []
         # 逐项拉取套超时：代理僵死时明确失败，不永久挂起
         async for dialog in timeout_aiter(
             client.get_dialogs(), _NET_CALL_TIMEOUT, "get_dialogs"
         ):
+            chats.append(dialog.chat)
             scanned += 1
             if scanned % 200 == 0:
                 log(f"[{account}] 已扫描 {scanned} 个对话...")
@@ -152,6 +182,8 @@ async def scan_account(
                 private += 1
         joined = channel + supergroup
         limit = _PREMIUM_LIMIT if premium else _FREE_LIMIT
+        # 扫描成功后才回写对话缓存，避免半截扫描覆盖掉原有列表
+        await asyncio.to_thread(_write_latest_chats, workdir, me.id, chats)
         log(
             f"[{account}] 扫描完成：共 {scanned} 个对话，"
             f"频道 {channel} + 超级群组 {supergroup} = {joined}，"
@@ -228,7 +260,9 @@ async def refresh_stats_for_accounts(
                 return
             acquired = True
             try:
-                rec = await scan_account(account, Path(session_dir), _local_log)
+                rec = await scan_account(
+                    account, Path(session_dir), workdir, _local_log
+                )
             except Exception as exc:
                 old = dict(store["accounts"].get(account) or {})
                 old.update({"account": account, "error": str(exc)})
@@ -498,7 +532,9 @@ def channel_stats_block(workdir) -> None:
                     render_progress()
 
                 try:
-                    rec = await scan_account(account, session_dir, log, on_scan)
+                    rec = await scan_account(
+                        account, session_dir, workdir, log, on_scan
+                    )
                 except Exception as exc:
                     # 本次失败时保留上次的计数，只标记错误，避免图表数据被清零
                     record = dict(store["accounts"].get(account) or {})

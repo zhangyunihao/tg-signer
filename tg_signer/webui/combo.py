@@ -10,6 +10,7 @@ import functools
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -378,13 +379,17 @@ _retry_logs: dict[str, list[str]] = {}
 # 退频道）正常在秒级到数分钟内结束，10 分钟留足余量；超过后不再让按钮
 # 永久停在「重试进行中」，直接把在途单元标失败、清理注册表。
 _RETRY_WAIT_RUN_TIMEOUT = 600
-# 单批重试子进程的执行上限（秒）：重试只跑失败项，正常远小于该值；
-# 超时后终止子进程并把该账号的单元标失败，避免单元长期停在 RUNNING。
+# 单账号重试子进程的「无输出」上限（秒）：只跑失败项通常很快，但账号多、
+# 频道多时整体耗时可能远超 5 分钟。这里按「连续多久没有新日志」判定卡死，
+# 只要子进程还在持续输出就一直等待；真正卡死后终止整棵进程树并把该账号的
+# 单元标失败，避免单元长期停在 RUNNING，也避免把仍在正常执行的重试误杀。
 _RETRY_ACCOUNT_TIMEOUT = 300
 # 终止子进程时 terminate/kill 各自等待上限（秒），保证清理本身有界。
 _RETRY_KILL_GRACE_SEC = 5.0
 _RETRY_WAIT_EXIT_NOTE = "等待原任务结束超时"
 _RETRY_BATCH_TIMEOUT_NOTE = "重试执行超时"
+# 看门狗轮询间隔上限（秒）：按无输出超时的 1/4 取值，保证及时发现卡死
+_RETRY_WATCH_MAX_INTERVAL = 1.0
 # 与 giveaway/auto_leave 各自的持久化文件名保持一致，仅用于缺失原因提示
 _GIVEAWAY_TASKS_FILE = "giveaway_tasks.json"
 _LEAVE_TASKS_FILE = "webui_leave_tasks.json"
@@ -672,8 +677,13 @@ def _run_account_retry(
     account: str,
     items: list[tuple[tuple[str, str], dict]],
     procs: dict[str, subprocess.Popen] | None = None,
+    heartbeat: dict[str, float] | None = None,
 ) -> dict[tuple[str, str], tuple[str, str]]:
-    """单账号重试进程：只执行该账号仍失败的子任务，返回逐项结果。"""
+    """单账号重试进程：只执行该账号仍失败的子任务，返回逐项结果。
+
+    ``heartbeat`` 按账号记录最近一次收到子进程输出的时间，供批次看门狗判断
+    该账号是否真的卡死（有输出就继续等，长时间无输出才终止）。
+    """
     updates: dict[tuple[str, str], tuple[str, str]] = {}
     spec_subs = [built for _, built in items]
     payload = {"subs": spec_subs}
@@ -685,6 +695,13 @@ def _run_account_retry(
     ]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SOURCE_ROOT)
+    if heartbeat is not None:
+        heartbeat[account] = time.monotonic()
+    # 非 Windows 平台放进独立进程组：终止时按进程组结束，连 combo_runner 拉起的
+    # 孙进程（抽奖/签到/退频道）一起杀掉，避免 UI 已判失败而它们还在跑
+    popen_kwargs: dict = {}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     try:
         proc = subprocess.Popen(
             cmd,
@@ -695,6 +712,7 @@ def _run_account_retry(
             errors="replace",
             bufsize=1,
             env=env,
+            **popen_kwargs,
         )
         _assign_to_job(proc)
         if procs is not None:
@@ -713,6 +731,8 @@ def _run_account_retry(
     reasons: list[str] = []
     try:
         for line in proc.stdout:
+            if heartbeat is not None:
+                heartbeat[account] = time.monotonic()
             text = prefix + line.rstrip("\r\n")
             TaskRunnerBlock._append_output_line(text)
             _append_retry_log(record_id, text)
@@ -757,12 +777,28 @@ def _run_account_retry(
 
 
 def _terminate_retry_proc(proc) -> None:
-    """有界地结束重试子进程：terminate → 等待 → kill，避免读取线程永久阻塞。"""
+    """有界地结束重试子进程及其子进程：terminate → 等待 → kill。
+
+    重试进程是 combo_runner，它会再拉起抽奖/签到/退频道的孙进程。只 terminate
+    combo_runner 的话孙进程会继续持有同一个输出管道跑下去，出现「页面已经按
+    超时判失败、日志却还在刷新」的割裂状态，所以这里按进程树结束。
+    """
     if proc is None:
         return
     try:
         if proc.poll() is None:
-            proc.terminate()
+            if os.name == "nt":
+                subprocess.call(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                # 独立进程组：按组结束，连孙进程一起带走
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except (OSError, AttributeError):
+                    proc.terminate()
     except OSError:
         logger.debug("终止重试子进程失败", exc_info=True)
     try:
@@ -773,7 +809,13 @@ def _terminate_retry_proc(proc) -> None:
     except OSError:
         return
     try:
-        proc.kill()
+        if os.name == "nt":
+            proc.kill()
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (OSError, AttributeError):
+                proc.kill()
     except OSError:
         logger.debug("强制结束重试子进程失败", exc_info=True)
     try:
@@ -789,17 +831,24 @@ def _run_retry_batch(
 ) -> dict[tuple[str, str], tuple[str, str]]:
     """多账号并发执行重试子进程，汇总所有失败项的结果。
 
-    整批共用一个执行上限：超时账号的单元一律按失败回写并终止其子进程，
+    看门狗按「最近一次输出」判定卡死：只要账号还有新日志就继续执行，不会被
+    固定时长误杀（账号多、频道多时整批耗时可能远超 5 分钟）。连续
+    ``_RETRY_ACCOUNT_TIMEOUT`` 秒无输出才终止该账号的整棵进程树并按失败回写，
     保证重试单元不会长期停在 RUNNING、重试按钮不会永久禁用。
     """
     results: dict[tuple[str, str], tuple[str, str]] = {}
     results_lock = threading.Lock()
     procs: dict[str, subprocess.Popen] = {}
+    # 每个账号最近一次收到子进程输出的时间；线程启动时先记一次，
+    # 保证「刚启动就卡死」也能被判超时
+    heartbeat: dict[str, float] = {account: time.monotonic() for account in groups}
     threads: list[tuple[str, threading.Thread]] = []
 
     def _worker(account: str, items) -> None:
         try:
-            update = _run_account_retry(record_id, task_name, account, items, procs)
+            update = _run_account_retry(
+                record_id, task_name, account, items, procs, heartbeat
+            )
         except Exception as exc:
             logger.exception("重试账号 %s 失败", account)
             reason = f"重试异常：{exc}"[:_RETRY_NOTE_MAX]
@@ -816,15 +865,28 @@ def _run_retry_batch(
         )
         thread.start()
         threads.append((account, thread))
-    deadline = time.monotonic() + _RETRY_ACCOUNT_TIMEOUT
     timed_out: dict[str, str] = {}
-    for account, thread in threads:
-        thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        if thread.is_alive():
+    watch_interval = max(
+        0.05, min(_RETRY_WATCH_MAX_INTERVAL, _RETRY_ACCOUNT_TIMEOUT / 4)
+    )
+    while True:
+        alive = [
+            (account, thread)
+            for account, thread in threads
+            if account not in timed_out and thread.is_alive()
+        ]
+        if not alive:
+            break
+        now = time.monotonic()
+        for account, _thread in alive:
+            if now - heartbeat.get(account, now) < _RETRY_ACCOUNT_TIMEOUT:
+                continue
             timed_out[account] = (
-                f"{_RETRY_BATCH_TIMEOUT_NOTE}（{int(_RETRY_ACCOUNT_TIMEOUT)} 秒）"
+                f"{_RETRY_BATCH_TIMEOUT_NOTE}"
+                f"（连续 {int(_RETRY_ACCOUNT_TIMEOUT)} 秒无输出）"
             )
             _terminate_retry_proc(procs.get(account))
+        time.sleep(watch_interval)
     # 终止后给线程一点收尾时间；仍未退出的守护线程不影响本批结果
     for account, thread in threads:
         if account in timed_out:
@@ -1268,7 +1330,6 @@ def _giveaway_config_params(task_name: str, workdir) -> list[tuple[str, str]] | 
         f"{titles.get(cid)} ({cid})" if titles.get(cid) else cid for cid in chats
     )
     max_joins = cfg.get("max_joins")
-    rescue_min = int(cfg.get("rescue_interval_min") or 0)
     return [
         ("账号", _fmt_param_value(cfg.get("accounts"))),
         ("任务类型", giveaway_type_label(cfg)),
@@ -1288,8 +1349,6 @@ def _giveaway_config_params(task_name: str, workdir) -> list[tuple[str, str]] | 
         ("确认等待（秒）", str(cfg.get("confirm_wait") or 0)),
         ("参与条数上限", str(max_joins) if max_joins else "不限"),
         ("允许重复参与", _fmt_param_value(cfg.get("ignore_history", True))),
-        ("补漏扫描间隔（分钟）", f"{rescue_min}（0=关闭）"),
-        ("补漏重拉条数/频道", str(cfg.get("rescue_limit") or 0)),
         ("中奖识别", _fmt_param_value(cfg.get("win_detect", True))),
         (
             "加入间隔（秒）",
@@ -1520,6 +1579,8 @@ class ComboTaskBlock:
         "成功": "positive",
         "失败": "negative",
         "进行中": "info",
+        "重试中": "info",
+        "排队重试中": "warning",
         "排队中": "warning",
         "中断": "orange",
         "未开始": "grey-6",
@@ -2469,7 +2530,6 @@ class ComboTaskBlock:
             with ui.column().classes("w-full gap-0 mt-1"):
                 for acc in accounts:
                     acc_status = self._acc_sub_status(run, acc, label)
-                    acc_color = self.UNIT_STATUS_COLOR.get(acc_status, "grey-6")
                     note = next(
                         (
                             str(d.get("note") or "")
@@ -2483,6 +2543,15 @@ class ComboTaskBlock:
                     row_class = "w-full items-center gap-1 tgs-prog-acc-row"
                     if acc_status == "失败":
                         row_class += " flex-wrap"
+                    # 该失败项正在重试时，徽章同步显示「重试中/排队重试中」，
+                    # 不再只把按钮改成禁用态，避免看起来仍是「失败」
+                    retry_state = (
+                        combo_retry_unit_state(record_id, label, acc)
+                        if acc_status == "失败" and record_id
+                        else ""
+                    )
+                    shown_status = retry_state or acc_status
+                    shown_color = self.UNIT_STATUS_COLOR.get(shown_status, "grey-6")
                     with ui.row().classes(row_class):
                         ui.icon("person").classes("text-xs text-gray-400")
                         ui.label(acc).classes("text-xs text-gray-800")
@@ -2490,7 +2559,6 @@ class ComboTaskBlock:
                             ui.label(note).classes("text-xs font-medium text-gray-500")
                         ui.space()
                         if acc_status == "失败" and record_id:
-                            retry_state = combo_retry_unit_state(record_id, label, acc)
                             if retry_state:
                                 ui.button(retry_state).props(
                                     "flat dense color=info disable"
@@ -2516,7 +2584,7 @@ class ComboTaskBlock:
                                     .classes("tgs-retry-btn")
                                 )
                                 holder["btn"] = retry_btn
-                        ui.badge(acc_status).props(f"color={acc_color} outline")
+                        ui.badge(shown_status).props(f"color={shown_color} outline")
 
     def _open_leave_detail(self, sub: dict) -> None:
         """打开退频道子任务的明细弹窗（仅进度页注册了开启器）。"""
@@ -3324,15 +3392,21 @@ class ComboTaskBlock:
         if template:
             ui.notify("已复制任务参数，可调整后点击「启动」", type="positive")
 
-    def _start_new_task(self) -> None:
+    async def _start_new_task(self) -> None:
         """启动组合任务：连点两次只启动一次，避免重复下发。"""
         if self._new_task_starting:
             return
         self._new_task_starting = True
         self.new_task_start_btn.disable()
-        if not self._start_new_task_now():
-            self._new_task_starting = False
-            self.new_task_start_btn.enable()
+        self.new_task_start_btn.props("loading")
+        try:
+            # 先让 loading 状态渲染出来，再执行启动，避免点击后界面毫无反馈
+            await asyncio.sleep(0.1)
+            if not self._start_new_task_now():
+                self._new_task_starting = False
+                self.new_task_start_btn.enable()
+        finally:
+            self.new_task_start_btn.props(remove="loading")
 
     def _start_new_task_now(self) -> bool:
         """真正启动；返回 True 表示已成功下发并关闭弹窗。"""
@@ -3763,6 +3837,15 @@ def _build_progress_page(record_id: str) -> None:
             skipped.discard(key)
         _update_leave_count()
 
+    def _toggle_leave_group(keys: set[str], checked: bool) -> None:
+        skipped = leave_state["skipped"]
+        if checked:
+            skipped.update(keys)
+        else:
+            skipped.difference_update(keys)
+        _render_leave_rows()
+        _update_leave_count()
+
     def _render_leave_rows() -> None:
         body = leave_refs.get("body")
         if body is None:
@@ -3770,32 +3853,67 @@ def _build_progress_page(record_id: str) -> None:
         body.clear()
         rows = leave_state["rows"]
         skipped = leave_state["skipped"]
+        # 与「批量退频道」明细一致：按频道聚合（chat_id 跨账号相同），
+        # 组间按未更新天数由大到小排序
+        groups: dict = {}
+        for row in rows:
+            groups.setdefault(row.get("chat_id", row.get("key")), []).append(row)
+
+        def _age(row: dict) -> float:
+            try:
+                return float(row.get("age_days") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        ordered = sorted(groups.values(), key=lambda g: -max(_age(r) for r in g))
         with body:
             if not rows:
                 ui.label("暂无待确认的频道").classes("text-sm text-gray-400 tgs-empty")
                 return
-            for row in rows:
-                key = str(row.get("key") or "")
-                account = str(row.get("account") or "")
-                age = row.get("age_days")
-                meta = account
-                if isinstance(age, (int, float)):
-                    meta = (
-                        f"{account}　{age:g} 天未更新"
-                        if account
-                        else f"{age:g} 天未更新"
-                    )
-                with ui.column().classes("w-full gap-0 px-2 py-1 rounded border"):
+            for group in ordered:
+                group.sort(key=lambda r: (-_age(r), str(r.get("account") or "")))
+                head = group[0]
+                keys = {str(r.get("key") or "") for r in group}
+                group_days = max(_age(r) for r in group)
+                meta = f"{head.get('type') or ''}　{len(group)} 个账号"
+                if len(group) > 1:
+                    meta += f"　最多 {group_days:g} 天未更新"
+                with ui.column().classes("w-full gap-1 p-2 rounded border"):
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
                         ui.checkbox(
-                            value=key in skipped,
-                            on_change=lambda e, k=key: _toggle_leave_skip(k, e.value),
+                            value=keys <= skipped,
+                            on_change=lambda e, ks=keys: _toggle_leave_group(
+                                ks, e.value
+                            ),
                         ).props("dense")
-                        ui.label(str(row.get("title") or key)).classes("text-sm").style(
-                            "overflow-wrap: anywhere;"
-                        )
-                    if meta:
-                        ui.label(meta).classes("text-xs text-gray-500 pl-8")
+                        with ui.column().classes("gap-0 min-w-0"):
+                            ui.label(
+                                str(head.get("title") or head.get("key") or "")
+                            ).classes("text-sm font-semibold").style(
+                                "overflow-wrap: anywhere;"
+                            )
+                            ui.label(meta.strip()).classes("text-xs text-gray-500")
+                    for row in group:
+                        key = str(row.get("key") or "")
+                        account = str(row.get("account") or "")
+                        age = row.get("age_days")
+                        label = account
+                        if isinstance(age, (int, float)):
+                            label = (
+                                f"{account}（{age:g} 天未更新）"
+                                if account
+                                else f"{age:g} 天未更新"
+                            )
+                        with ui.row().classes("w-full items-center gap-2 no-wrap pl-6"):
+                            ui.checkbox(
+                                value=key in skipped,
+                                on_change=lambda e, k=key: _toggle_leave_skip(
+                                    k, e.value
+                                ),
+                            ).props("dense")
+                            ui.label(label).classes("text-xs").style(
+                                "overflow-wrap: anywhere;"
+                            )
 
     def _leave_select_all(skip_all: bool) -> None:
         rows = leave_state["rows"]

@@ -18,7 +18,7 @@ from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
-from tg_signer.utils import atomic_write_json, atomic_write_text
+from tg_signer.utils import atomic_write_json
 from tg_signer.webui import state_cache, task_service
 from tg_signer.webui.activity import (
     create_poll_task,
@@ -38,7 +38,6 @@ from tg_signer.webui.common import (
 )
 from tg_signer.webui.data import (
     apply_account_order,
-    invalidate_user_infos,
     load_disabled_accounts,
     load_user_infos,
 )
@@ -113,55 +112,6 @@ def chat_titles(workdir) -> Dict[str, str]:
             title = chat.get("title") or chat.get("first_name") or "N/A"
             mapping[str(cid)] = title
     return mapping
-
-
-async def update_account_chats(  # tgs-io-allow: 用户点击刷新时一次性扫描账号频道
-    account: str,
-    session_dir: Union[Path, str],
-    workdir,
-    log: Callable[[str], None],
-) -> int:
-    """连接 Telegram 拉取该账号最近对话并写入 users/<id>/latest_chats.json，返回对话数（失败返回 -1）"""
-    client = None
-    try:
-        client = get_client(account, workdir=str(session_dir))
-        ok = await asyncio.wait_for(client.connect(), 30)
-        if not ok:
-            log(f"[{account}] 会话未授权，跳过")
-            return -1
-        me = await asyncio.wait_for(client.get_me(), 30)
-        chats = []
-        async for dialog in client.get_dialogs(limit=500):
-            chats.append(dialog.chat)
-        latest = [
-            {
-                "id": c.id,
-                "title": c.title,
-                "type": str(c.type).replace("ChatType.", ""),
-                "username": c.username,
-                "first_name": c.first_name,
-                "last_name": c.last_name,
-            }
-            for c in chats
-        ]
-        user_dir = Path(workdir) / "users" / str(me.id)
-        user_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(user_dir / "latest_chats.json", latest, indent=4)
-        me_file = user_dir / "me.json"
-        if not me_file.is_file():
-            atomic_write_text(me_file, str(me))
-        invalidate_user_infos(workdir)
-        log(f"[{account}] 已更新 {len(latest)} 个对话")
-        return len(latest)
-    except asyncio.TimeoutError:
-        log(f"[{account}] 连接超时（30s），跳过")
-        return -1
-    except Exception as exc:
-        log(f"[{account}] 更新失败: {exc}")
-        return -1
-    finally:
-        if client is not None:
-            await safe_disconnect(client)
 
 
 # 账户授权状态懒检测缓存：{"<session_dir>|<account>": bool}
@@ -1059,7 +1009,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ):
             el.update()
         ui.notify("已复制任务参数，可修改后点击「确定添加」", type="positive")
-        add_dlg.open()
+        open_add_dialog()
 
     async def start_task(name: str, set_status: Callable[[bool], None]) -> None:
         cfg = tasks[name]
@@ -1511,7 +1461,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         "w-full items-center justify-between gap-2 flex-wrap tgs-tab-actions"
     ):
         ui.button(
-            "添加任务", icon="add", on_click=lambda: add_dlg.open()
+            "添加任务", icon="add", on_click=lambda: open_add_dialog()
         )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
 
     # —— 备忘录：纯文本记录，输入后防抖自动保存，失焦立即保存 ——
@@ -1547,7 +1497,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         )
 
     with ui.card().classes("w-full"):
-        ui.label("备忘录").classes("text-sm font-semibold text-gray-600")
         ui.textarea(
             placeholder="随手记录，内容自动保存",
             value=memo_text["value"],
@@ -1690,38 +1639,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 .props("use-chips")
             )
             attach_select_all(account_select)
-            ui.button("刷新账号/群组", on_click=lambda: refresh_options()).props(
-                "outline"
-            )
-
-            async def update_chats_from_tg() -> None:
-                accounts = list(account_select.value or [])
-                if not accounts:
-                    accounts = list_session_names(
-                        Path(default_session_dir or "."), workdir
-                    )
-                if not accounts:
-                    ui.notify("没有可用账号", type="warning")
-                    return
-                update_btn.disable()
-
-                def _log(msg: str) -> None:
-                    log_buf.append(f"{datetime.now():%H:%M:%S} {msg}")
-
-                try:
-                    _log(f"开始从 Telegram 更新 {len(accounts)} 个账号的群组列表...")
-                    for a in accounts:
-                        await update_account_chats(
-                            a, Path(default_session_dir or "."), workdir, _log
-                        )
-                    refresh_options()
-                    ui.notify("群组列表已从 Telegram 更新", type="positive")
-                finally:
-                    update_btn.enable()
-
-            update_btn = ui.button("从TG更新群组", on_click=update_chats_from_tg).props(
-                "outline"
-            )
 
         with ui.row().classes("items-end w-full gap-3 flex-wrap"):
             chat_input = ui.input(
@@ -1786,6 +1703,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):
             ui.button("取消", on_click=add_dlg.close).props("flat")
             ui.button("确定添加", color="primary", on_click=on_add_task)
+
+    def open_add_dialog() -> None:
+        # 打开弹窗前重读本地账号/群组缓存，替代原来的「刷新账号/群组」按钮
+        refresh_options()
+        add_dlg.open()
 
     refresh_options()
     render_tasks()

@@ -1,5 +1,6 @@
 """组合任务新增子任务类型（自动抽奖/批量退频道）的 spec 构建与 runner 纯函数测试。"""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -99,8 +100,6 @@ def test_build_combo_sub_spec_giveaway(tmp_path):
                         "delay_min": 3,
                         "delay_max": 10,
                         "confirm_wait": 8,
-                        "rescue_interval_min": 0,
-                        "rescue_limit": 10,
                     }
                 },
             },
@@ -412,16 +411,12 @@ def test_giveaway_runner_engine_kwargs():
             "delay_max": 3,
             "max_joins": "",
             "confirm_wait": 0,
-            "rescue_interval_min": 30,
-            "rescue_limit": 0,
         }
     )
     assert kwargs["accounts"] == ["alice"]
     assert kwargs["delay_range"] == (3.0, 10.0)  # 上下限自动归序
     assert kwargs["max_joins"] is None  # 空值 → 无上限
     assert kwargs["confirm_wait"] == 0
-    assert kwargs["rescue_interval"] == 1800
-    assert kwargs["rescue_limit"] == 1  # 最小 1
     # 旧任务未配置限流保护：保持 None，由引擎使用默认常量
     assert kwargs["join_pace_range"] is None
     assert kwargs["resolve_pace_range"] is None
@@ -947,6 +942,9 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
         def enable(self):
             self.disabled = False
 
+        def props(self, *args, **kwargs):
+            return self
+
     class _Val:
         def __init__(self, value):
             self.value = value
@@ -967,8 +965,8 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
         {"_launch": staticmethod(lambda *a, **k: launched.append(a[1]) or True)},
     )()
 
-    view._start_new_task()
-    view._start_new_task()  # 第二次点击：弹窗尚未重新打开
+    asyncio.run(view._start_new_task())
+    asyncio.run(view._start_new_task())  # 第二次点击：弹窗尚未重新打开
 
     assert launched == ["tpl"]
     assert view.new_task_start_btn.disabled is True
@@ -977,7 +975,7 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
     view.new_task_dialog = type("D", (), {"close": lambda s: None})()
     view.new_task_start_btn.enable()
     view._new_task_starting = False
-    view._start_new_task()
+    asyncio.run(view._start_new_task())
     assert launched == ["tpl", "tpl"]
 
 
@@ -997,10 +995,13 @@ def test_combo_start_reenables_on_validation_failure(tmp_path, monkeypatch):
         def enable(self):
             self.disabled = False
 
+        def props(self, *args, **kwargs):
+            return self
+
     view.new_task_start_btn = _Btn()
     view.new_task_template = type("V", (), {"value": ""})()
 
-    view._start_new_task()
+    asyncio.run(view._start_new_task())
 
     assert view._new_task_starting is False
     assert view.new_task_start_btn.disabled is False
