@@ -341,6 +341,18 @@ def _is_win_text(text: str) -> bool:
     return not WIN_IGNORE_PRIZE_RE.search(text)
 
 
+def _join_kind(chat: Any) -> str:
+    """加入成功目标的类型：channel / supergroup / group（供统计 +1 用）。"""
+    ctype = str(getattr(chat, "type", "")).upper().replace("CHATTYPE.", "")
+    if ctype == "CHANNEL":
+        return "channel"
+    if ctype == "SUPERGROUP":
+        return "supergroup"
+    if ctype == "GROUP":
+        return "group"
+    return ""
+
+
 # Transport flood 429 出现后多久内发生的会话重连/请求失败，视为该账号被限流
 _TRANSPORT_FLOOD_ATTRIBUTION_WINDOW = 15.0
 
@@ -3837,9 +3849,14 @@ class GiveawayEngine:
             chat = await client.join_chat(target)
             title = str(getattr(chat, "title", "") or target)
             self.log(f"[{account}] 已加入 {title}（来自 {label}）")
-            # 发生真实加入：WebUI 据此在任务结束后刷新该账号的频道统计
+            # 发生真实加入：WebUI 据此把该账号的频道统计 +1
             self._emit(
-                {"type": "join_success", "account": account, "chat": str(target)}
+                {
+                    "type": "join_success",
+                    "account": account,
+                    "chat": str(target),
+                    "kind": _join_kind(chat),
+                }
             )
             return True, False
         except Exception as exc:
@@ -4052,13 +4069,14 @@ class GiveawayEngine:
         # CHANNEL_PRIVATE 并每轮重复失败，先 join 一次更可靠
         if already is not True:
             try:
-                await client.join_chat(send_target)
+                joined_chat = await client.join_chat(send_target)
                 self.log(f"[{account}] 已加入口令群「{group_name}」")
                 self._emit(
                     {
                         "type": "join_success",
                         "account": account,
                         "chat": str(send_target),
+                        "kind": _join_kind(joined_chat),
                     }
                 )
                 # 成员状态同步后再发言，避免 bot 侧校验不到
@@ -4204,12 +4222,13 @@ class GiveawayEngine:
             )
             chat = getattr(r, "chat", None)
             if chat is None:
-                await client.join_chat(invite_link)
+                joined_chat = await client.join_chat(invite_link)
                 self._emit(
                     {
                         "type": "join_success",
                         "account": account,
                         "chat": str(invite_link),
+                        "kind": _join_kind(joined_chat),
                     }
                 )
                 await asyncio.sleep(3)
@@ -4318,7 +4337,12 @@ class GiveawayEngine:
                     {"type": "join_resolved", "account": account, "chat": str(chat)}
                 )
                 self._emit(
-                    {"type": "join_success", "account": account, "chat": str(chat)}
+                    {
+                        "type": "join_success",
+                        "account": account,
+                        "chat": str(chat),
+                        "kind": _join_kind(joined),
+                    }
                 )
                 return
             except Exception as exc:

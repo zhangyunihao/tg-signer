@@ -18,6 +18,7 @@ from typing import Callable, Dict, List
 from nicegui import app, ui
 
 from tg_signer.core import get_client, safe_disconnect, timeout_aiter
+from tg_signer.locks import file_lock
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import file_snapshot, task_service
 from tg_signer.webui.common import (
@@ -112,7 +113,7 @@ def _stats_log_path(workdir) -> Path:
 def append_stats_log(workdir, message: str) -> None:
     """把统计执行日志追加到 channel_stats.log。
 
-    手动更新与后台自动刷新（退频道/组合任务结束）都会写入，
+    手动更新与抽奖加入后的就地累加都会写入，
     统计弹窗重新打开时回放最近日志，避免日志区一直是空白。
     """
     try:
@@ -207,106 +208,49 @@ async def scan_account(
             await safe_disconnect(client)
 
 
-async def refresh_stats_for_accounts(
-    accounts: List[str],
-    workdir,
-    session_dir: Path | str,
-    log: Callable[[str], None] | None = None,
-) -> Dict:
-    """只刷新指定账号的频道统计并落盘（不阻塞调用方，失败只标记不抛异常）。
+def bump_joined_stats(workdir, account: str, kind: str) -> None:
+    """抽奖任务成功加入频道/群组后，把该账号的统计就地 +1。
 
-    退频道任务完成后调用，避免全量扫描所有账号；传入的账号列表为空时直接返回。
+    只累加计数，不再发起 get_dialogs 全量扫描；频道与超级群组计入名额，
+    基础群只累加 basic_group。调用方保证在单个事件循环线程内执行，
+    避免并发读改写导致计数丢失。
     """
-    accounts = [str(a) for a in (accounts or []) if str(a)]
-    if not accounts:
-        return await asyncio.to_thread(load_stats, workdir)
-    store = await asyncio.to_thread(load_stats, workdir)
-    _log = log or (lambda msg: append_stats_log(workdir, msg))
-    limit = load_account_parallel_limit(workdir)
-    scope = f"同时最多 {limit} 个账号" if limit else "不限账号数"
-    _log(
-        f"[频道统计] 自动刷新 {len(accounts)} 个账号（{scope}）：{'、'.join(accounts)}"
-    )
-
-    save_lock = asyncio.Lock()
-    sem = asyncio.Semaphore(limit) if limit > 0 else None
-    lease = task_service.TaskService.session(
-        f"channel_stats|auto|{time.time_ns()}",
-        "更新统计（自动）",
-        task_service.TaskService.TASK_STATS,
-        workdir,
-    )
-
-    async def _refresh_one(idx: int, account: str) -> None:
-        if idx:
-            # 账号按上限并发，但错峰启动：避免所有账号同时连接、同时翻页
-            await asyncio.sleep(
-                idx * _SCAN_STAGGER_SECONDS
-                + random.uniform(0, _SCAN_STAGGER_SECONDS / 2)
-            )
-        if sem is not None:
-            await sem.acquire()
-        acquired = False
-
-        def _local_log(msg: str, _a=account) -> None:
-            _log(f"[{_a}] {msg}")
-
-        try:
-            ok = await lease.wait(
-                account,
-                on_wait=lambda text: _local_log(f"{text}，等待账号空闲后刷新"),
-            )
-            if not ok:
-                return
-            acquired = True
-            try:
-                rec = await scan_account(
-                    account, Path(session_dir), workdir, _local_log
-                )
-            except Exception as exc:
-                old = dict(store["accounts"].get(account) or {})
-                old.update({"account": account, "error": str(exc)})
-                rec = old
-                _log(f"[{account}] 自动刷新失败：{exc}")
-            async with save_lock:
-                store["accounts"][account] = rec
-                store["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-                await asyncio.to_thread(save_stats, workdir, store)
-        finally:
-            if acquired:
-                lease.release([account])
-            if sem is not None:
-                sem.release()
-
-    await asyncio.gather(*(_refresh_one(idx, acc) for idx, acc in enumerate(accounts)))
-    store["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-    await asyncio.to_thread(save_stats, workdir, store)
-    _log(f"[频道统计] 自动刷新完成：{store['updated_at']}")
-    return store
-
-
-def fire_refresh_stats(workdir, session_dir, accounts) -> None:
-    """在运行中的事件循环里异步刷新指定账号的频道统计（fire-and-forget）。
-
-    抽奖自动加频道、签到明细「重新加入」完成后调用：不阻塞调用方，
-    刷新失败只记 debug 日志，不影响原任务状态。
-    """
-    accounts = [str(a) for a in (accounts or []) if str(a)]
-    if not accounts:
+    account = str(account or "").strip()
+    key = {
+        "channel": "channel",
+        "supergroup": "supergroup",
+        "group": "basic_group",
+    }.get(str(kind or "").lower())
+    if not account or key is None:
         return
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        logger.debug("无运行事件循环，跳过频道统计自动刷新")
-        return
-
-    async def _runner() -> None:
-        try:
-            await refresh_stats_for_accounts(accounts, workdir, session_dir)
-        except Exception:
-            logger.debug("自动刷新频道统计失败", exc_info=True)
-
-    loop.create_task(_runner())
+        # WebUI 主进程与抽奖子进程都会累加，读改写需跨进程互斥
+        with file_lock(Path(workdir) / STATS_FILE):
+            store = load_stats(workdir)
+            accounts = store.setdefault("accounts", {})
+            rec = dict(accounts.get(account) or {})
+            if not rec:
+                rec = {
+                    "account": account,
+                    "joined": 0,
+                    "limit": _FREE_LIMIT,
+                    "premium": False,
+                    "channel": 0,
+                    "supergroup": 0,
+                    "basic_group": 0,
+                    "private": 0,
+                    "scanned": 0,
+                    "error": "",
+                }
+            rec[key] = int(rec.get(key) or 0) + 1
+            if key != "basic_group":
+                rec["joined"] = int(rec.get("joined") or 0) + 1
+            rec["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+            accounts[account] = rec
+            store["updated_at"] = rec["updated_at"]
+            save_stats(workdir, store)
+    except TimeoutError:
+        logger.debug("频道统计 +1 等待文件锁超时，跳过本次更新")
 
 
 def _ordered_records(store: Dict, names: List[str]) -> List[tuple]:
@@ -611,7 +555,7 @@ def channel_stats_block(workdir) -> None:
     render_chart()
     render_summary()
 
-    # 订阅内存快照：后台自动刷新（如退频道/组合任务结束）落盘后立即反映，
+    # 订阅内存快照：抽奖加入后的 +1 落盘后立即反映，
     # 不再用 3 秒定时器在事件循环上 stat + 读盘
     def _apply_snapshot() -> None:
         nonlocal store
@@ -623,8 +567,8 @@ def channel_stats_block(workdir) -> None:
         update_time.update()
         render_chart()
         render_summary()
-        # 后台刷新落盘时在日志区留痕，否则用户只会看到数字变化、日志区一直空白
-        log(f"检测到后台自动刷新，统计已更新（{store.get('updated_at')}）")
+        # 统计变化时在日志区留痕，否则用户只会看到数字变化、日志区一直空白
+        log(f"检测到统计更新（{store.get('updated_at')}）")
 
     ui.context.client.on_delete(
         file_snapshot.subscribe("channel_stats", _apply_snapshot)
@@ -657,7 +601,7 @@ def channel_stats_block(workdir) -> None:
         .classes(f"{LOG_AREA_CLASS} shrink-0")
         .style("height: 160px")
     )
-    # 回放上次执行日志（含后台自动刷新）：否则重新打开弹窗日志区总是空白
+    # 回放上次执行日志：否则重新打开弹窗日志区总是空白
     for line in load_stats_log(workdir):
         try:
             log_area.push(line)

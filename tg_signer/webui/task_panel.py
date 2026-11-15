@@ -2412,19 +2412,6 @@ class TaskRunnerBlock:
         parts.append(f"耗时 {record['duration']}")
         record["result"] = "，".join(parts)
         update_task_history(record)
-        # 签到明细「重新加入」实际加入了频道/群组：完成后刷新对应账号的频道统计
-        if "加群" in str(record.get("task_type") or ""):
-            joined_accounts = list(
-                dict.fromkeys(
-                    str(d.get("account") or "")
-                    for d in run.get("details") or []
-                    if str(d.get("status") or "") == "成功" and d.get("account")
-                )
-            )
-            if joined_accounts:
-                from tg_signer.webui.channel_stats import fire_refresh_stats
-
-                fire_refresh_stats(state.workdir, ".", joined_accounts)
         # 组合任务因失败结束：按模板配置自动重试失败项（后台线程，避免阻塞轮询）
         if (
             "组合" in str(record.get("task_type") or "")

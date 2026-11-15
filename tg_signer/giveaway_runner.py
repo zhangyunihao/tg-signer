@@ -243,7 +243,31 @@ async def run_giveaway(spec: dict) -> int:
         log_file="giveaway.log",
     )
     kwargs["on_finish"] = _on_finish
-    kwargs["on_event"] = lambda ev: emit({"kind": "event", "event": ev})
+    events_file = spec.get("events_file")
+
+    def _on_event(ev: dict) -> None:
+        # 组合任务没有事件通道：加入成功时直接就地 +1，不做全量扫描；
+        # WebUI 抽奖任务的事件由父进程接收后更新，避免重复计数
+        if ev.get("type") == "join_success" and not events_file:
+            from tg_signer.webui.channel_stats import bump_joined_stats
+
+            try:
+                asyncio.get_running_loop().run_in_executor(
+                    None,
+                    bump_joined_stats,
+                    workdir,
+                    str(ev.get("account") or ""),
+                    str(ev.get("kind") or ""),
+                )
+            except RuntimeError:
+                bump_joined_stats(
+                    workdir,
+                    str(ev.get("account") or ""),
+                    str(ev.get("kind") or ""),
+                )
+        emit({"kind": "event", "event": ev})
+
+    kwargs["on_event"] = _on_event
     started = await engine.start(
         two_way_accounts=two_way_accounts,
         chat_usernames=chat_username_map(workdir),

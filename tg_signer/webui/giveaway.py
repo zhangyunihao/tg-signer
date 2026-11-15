@@ -1815,8 +1815,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         last_saved = {"joined": -1, "ts": 0.0}
         # 卡片状态刷新的去重标记：进度没变就不重绘，避免每秒无谓更新
         last_status = {"sig": None}
-        # 本轮真正加入过频道/群组的账号：任务结束后刷新这些账号的频道统计
-        joined_accounts: Set[str] = set()
         # 本次运行序号与日志句柄：反复启动时用「第 N 次启动/结束」分隔线切分日志，
         # 同一份共用日志里也能一眼看出每段属于第几次运行
         run_no = int(cfg.get("run_count") or 0) + 1
@@ -1882,13 +1880,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             cb = _GLOBAL_STATUS_CBS.get(engine_key(_n))
             if cb is not None:
                 _apply_status(cb, False)
-            # 本轮有账号自动加入了频道/群组：结束后自动刷新这些账号的频道统计，
-            # 让统计页同步反映最新已加入数量（无实际加入则不触发，避免多余扫描）
-            if joined_accounts:
-                from tg_signer.webui.channel_stats import fire_refresh_stats
-
-                session_dir = str((cfg_done or cfg).get("session_dir") or ".")
-                fire_refresh_stats(workdir, session_dir, sorted(joined_accounts))
 
         def _account_busy(acct: str) -> bool:
             """该账号是否仍被其他运行中的抽奖任务占用（不能并行建立连接）。"""
@@ -1932,9 +1923,14 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         def _on_event(ev: dict) -> None:
             """引擎事件 → 顶部通知/消息中心 + 持久化（按事件类型分发，见 handle_giveaway_event）"""
             if ev.get("type") == "join_success":
-                acct = str(ev.get("account") or "").strip()
-                if acct:
-                    joined_accounts.add(acct)
+                # 加入成功只把该账号的统计 +1，不做全量扫描
+                from tg_signer.webui.channel_stats import bump_joined_stats
+
+                bump_joined_stats(
+                    workdir,
+                    str(ev.get("account") or ""),
+                    str(ev.get("kind") or ""),
+                )
             handle_giveaway_event(client, workdir, ev)
             if ev.get("type") == "channels_full":
                 _start_channels_full_leave(ev)

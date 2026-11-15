@@ -30,7 +30,6 @@ from tg_signer.webui.activity import (
     should_poll,
 )
 from tg_signer.webui.auto_leave import (
-    _fire_refresh_stats,
     _leave_rows,
     _patch_leave_task,
     load_leave_tasks,
@@ -2928,45 +2927,6 @@ class ComboTaskBlock:
             },
             force=True,
         )
-        # 组合任务包含退频道子任务时，运行结束后自动刷新涉及账号的频道统计
-        combo_subs = snap.get("combo_subs") or []
-        has_leave = any("退频道" in str(s.get("type") or "") for s in combo_subs)
-        if has_leave:
-            procs = snap.get("procs") or []
-            if procs:
-                accounts = list(
-                    dict.fromkeys(
-                        str(p.get("account") or "") for p in procs if p.get("account")
-                    )
-                )
-            else:
-                accounts = list(
-                    dict.fromkeys(
-                        str(d.get("account") or "")
-                        for d in (rec.get("details") or [])
-                        if d.get("account")
-                    )
-                )
-            self._fire_combo_stats_refresh(accounts)
-
-    def _fire_combo_stats_refresh(self, accounts: list[str]) -> None:
-        """组合任务结束后异步刷新频道统计（fire-and-forget）。"""
-        if not accounts:
-            return
-        try:
-            import asyncio
-
-            from tg_signer.webui.channel_stats import refresh_stats_for_accounts
-
-            async def _runner() -> None:
-                try:
-                    await refresh_stats_for_accounts(accounts, self.workdir, ".")
-                except Exception:
-                    logger.debug("组合任务自动刷新频道统计失败", exc_info=True)
-
-            asyncio.get_running_loop().create_task(_runner())
-        except (ImportError, RuntimeError):
-            logger.debug("跳过组合任务频道统计自动刷新")
 
     def _snapshot_run_view(self, rec: dict) -> dict | None:
         """把历史记录 + 进度快照拼成与运行中一致的展示结构；无快照时返回 None。"""
@@ -3968,7 +3928,6 @@ def _build_progress_page(record_id: str) -> None:
             rows=remaining,
             status=status,
         )
-        _fire_refresh_stats(view.workdir, ".", accounts)
         leave_state["rows"] = remaining
         leave_state["skipped"] = set()
         ui.notify(

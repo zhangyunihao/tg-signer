@@ -1106,9 +1106,6 @@ def _build_center_page() -> None:
                     .tooltip("查看待发口令并勾选重试；重发中点击查看日志")
                 )
                 ui.button("全部已读", on_click=mark_all_read).props("outline dense")
-                ui.button(icon="refresh").props("flat round dense").on_click(
-                    refresh_all
-                )
         # 恢复上次选择的过滤用户/消息类型（刷新页面、重开标签页后仍保留）
         messages = collect_messages(state.workdir)
         options = _filter_options(read_keys, messages)
