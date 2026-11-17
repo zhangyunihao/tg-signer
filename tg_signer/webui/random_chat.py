@@ -12,7 +12,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Tuple, Union
+from typing import Callable, Deque, Dict, List, Optional, Union
 
 from nicegui import ui
 
@@ -52,88 +52,6 @@ _GLOBAL_LOGS: Dict[str, List[str]] = {}
 _GLOBAL_STATUS_CBS: Dict[str, Callable[[bool], None]] = {}
 
 _TASKS_FILE = "random_chat_tasks.json"
-
-# 开奖记录表：桌面端按表头 5 列对齐，移动端折叠为两列表单字段
-_RECORDS_STYLE = """
-<style>
-    .tgs-records { display: flex; flex-direction: column; gap: 6px; width: 100%; }
-    .tgs-records-head,
-    .tgs-record-fields {
-        display: grid;
-        grid-template-columns: 88px minmax(0, 1.6fr) 72px 72px 132px;
-        gap: 8px;
-        align-items: center;
-    }
-    .tgs-records-head {
-        grid-template-columns: 88px minmax(0, 1.6fr) 72px 72px 132px 72px;
-        padding: 0 4px;
-        font-size: 12px;
-        color: #6b7280;
-    }
-    .tgs-record-row {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 72px;
-        gap: 8px;
-        align-items: center;
-    }
-    .tgs-record-actions { display: flex; gap: 2px; }
-    .tgs-record-input .q-field__control { min-height: 34px; }
-    @media (max-width: 640px) {
-        .tgs-records-head { display: none; }
-        /* 移动端卡片扩展到 tab 面板内边距之外，把 5 个输入框 + 复制/删除按钮压进同一行 */
-        .tgs-records-card {
-            margin-left: -12px !important;
-            margin-right: -12px !important;
-            width: calc(100% + 24px) !important;
-            padding: 6px 4px !important;
-        }
-        .tgs-record-row {
-            grid-template-columns:
-                44px minmax(44px, 0.6fr) 44px 44px minmax(44px, 2fr) 44px 44px;
-            gap: 1px;
-            padding: 6px 0 2px;
-            border-top: 1px dashed #e5e7eb;
-        }
-        .tgs-record-row:first-of-type { border-top: 0; padding-top: 0; }
-        /* 拆掉中间层包装，让输入框与按钮直接参与行内网格 */
-        .tgs-record-fields,
-        .tgs-record-actions { display: contents; }
-        .tgs-record-input .q-field__control {
-            min-height: 44px;
-            padding: 0 1px !important;
-        }
-        /* 13px 才能在 44px 宽度内完整显示「20号18点」这类开奖时间 */
-        .tgs-record-input .q-field__native { font-size: 13px !important; }
-        .tgs-record-actions .q-btn {
-            min-width: 44px;
-            min-height: 44px;
-            padding: 0;
-        }
-    }
-</style>
-"""
-
-# 备忘录里的旧记录行：账号 群组 已发/总计 开奖时间
-_RECORD_LINE_RE = re.compile(r"^(\S+)\s+(\S+)\s+(\d+)\s*/\s*(\d+)\s+(.+)$")
-
-
-def parse_memo_record_lines(memo: str) -> List[Dict[str, str]]:
-    """解析备忘录中的旧开奖记录行，忽略空行与不匹配的自由文本。"""
-    rows: List[Dict[str, str]] = []
-    for line in str(memo or "").splitlines():
-        match = _RECORD_LINE_RE.match(line.strip())
-        if match is None:
-            continue
-        rows.append(
-            {
-                "account": match.group(1),
-                "chat": match.group(2),
-                "sent": match.group(3),
-                "total": match.group(4),
-                "time": match.group(5).strip(),
-            }
-        )
-    return rows
 
 
 async def stop_all_random_chat_tasks(workdir) -> int:
@@ -1534,7 +1452,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 tasks[name]["_set_status"] = set_status
                 _GLOBAL_STATUS_CBS[engine_key(name)] = set_status
 
-    ui.add_head_html(_RECORDS_STYLE)
     ui.label("向目标群随机发送语库消息，可延时删除、多任务并行。").classes(
         "text-sm text-gray-500 tgs-tab-intro"
     )
@@ -1586,153 +1503,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ).classes("w-full").props("borderless autogrow").on_value_change(
             _on_memo_change
         ).on("blur", lambda _e: _flush_memo())
-
-    # —— 开奖记录表：全部可编辑输入框，防抖自动保存，失焦立即保存 ——
-    records_field = "random_chat_records"
-    record_keys = ("account", "chat", "sent", "total", "time")
-    record_labels = ("账号", "群组", "已发", "总计", "开奖时间")
-
-    def _empty_record() -> Dict[str, str]:
-        return dict.fromkeys(record_keys, "")
-
-    def _parse_stored_records(raw) -> Optional[List[Dict[str, str]]]:
-        if raw is None:
-            return None
-        try:
-            data = json.loads(str(raw))
-        except (ValueError, TypeError):
-            return None
-        if not isinstance(data, list):
-            return None
-        return [
-            {key: str(item.get(key) or "") for key in record_keys}
-            for item in data
-            if isinstance(item, dict)
-        ]
-
-    def _migrate_from_memo() -> List[Dict[str, str]]:
-        """把备忘录中「账号 群组 已发/总计 开奖时间」格式的旧记录迁入表格。"""
-        memo = str(state_cache.get_setting(workdir, "random_chat_memo", "") or "")
-        return parse_memo_record_lines(memo)
-
-    def _load_records() -> Tuple[List[Dict[str, str]], bool]:
-        rows = _parse_stored_records(
-            state_cache.get_setting(workdir, records_field, None)
-        )
-        # 首次使用或表中全为空行时，把备忘录里的旧记录迁移过来
-        if rows is None or (len(rows) == 1 and not any(rows[0].values())):
-            migrated = _migrate_from_memo()
-            if migrated:
-                return migrated, True
-            if rows is None:
-                return [_empty_record()], True
-        return rows, False
-
-    records, records_dirty = _load_records()
-    record_task: Dict[str, Optional[asyncio.Task]] = {"handle": None}
-
-    def _records_payload() -> str:
-        return json.dumps(records, ensure_ascii=False)
-
-    async def _persist_records() -> None:
-        await asyncio.sleep(0.8)
-        await asyncio.to_thread(
-            state_cache.update_settings,
-            workdir,
-            **{records_field: _records_payload()},
-        )
-
-    def _cancel_record_task() -> None:
-        handle = record_task.get("handle")
-        if handle is not None and not handle.done():
-            handle.cancel()
-        record_task["handle"] = None
-
-    def _flush_records() -> None:
-        _cancel_record_task()
-        asyncio.create_task(
-            asyncio.to_thread(
-                state_cache.update_settings,
-                workdir,
-                **{records_field: _records_payload()},
-            )
-        )
-
-    def _schedule_records() -> None:
-        _cancel_record_task()
-        record_task["handle"] = asyncio.create_task(_persist_records())
-
-    def _on_cell_change(rec: Dict[str, str], key: str, value) -> None:
-        rec[key] = str(value or "")
-        _schedule_records()
-
-    def _add_record() -> None:
-        records.append(_empty_record())
-        render_records()
-        _flush_records()
-
-    def _remove_record(index: int) -> None:
-        if 0 <= index < len(records):
-            del records[index]
-        render_records()
-        _flush_records()
-
-    def _copy_record(index: int) -> None:
-        if 0 <= index < len(records):
-            # 复制到原行下方，方便在原记录基础上微调
-            records.insert(index + 1, dict(records[index]))
-        render_records()
-        _flush_records()
-
-    def render_records() -> None:
-        records_container.clear()
-        with records_container:
-            if not records:
-                ui.label("还没有记录，点击上方「添加一行」开始").classes("tgs-empty")
-                return
-            with ui.element("div").classes("tgs-records"):
-                with ui.element("div").classes("tgs-records-head"):
-                    for label in record_labels:
-                        ui.label(label)
-                    ui.element("span")
-                for index, rec in enumerate(records):
-                    with ui.element("div").classes("tgs-record-row"):
-                        with ui.element("div").classes("tgs-record-fields"):
-                            for key in record_keys:
-                                with ui.element("div").classes("tgs-record-cell"):
-                                    ui.input(
-                                        value=rec[key],
-                                        on_change=lambda e, r=rec, k=key: (
-                                            _on_cell_change(r, k, e.value)
-                                        ),
-                                    ).classes("w-full tgs-record-input").props(
-                                        "outlined dense"
-                                    ).on("blur", lambda _e: _flush_records())
-                        with ui.element("div").classes("tgs-record-actions"):
-                            ui.button(
-                                icon="content_copy",
-                                on_click=lambda i=index: _copy_record(i),
-                            ).props("flat round dense color=primary").tooltip(
-                                "复制这一行"
-                            )
-                            ui.button(
-                                icon="delete_outline",
-                                on_click=lambda i=index: _remove_record(i),
-                            ).props("flat round dense color=negative").tooltip(
-                                "删除这一行"
-                            )
-
-    with ui.card().classes("w-full tgs-records-card"):
-        with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
-            ui.label("开奖记录").classes("font-semibold")
-            ui.button("添加一行", icon="add", on_click=_add_record).props(
-                "flat dense color=primary"
-            )
-        records_container = ui.column().classes("w-full gap-2")
-    render_records()
-    if records_dirty:
-        # 迁移出的数据立即落库，避免每次刷新重复解析备忘录
-        _flush_records()
 
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
