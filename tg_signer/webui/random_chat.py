@@ -80,23 +80,35 @@ _RECORDS_STYLE = """
     .tgs-record-input .q-field__control { min-height: 34px; }
     @media (max-width: 640px) {
         .tgs-records-head { display: none; }
-        /* 移动端与备忘录一致：一条记录压成一行，输入框补足 44px 可点高度 */
-        .tgs-record-input .q-field__control {
-            min-height: 44px;
-            padding: 0 5px !important;
+        /* 移动端卡片扩展到 tab 面板内边距之外，把 5 个输入框 + 复制/删除按钮压进同一行 */
+        .tgs-records-card {
+            margin-left: -12px !important;
+            margin-right: -12px !important;
+            width: calc(100% + 24px) !important;
+            padding: 6px 4px !important;
         }
         .tgs-record-row {
-            grid-template-columns: minmax(0, 1fr);
-            gap: 2px;
+            grid-template-columns:
+                44px minmax(44px, 0.6fr) 44px 44px minmax(44px, 2fr) 44px 44px;
+            gap: 1px;
             padding: 6px 0 2px;
             border-top: 1px dashed #e5e7eb;
         }
         .tgs-record-row:first-of-type { border-top: 0; padding-top: 0; }
-        .tgs-record-fields {
-            grid-template-columns: 46px minmax(0, 1.2fr) 46px 46px minmax(0, 1.4fr);
-            gap: 4px;
+        /* 拆掉中间层包装，让输入框与按钮直接参与行内网格 */
+        .tgs-record-fields,
+        .tgs-record-actions { display: contents; }
+        .tgs-record-input .q-field__control {
+            min-height: 44px;
+            padding: 0 1px !important;
         }
-        .tgs-record-actions { justify-self: end; }
+        /* 13px 才能在 44px 宽度内完整显示「20号18点」这类开奖时间 */
+        .tgs-record-input .q-field__native { font-size: 13px !important; }
+        .tgs-record-actions .q-btn {
+            min-width: 44px;
+            min-height: 44px;
+            padding: 0;
+        }
     }
 </style>
 """
@@ -1710,7 +1722,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 "删除这一行"
                             )
 
-    with ui.card().classes("w-full"):
+    with ui.card().classes("w-full tgs-records-card"):
         with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
             ui.label("开奖记录").classes("font-semibold")
             ui.button("添加一行", icon="add", on_click=_add_record).props(
