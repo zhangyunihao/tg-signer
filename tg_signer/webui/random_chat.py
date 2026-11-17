@@ -12,7 +12,7 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Union
+from typing import Callable, Deque, Dict, List, Optional, Tuple, Union
 
 from nicegui import ui
 
@@ -77,35 +77,51 @@ _RECORDS_STYLE = """
         align-items: center;
     }
     .tgs-record-actions { display: flex; gap: 2px; }
-    .tgs-record-label { display: none; }
     .tgs-record-input .q-field__control { min-height: 34px; }
     @media (max-width: 640px) {
         .tgs-records-head { display: none; }
-        /* 移动端输入框补足 44px 可点高度 */
-        .tgs-record-input .q-field__control { min-height: 44px; }
+        /* 移动端与备忘录一致：一条记录压成一行，输入框补足 44px 可点高度 */
+        .tgs-record-input .q-field__control {
+            min-height: 44px;
+            padding: 0 5px !important;
+        }
         .tgs-record-row {
             grid-template-columns: minmax(0, 1fr);
             gap: 2px;
-            padding: 8px 0 2px;
+            padding: 6px 0 2px;
             border-top: 1px dashed #e5e7eb;
         }
         .tgs-record-row:first-of-type { border-top: 0; padding-top: 0; }
         .tgs-record-fields {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 6px 8px;
-            align-items: start;
+            grid-template-columns: 46px minmax(0, 1.2fr) 46px 46px minmax(0, 1.4fr);
+            gap: 4px;
         }
-        .tgs-record-label {
-            display: block;
-            font-size: 11px;
-            line-height: 1.3;
-            color: #6b7280;
-        }
-        .tgs-record-cell-wide { grid-column: 1 / -1; }
         .tgs-record-actions { justify-self: end; }
     }
 </style>
 """
+
+# 备忘录里的旧记录行：账号 群组 已发/总计 开奖时间
+_RECORD_LINE_RE = re.compile(r"^(\S+)\s+(\S+)\s+(\d+)\s*/\s*(\d+)\s+(.+)$")
+
+
+def parse_memo_record_lines(memo: str) -> List[Dict[str, str]]:
+    """解析备忘录中的旧开奖记录行，忽略空行与不匹配的自由文本。"""
+    rows: List[Dict[str, str]] = []
+    for line in str(memo or "").splitlines():
+        match = _RECORD_LINE_RE.match(line.strip())
+        if match is None:
+            continue
+        rows.append(
+            {
+                "account": match.group(1),
+                "chat": match.group(2),
+                "sent": match.group(3),
+                "total": match.group(4),
+                "time": match.group(5).strip(),
+            }
+        )
+    return rows
 
 
 async def stop_all_random_chat_tasks(workdir) -> int:
@@ -1563,29 +1579,44 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     records_field = "random_chat_records"
     record_keys = ("account", "chat", "sent", "total", "time")
     record_labels = ("账号", "群组", "已发", "总计", "开奖时间")
-    record_wide = {"chat", "time"}
 
     def _empty_record() -> Dict[str, str]:
         return dict.fromkeys(record_keys, "")
 
-    def _load_records() -> List[Dict[str, str]]:
-        raw = state_cache.get_setting(workdir, records_field, None)
+    def _parse_stored_records(raw) -> Optional[List[Dict[str, str]]]:
         if raw is None:
-            # 首次使用先给一行空记录，表格结构一眼可见
-            return [_empty_record()]
+            return None
         try:
             data = json.loads(str(raw))
         except (ValueError, TypeError):
-            return [_empty_record()]
+            return None
         if not isinstance(data, list):
-            return [_empty_record()]
-        rows: List[Dict[str, str]] = []
-        for item in data:
-            if isinstance(item, dict):
-                rows.append({key: str(item.get(key) or "") for key in record_keys})
-        return rows
+            return None
+        return [
+            {key: str(item.get(key) or "") for key in record_keys}
+            for item in data
+            if isinstance(item, dict)
+        ]
 
-    records = _load_records()
+    def _migrate_from_memo() -> List[Dict[str, str]]:
+        """把备忘录中「账号 群组 已发/总计 开奖时间」格式的旧记录迁入表格。"""
+        memo = str(state_cache.get_setting(workdir, "random_chat_memo", "") or "")
+        return parse_memo_record_lines(memo)
+
+    def _load_records() -> Tuple[List[Dict[str, str]], bool]:
+        rows = _parse_stored_records(
+            state_cache.get_setting(workdir, records_field, None)
+        )
+        # 首次使用或表中全为空行时，把备忘录里的旧记录迁移过来
+        if rows is None or (len(rows) == 1 and not any(rows[0].values())):
+            migrated = _migrate_from_memo()
+            if migrated:
+                return migrated, True
+            if rows is None:
+                return [_empty_record()], True
+        return rows, False
+
+    records, records_dirty = _load_records()
     record_task: Dict[str, Optional[asyncio.Task]] = {"handle": None}
 
     def _records_payload() -> str:
@@ -1655,14 +1686,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 for index, rec in enumerate(records):
                     with ui.element("div").classes("tgs-record-row"):
                         with ui.element("div").classes("tgs-record-fields"):
-                            for key, label in zip(
-                                record_keys, record_labels, strict=True
-                            ):
-                                cell = "tgs-record-cell"
-                                if key in record_wide:
-                                    cell += " tgs-record-cell-wide"
-                                with ui.element("div").classes(cell):
-                                    ui.label(label).classes("tgs-record-label")
+                            for key in record_keys:
+                                with ui.element("div").classes("tgs-record-cell"):
                                     ui.input(
                                         value=rec[key],
                                         on_change=lambda e, r=rec, k=key: (
@@ -1693,6 +1718,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             )
         records_container = ui.column().classes("w-full gap-2")
     render_records()
+    if records_dirty:
+        # 迁移出的数据立即落库，避免每次刷新重复解析备忘录
+        _flush_records()
 
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）

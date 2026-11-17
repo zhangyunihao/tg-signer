@@ -1616,10 +1616,7 @@ class ComboTaskBlock:
     UNIT_STATUS_GLYPH = {
         "成功": "✓",
         "失败": "✕",
-        "进行中": "▶",
         "中断": "‖",
-        "重试中": "↻",
-        "排队重试中": "↻",
         "排队中": "…",
     }
 
@@ -2444,12 +2441,31 @@ class ComboTaskBlock:
                             f"{done}/{len(statuses)}" if statuses else "—"
                         ).classes("tgs-prog-mx-col-count")
                     head.tooltip(f"#{idx} {label}")
+                record_id = str((run.get("record") or {}).get("id") or "")
                 for entry in entries:
                     acc = str(entry.get("account") or "")
                     status = str(entry.get("status") or "未开始")
-                    color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
                     total = int(entry.get("total") or 0)
                     done = int(entry.get("done") or 0)
+                    # 行内单元：失败项若在重试队列里，按「重试中/排队重试中」展示
+                    row_states: list[str] = []
+                    for idx, label in enumerate(labels):
+                        if acc not in expected[idx]:
+                            row_states.append("")
+                            continue
+                        unit = self._acc_sub_status(run, acc, label)
+                        if unit == "失败" and record_id:
+                            unit = combo_retry_unit_state(record_id, label, acc) or unit
+                        row_states.append(unit)
+                    retry_n = sum(
+                        1
+                        for st in row_states
+                        if st in (COMBO_RETRY_RUNNING, COMBO_RETRY_QUEUED)
+                    )
+                    if retry_n:
+                        running = any(st == COMBO_RETRY_RUNNING for st in row_states)
+                        status = COMBO_RETRY_RUNNING if running else COMBO_RETRY_QUEUED
+                    color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
                     account_cell = ui.element("div").classes("tgs-prog-mx-acc")
                     with account_cell:
                         ui.element("span").classes(f"tgs-prog-mx-dot bg-{color}")
@@ -2467,9 +2483,12 @@ class ComboTaskBlock:
                         account_cell.tooltip(tip)
                     for idx, label in enumerate(labels):
                         if acc not in expected[idx]:
-                            ui.element("div").classes("tgs-prog-cell tgs-prog-cell-na")
+                            # 空白格 = 该账号未被分配到这个子任务（不是「未开始」）
+                            ui.label("–").classes(
+                                "tgs-prog-cell tgs-prog-cell-na"
+                            ).tooltip(f"#{idx + 1} · {label}：该账号未参与")
                             continue
-                        unit_status = self._acc_sub_status(run, acc, label)
+                        unit_status = row_states[idx]
                         cell_color = self.UNIT_STATUS_COLOR.get(unit_status, "grey-6")
                         dark = (
                             " tgs-prog-cell-dark"
@@ -2480,10 +2499,40 @@ class ComboTaskBlock:
                             )
                             else ""
                         )
-                        cell = ui.label(
-                            self.UNIT_STATUS_GLYPH.get(unit_status, "")
-                        ).classes(f"tgs-prog-cell bg-{cell_color}{dark}")
+                        if unit_status in (
+                            "进行中",
+                            COMBO_RETRY_RUNNING,
+                            COMBO_RETRY_QUEUED,
+                        ):
+                            # 进行中用播放图标，重试用同步图标（重试中旋转）
+                            cell = ui.element("div").classes(
+                                f"tgs-prog-cell bg-{cell_color}{dark}"
+                                + (
+                                    " tgs-prog-cell-busy"
+                                    if unit_status != COMBO_RETRY_QUEUED
+                                    else ""
+                                )
+                            )
+                            with cell:
+                                ui.icon(
+                                    "sync" if "重试" in unit_status else "play_arrow"
+                                ).classes(
+                                    "tgs-prog-cell-icon"
+                                    + (
+                                        " tgs-prog-spin"
+                                        if unit_status == COMBO_RETRY_RUNNING
+                                        else ""
+                                    )
+                                )
+                        else:
+                            cell = ui.label(
+                                self.UNIT_STATUS_GLYPH.get(unit_status, "")
+                            ).classes(f"tgs-prog-cell bg-{cell_color}{dark}")
                         cell.tooltip(f"#{idx + 1} · {label}：{unit_status}")
+            legend = "进行中/重试中的格子会闪动"
+            if any(set(accounts) - members for members in expected):
+                legend = "「–」= 未参与对应子任务　" + legend
+            ui.label(legend).classes("text-[10px] text-gray-400")
 
     def _render_subtask_card(self, run: dict, sub: dict, idx: int) -> None:
         """子任务卡片：沿用其类型任务的展示字段，并附加各账号执行状态。"""
@@ -3563,10 +3612,23 @@ _PROGRESS_PAGE_STYLE = """
         color: #ffffff;
     }
     .tgs-prog-cell-dark { color: #4b5563; }
+    .tgs-prog-cell .tgs-prog-cell-icon { font-size: 15px; }
     .tgs-prog-cell-na {
         background: transparent;
         border: 1px dashed #e5e7eb;
+        color: #cbd5e1;
     }
+    /* 进行中/重试中的单元呼吸白色内描边，和静态的成功/失败区分开 */
+    @keyframes tgs-prog-busy {
+        0%, 100% { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0); }
+        50% { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.75); }
+    }
+    .tgs-prog-cell-busy { animation: tgs-prog-busy 1.4s ease-in-out infinite; }
+    @keyframes tgs-prog-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+    }
+    .tgs-prog-spin { animation: tgs-prog-spin 1.1s linear infinite; }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {
         position: sticky;

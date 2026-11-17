@@ -501,10 +501,10 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 150,
-    "htmlBytes": 93532,
-    "textLength": 297,
-    "bodyTextLength": 297
+    "nodeCount": 216,
+    "htmlBytes": 104364,
+    "textLength": 339,
+    "bodyTextLength": 339
   },
   "407x830::main-leave": {
     "docScrollWidth": 407,
@@ -566,10 +566,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 143,
-    "htmlBytes": 92334,
-    "textLength": 115,
-    "bodyTextLength": 115
+    "nodeCount": 216,
+    "htmlBytes": 104364,
+    "textLength": 339,
+    "bodyTextLength": 339
   },
   "430x740::main-leave": {
     "docScrollWidth": 430,
