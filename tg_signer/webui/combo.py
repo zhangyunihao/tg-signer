@@ -23,6 +23,7 @@ from typing import Callable
 
 from nicegui import app, ui
 
+from tg_signer.giveaway_state import GiveawayState
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui.activity import (
     install_activity_tracking,
@@ -73,6 +74,10 @@ from tg_signer.webui.theme import MOBILE_DESIGN_CSS
 logger = logging.getLogger(__name__)
 
 COMPOSITE_TASKS_FILE = "webui_composite_tasks.json"
+
+# 中奖扫描任务的「有记录频道」缓存（秒）：进度页每 2 秒重绘，避免反复读库
+_RECORD_CHANNELS_TTL = 60.0
+_RECORD_CHANNELS_CACHE: dict[tuple, tuple[float, list[str]]] = {}
 
 # 组合任务的子任务类型（组合任务不可嵌套组合）
 # 已移除的类型及原因：自动化/监控（常驻型任务，放入组合会永久阻塞后续子任务）、
@@ -1315,6 +1320,25 @@ def _sign_config_params(task_name: str, workdir) -> list[tuple[str, str]] | None
     return rows
 
 
+def _record_channels(workdir, accounts) -> list[str]:
+    """中奖扫描任务：参与记录里出现过的来源频道（缓存 60 秒）。
+
+    进度页每 2 秒重绘，缓存避免反复打开 SQLite。读取失败时按无记录处理。
+    """
+    key = (str(get_workdir(workdir)), tuple(sorted(str(a) for a in (accounts or []))))
+    cached = _RECORD_CHANNELS_CACHE.get(key)
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < _RECORD_CHANNELS_TTL:
+        return cached[1]
+    try:
+        names = GiveawayState(key[0]).channels(list(key[1]))
+    except Exception:
+        logger.debug("读取参与记录频道失败", exc_info=True)
+        names = []
+    _RECORD_CHANNELS_CACHE[key] = (now, names)
+    return names
+
+
 def _giveaway_config_params(task_name: str, workdir) -> list[tuple[str, str]] | None:
     """自动抽奖：giveaway_tasks.json 里对应任务的全部参数。"""
     store = load_task_store(workdir)
@@ -1323,19 +1347,28 @@ def _giveaway_config_params(task_name: str, workdir) -> list[tuple[str, str]] | 
         return None
     titles = channel_title_map(workdir)
     source_type = str(cfg.get("source_type") or "channel")
+    is_win = source_type == "win"
     is_bot_like = source_type in ("bot", "win")
     chats = [str(c) for c in (cfg.get("chats") or [])]
     chats_text = "\n".join(
         f"{titles.get(cid)} ({cid})" if titles.get(cid) else cid for cid in chats
     )
+    if is_win:
+        # 中奖扫描本身不监控频道：展示「有参与记录」的来源频道，数量即记录数
+        chats_text = "\n".join(_record_channels(workdir, cfg.get("accounts")))
+    bot_username = str(cfg.get("bot_username") or "").lstrip("@")
+    if is_bot_like and bot_username:
+        bot_text = f"@{bot_username}"
+    else:
+        bot_text = "全部已知机器人" if is_win else "—"
     max_joins = cfg.get("max_joins")
     return [
         ("账号", _fmt_param_value(cfg.get("accounts"))),
         ("任务类型", giveaway_type_label(cfg)),
-        ("监控机器人", f"@{cfg.get('bot_username')}" if is_bot_like else "—"),
+        ("监控机器人", bot_text),
         (
             "监控频道/群组",
-            ("—" if is_bot_like else chats_text) or "—",
+            chats_text or "—",
         ),
         ("会话目录", str(cfg.get("session_dir") or ".")),
         ("消息关键词", _fmt_param_value(cfg.get("keywords"))),
@@ -1445,12 +1478,17 @@ def _sub_config_params_brief(sub: dict, workdir) -> list[tuple[str, str, str]] |
                 names = [
                     ln.rsplit(" (", 1)[0] if ln.endswith(")") else ln for ln in lines
                 ]
+                # 空值占位横线不是频道，别算成「共 1 个」
+                names = [n for n in names if n and n != "—"]
                 total = len(names)
-                if total > 3:
+                if total == 0:
+                    rows.append((lbl, "—", "—"))
+                elif total > 3:
                     short = f"{'、'.join(names[:3])} 等{total}个"
+                    rows.append((lbl, short, str(val)))
                 else:
                     short = f"{'、'.join(names)}（共 {total} 个）"
-                rows.append((lbl, short, str(val)))
+                    rows.append((lbl, short, str(val)))
             elif lbl in (
                 # 任务类型（频道/群组、百宝箱扫描、中奖扫描）：同一组合里
                 # 可能有多个抽奖子任务，必须在进度页直接看出子类型
@@ -1500,17 +1538,6 @@ def _sub_task_display(sub: dict, workdir) -> str:
     if "退频道" in str(sub.get("type") or ""):
         return _leave_task_display(task_name, workdir)
     return task_name
-
-
-def _sub_block_title(sub: dict) -> str:
-    """分块标题：类型去掉括号里的执行方式，再带任务名（如「自动抽奖 · 1」）。"""
-    type_text = str(sub.get("type") or "子任务")
-    for sep in (" (", "（"):
-        if sep in type_text:
-            type_text = type_text.split(sep, 1)[0]
-            break
-    task = str(sub.get("task") or "")
-    return f"{type_text} · {task}" if task else type_text
 
 
 def _giveaway_sub_type_text(sub: dict, workdir) -> str:
@@ -1584,6 +1611,16 @@ class ComboTaskBlock:
         "中断": "orange",
         "未开始": "grey-6",
         "等待": "grey-6",  # 兼容旧快照里的「等待」状态
+    }
+    # 进度矩阵格子里的单字标记：颜色之外再给一层形状，色弱也能分辨
+    UNIT_STATUS_GLYPH = {
+        "成功": "✓",
+        "失败": "✕",
+        "进行中": "▶",
+        "中断": "‖",
+        "重试中": "↻",
+        "排队重试中": "↻",
+        "排队中": "…",
     }
 
     def __init__(self, runner, workdir: Path | str | None = None) -> None:
@@ -2252,10 +2289,9 @@ class ComboTaskBlock:
                     f"结果：{self._correct_result_units(rec['result'], summary)}"
                 ).classes("text-xs text-gray-600")
             counts = summary["counts"]
-            # 整体进度只保留数字：单色进度条只要有一个单元失败就整条变红，
-            # 会被误读成「全部失败」，失败分布交给下面的子任务分块展示
+            # 整体进度：数字汇总 + 账号 × 子任务矩阵（账号进度与子任务进度合一）
             self._render_progress_total(summary)
-            self._render_subtask_progress_blocks(run, combo_subs)
+            self._render_progress_matrix(run, combo_subs)
             # 退频道/抽奖的累计成果（多账号求和，来自子进程日志解析计数）
             sub_types = " ".join(str(s.get("type") or "") for s in combo_subs)
             left_n = sum(
@@ -2300,15 +2336,6 @@ class ComboTaskBlock:
                         ).props("flat dense color=primary")
                         # 点击回调执行时 holder 已就绪，用于立即禁用按钮
                         holder["btn"] = retry_all_btn
-            # 账号执行进度：每个账号一行，展示当前步骤、完成数与进度条
-            ui.label("账号执行进度").classes("text-sm font-semibold text-gray-800 mt-2")
-            entries = self._account_progress(run, combo_subs)
-            if not entries:
-                ui.label("暂无账号执行记录").classes("text-xs text-gray-400 tgs-empty")
-            else:
-                with ui.column().classes("w-full gap-1"):
-                    for entry in entries:
-                        self._render_account_progress_row(entry)
             # 子任务卡片：按类型展示绑定任务的参数与各账号执行状态
             ui.label(f"子任务（{len(combo_subs)} 个）").classes(
                 "text-sm font-semibold text-gray-800 mt-2"
@@ -2361,57 +2388,6 @@ class ComboTaskBlock:
             ]
         return list(dict.fromkeys(a for a in accounts if a))
 
-    def _render_account_progress_row(self, entry: dict) -> None:
-        """账号进度行：账号、当前步骤、完成数与按子任务单元着色的分块进度条。
-
-        进度条与「整体进度」的子任务分块保持一致：一个子任务一个色块，
-        颜色取该账号在这个子任务上的单元状态，部分失败只染对应色块。
-        """
-        status = str(entry.get("status") or "未开始")
-        color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
-        total = int(entry.get("total") or 0)
-        done = int(entry.get("done") or 0)
-        statuses = [str(st) for st in entry.get("statuses") or []]
-        with (
-            ui.card()
-            .classes("w-full border gap-1 tgs-combo-acc-card")
-            .style("padding: 6px 10px")
-        ):
-            with ui.row().classes("w-full items-center gap-2 tgs-prog-acc-row"):
-                ui.icon("person").classes("text-sm text-gray-500")
-                ui.label(str(entry.get("account") or "")).classes("text-sm font-medium")
-                ui.label(f"{done}/{total}").classes("text-xs text-gray-500")
-                ui.space()
-                ui.badge(status).props(f"color={color} outline")
-            ui.label(str(entry.get("text") or "")).classes("text-xs text-gray-600")
-            if entry.get("note"):
-                ui.label(str(entry["note"])).classes(
-                    "text-xs font-medium text-gray-500"
-                )
-            bar = ui.element("div").classes("w-full tgs-prog-seg-row")
-            with bar:
-                if not statuses:
-                    ui.element("div").classes("tgs-prog-seg bg-grey-3")
-                for st in statuses:
-                    ui.element("div").classes(
-                        f"tgs-prog-seg bg-{self.UNIT_STATUS_COLOR.get(st, 'grey-6')}"
-                    )
-            if statuses:
-                bar.tooltip(
-                    "　".join(
-                        f"{key} {statuses.count(key)}"
-                        for key in (
-                            "成功",
-                            "失败",
-                            "进行中",
-                            "中断",
-                            "排队中",
-                            "未开始",
-                        )
-                        if statuses.count(key)
-                    )
-                )
-
     @staticmethod
     def _render_progress_total(summary: dict) -> None:
         """整体进度数字行（完成数/百分比），不再画单色进度条。"""
@@ -2425,62 +2401,89 @@ class ComboTaskBlock:
                 "text-xs text-gray-600"
             )
 
-    def _render_subtask_progress_blocks(
-        self, run: dict, combo_subs: list[dict]
-    ) -> None:
-        """整体进度按子任务分块：一块一个子任务，块内按账号单元着色。
+    def _render_progress_matrix(self, run: dict, combo_subs: list[dict]) -> None:
+        """进度矩阵：行是账号、列是子任务，账号进度与子任务进度合并到一处。
 
-        之前是一条汇总进度条，任一单元失败就整条变红，看起来像全部失败。
-        改成按子任务分块后，失败只染对应单元，成功/进行中/排队中/未开始
-        各自保留自己的颜色。
+        每个格子是一个单元（账号 × 子任务），颜色和符号都取单元自身状态，
+        失败只染对应格子；账号未参与该子任务时留空，避免被误读成「未开始」。
         """
         if not combo_subs:
             return
-        status_order = ("成功", "失败", "进行中", "中断", "排队中", "未开始")
-        with ui.column().classes("w-full gap-2 mt-1 tgs-prog-blocks"):
-            for idx, sub in enumerate(combo_subs, 1):
-                label = f"{sub.get('type')} · {sub.get('task')}"
-                accounts = self._sub_expected_accounts(run, label)
-                statuses = [self._acc_sub_status(run, acc, label) for acc in accounts]
-                total = len(statuses)
-                done = sum(1 for st in statuses if st in ("成功", "失败", "中断"))
-                status = self._sub_run_status(sub, run)
-                color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
-                with ui.column().classes("w-full gap-1 tgs-prog-block"):
-                    with ui.row().classes("w-full items-center gap-2 no-wrap"):
-                        ui.label(f"#{idx}").classes(
-                            "text-xs text-gray-400 shrink-0 tgs-prog-block-no"
-                        )
-                        ui.label(_sub_block_title(sub)).classes(
-                            "text-xs font-medium text-gray-800 "
-                            "truncate min-w-0 tgs-prog-block-title"
-                        )
-                        ui.space()
-                        ui.label(f"{done}/{total}" if total else "—").classes(
-                            "text-xs text-gray-500 shrink-0"
-                        )
-                        ui.badge(status).props(f"color={color} outline").classes(
-                            "shrink-0"
-                        )
-                    # 每个账号一个色块，拼成一条整条无间隙的条：
-                    # 部分失败只占对应比例，不再把整块染红
-                    bar = ui.element("div").classes("w-full tgs-prog-seg-row")
-                    with bar:
-                        if not statuses:
-                            ui.element("div").classes("tgs-prog-seg bg-grey-3")
-                        for st in statuses:
-                            ui.element("div").classes(
-                                "tgs-prog-seg bg-"
-                                f"{self.UNIT_STATUS_COLOR.get(st, 'grey-6')}"
+        labels = [f"{s.get('type')} · {s.get('task')}" for s in combo_subs]
+        entries = self._account_progress(run, combo_subs)
+        if not entries:
+            ui.label("暂无账号执行记录").classes("text-xs text-gray-400 tgs-empty")
+            return
+        accounts = [str(e.get("account") or "") for e in entries]
+        expected: list[set[str]] = []
+        for label in labels:
+            members = set(self._sub_expected_accounts(run, label))
+            # 旧快照可能没有账号映射：退化为全部账号参与，与旧版展示一致
+            expected.append(members or set(accounts))
+        with ui.column().classes("w-full gap-1 mt-1 tgs-prog-matrix-wrap"):
+            grid = ui.element("div").classes("w-full tgs-prog-matrix")
+            grid.style(
+                "grid-template-columns: minmax(76px, 130px) "
+                f"repeat({len(labels)}, minmax(24px, 40px));"
+            )
+            with grid:
+                ui.label("账号").classes("text-[11px] text-gray-400")
+                for idx, (label, members) in enumerate(
+                    zip(labels, expected, strict=True), 1
+                ):
+                    statuses = [
+                        self._acc_sub_status(run, acc, label)
+                        for acc in accounts
+                        if acc in members
+                    ]
+                    done = sum(1 for st in statuses if st in ("成功", "失败", "中断"))
+                    head = ui.element("div").classes("tgs-prog-mx-col")
+                    with head:
+                        ui.label(f"#{idx}").classes("tgs-prog-mx-col-no")
+                        ui.label(
+                            f"{done}/{len(statuses)}" if statuses else "—"
+                        ).classes("tgs-prog-mx-col-count")
+                    head.tooltip(f"#{idx} {label}")
+                for entry in entries:
+                    acc = str(entry.get("account") or "")
+                    status = str(entry.get("status") or "未开始")
+                    color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
+                    total = int(entry.get("total") or 0)
+                    done = int(entry.get("done") or 0)
+                    account_cell = ui.element("div").classes("tgs-prog-mx-acc")
+                    with account_cell:
+                        ui.element("span").classes(f"tgs-prog-mx-dot bg-{color}")
+                        with ui.element("div").classes("tgs-prog-mx-acc-text"):
+                            ui.label(acc).classes(
+                                "text-xs font-medium text-gray-800 truncate"
                             )
-                    if statuses:
-                        bar.tooltip(
-                            "　".join(
-                                f"{key} {statuses.count(key)}"
-                                for key in status_order
-                                if statuses.count(key)
+                            ui.label(f"{done}/{total} 步 · {status}").classes(
+                                "text-[10px] text-gray-500 truncate"
                             )
+                    tip = str(entry.get("text") or "")
+                    if entry.get("note"):
+                        tip = f"{tip}\n{entry['note']}" if tip else str(entry["note"])
+                    if tip:
+                        account_cell.tooltip(tip)
+                    for idx, label in enumerate(labels):
+                        if acc not in expected[idx]:
+                            ui.element("div").classes("tgs-prog-cell tgs-prog-cell-na")
+                            continue
+                        unit_status = self._acc_sub_status(run, acc, label)
+                        cell_color = self.UNIT_STATUS_COLOR.get(unit_status, "grey-6")
+                        dark = (
+                            " tgs-prog-cell-dark"
+                            if cell_color
+                            in (
+                                "warning",
+                                "grey-6",
+                            )
+                            else ""
                         )
+                        cell = ui.label(
+                            self.UNIT_STATUS_GLYPH.get(unit_status, "")
+                        ).classes(f"tgs-prog-cell bg-{cell_color}{dark}")
+                        cell.tooltip(f"#{idx + 1} · {label}：{unit_status}")
 
     def _render_subtask_card(self, run: dict, sub: dict, idx: int) -> None:
         """子任务卡片：沿用其类型任务的展示字段，并附加各账号执行状态。"""
@@ -3509,27 +3512,60 @@ _PROGRESS_PAGE_STYLE = """
         overflow: hidden;
         text-overflow: ellipsis;
     }
-    .tgs-combo-acc-card { box-shadow: none !important; }
-    /* 整体进度：按子任务分块，块内每个账号一个色块；失败只染对应单元，
+    /* 进度矩阵：行=账号，列=子任务，一格就是一个单元；失败只染对应格子，
        不会再出现「只失败一部分、整条进度条全红」的观感 */
-    .tgs-prog-blocks { padding: 2px 0; }
-    .tgs-prog-block { padding: 0; }
-    .tgs-prog-block-no { width: 1.75rem; }
-    .tgs-prog-block-title {
-        min-width: 0;
-        overflow-wrap: anywhere;
+    .tgs-prog-matrix-wrap {
+        overflow-x: auto;
+        padding: 2px 0 4px;
+        -webkit-overflow-scrolling: touch;
     }
-    .tgs-prog-seg-row {
+    .tgs-prog-matrix {
+        display: grid;
+        gap: 4px;
+        align-items: center;
+        justify-content: start;
+    }
+    .tgs-prog-mx-col {
         display: flex;
-        width: 100%;
-        height: 8px;
-        border-radius: 4px;
-        overflow: hidden;
-        background: #eef0f3;
+        flex-direction: column;
+        align-items: center;
+        line-height: 1.1;
     }
-    .tgs-prog-seg {
-        flex: 1 1 0;
-        min-width: 2px;
+    .tgs-prog-mx-col-no { font-size: 11px; font-weight: 600; color: #6b7280; }
+    .tgs-prog-mx-col-count { font-size: 9px; color: #9ca3af; }
+    .tgs-prog-mx-acc {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+    }
+    .tgs-prog-mx-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        flex: 0 0 6px;
+    }
+    .tgs-prog-mx-acc-text {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        line-height: 1.2;
+    }
+    .tgs-prog-cell {
+        height: 26px;
+        border-radius: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1;
+        color: #ffffff;
+    }
+    .tgs-prog-cell-dark { color: #4b5563; }
+    .tgs-prog-cell-na {
+        background: transparent;
+        border: 1px dashed #e5e7eb;
     }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {

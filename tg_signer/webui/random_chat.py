@@ -53,6 +53,60 @@ _GLOBAL_STATUS_CBS: Dict[str, Callable[[bool], None]] = {}
 
 _TASKS_FILE = "random_chat_tasks.json"
 
+# 开奖记录表：桌面端按表头 5 列对齐，移动端折叠为两列表单字段
+_RECORDS_STYLE = """
+<style>
+    .tgs-records { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+    .tgs-records-head,
+    .tgs-record-fields {
+        display: grid;
+        grid-template-columns: 88px minmax(0, 1.6fr) 72px 72px 132px;
+        gap: 8px;
+        align-items: center;
+    }
+    .tgs-records-head {
+        grid-template-columns: 88px minmax(0, 1.6fr) 72px 72px 132px 72px;
+        padding: 0 4px;
+        font-size: 12px;
+        color: #6b7280;
+    }
+    .tgs-record-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 72px;
+        gap: 8px;
+        align-items: center;
+    }
+    .tgs-record-actions { display: flex; gap: 2px; }
+    .tgs-record-label { display: none; }
+    .tgs-record-input .q-field__control { min-height: 34px; }
+    @media (max-width: 640px) {
+        .tgs-records-head { display: none; }
+        /* 移动端输入框补足 44px 可点高度 */
+        .tgs-record-input .q-field__control { min-height: 44px; }
+        .tgs-record-row {
+            grid-template-columns: minmax(0, 1fr);
+            gap: 2px;
+            padding: 8px 0 2px;
+            border-top: 1px dashed #e5e7eb;
+        }
+        .tgs-record-row:first-of-type { border-top: 0; padding-top: 0; }
+        .tgs-record-fields {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 6px 8px;
+            align-items: start;
+        }
+        .tgs-record-label {
+            display: block;
+            font-size: 11px;
+            line-height: 1.3;
+            color: #6b7280;
+        }
+        .tgs-record-cell-wide { grid-column: 1 / -1; }
+        .tgs-record-actions { justify-self: end; }
+    }
+</style>
+"""
+
 
 async def stop_all_random_chat_tasks(workdir) -> int:
     """停止当前工作目录下所有运行中的随机发言任务，返回请求停止的数量。"""
@@ -1452,6 +1506,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 tasks[name]["_set_status"] = set_status
                 _GLOBAL_STATUS_CBS[engine_key(name)] = set_status
 
+    ui.add_head_html(_RECORDS_STYLE)
     ui.label("向目标群随机发送语库消息，可延时删除、多任务并行。").classes(
         "text-sm text-gray-500 tgs-tab-intro"
     )
@@ -1503,6 +1558,141 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ).classes("w-full").props("borderless autogrow").on_value_change(
             _on_memo_change
         ).on("blur", lambda _e: _flush_memo())
+
+    # —— 开奖记录表：全部可编辑输入框，防抖自动保存，失焦立即保存 ——
+    records_field = "random_chat_records"
+    record_keys = ("account", "chat", "sent", "total", "time")
+    record_labels = ("账号", "群组", "已发", "总计", "开奖时间")
+    record_wide = {"chat", "time"}
+
+    def _empty_record() -> Dict[str, str]:
+        return dict.fromkeys(record_keys, "")
+
+    def _load_records() -> List[Dict[str, str]]:
+        raw = state_cache.get_setting(workdir, records_field, None)
+        if raw is None:
+            # 首次使用先给一行空记录，表格结构一眼可见
+            return [_empty_record()]
+        try:
+            data = json.loads(str(raw))
+        except (ValueError, TypeError):
+            return [_empty_record()]
+        if not isinstance(data, list):
+            return [_empty_record()]
+        rows: List[Dict[str, str]] = []
+        for item in data:
+            if isinstance(item, dict):
+                rows.append({key: str(item.get(key) or "") for key in record_keys})
+        return rows
+
+    records = _load_records()
+    record_task: Dict[str, Optional[asyncio.Task]] = {"handle": None}
+
+    def _records_payload() -> str:
+        return json.dumps(records, ensure_ascii=False)
+
+    async def _persist_records() -> None:
+        await asyncio.sleep(0.8)
+        await asyncio.to_thread(
+            state_cache.update_settings,
+            workdir,
+            **{records_field: _records_payload()},
+        )
+
+    def _cancel_record_task() -> None:
+        handle = record_task.get("handle")
+        if handle is not None and not handle.done():
+            handle.cancel()
+        record_task["handle"] = None
+
+    def _flush_records() -> None:
+        _cancel_record_task()
+        asyncio.create_task(
+            asyncio.to_thread(
+                state_cache.update_settings,
+                workdir,
+                **{records_field: _records_payload()},
+            )
+        )
+
+    def _schedule_records() -> None:
+        _cancel_record_task()
+        record_task["handle"] = asyncio.create_task(_persist_records())
+
+    def _on_cell_change(rec: Dict[str, str], key: str, value) -> None:
+        rec[key] = str(value or "")
+        _schedule_records()
+
+    def _add_record() -> None:
+        records.append(_empty_record())
+        render_records()
+        _flush_records()
+
+    def _remove_record(index: int) -> None:
+        if 0 <= index < len(records):
+            del records[index]
+        render_records()
+        _flush_records()
+
+    def _copy_record(index: int) -> None:
+        if 0 <= index < len(records):
+            # 复制到原行下方，方便在原记录基础上微调
+            records.insert(index + 1, dict(records[index]))
+        render_records()
+        _flush_records()
+
+    def render_records() -> None:
+        records_container.clear()
+        with records_container:
+            if not records:
+                ui.label("还没有记录，点击上方「添加一行」开始").classes("tgs-empty")
+                return
+            with ui.element("div").classes("tgs-records"):
+                with ui.element("div").classes("tgs-records-head"):
+                    for label in record_labels:
+                        ui.label(label)
+                    ui.element("span")
+                for index, rec in enumerate(records):
+                    with ui.element("div").classes("tgs-record-row"):
+                        with ui.element("div").classes("tgs-record-fields"):
+                            for key, label in zip(
+                                record_keys, record_labels, strict=True
+                            ):
+                                cell = "tgs-record-cell"
+                                if key in record_wide:
+                                    cell += " tgs-record-cell-wide"
+                                with ui.element("div").classes(cell):
+                                    ui.label(label).classes("tgs-record-label")
+                                    ui.input(
+                                        value=rec[key],
+                                        on_change=lambda e, r=rec, k=key: (
+                                            _on_cell_change(r, k, e.value)
+                                        ),
+                                    ).classes("w-full tgs-record-input").props(
+                                        "outlined dense"
+                                    ).on("blur", lambda _e: _flush_records())
+                        with ui.element("div").classes("tgs-record-actions"):
+                            ui.button(
+                                icon="content_copy",
+                                on_click=lambda i=index: _copy_record(i),
+                            ).props("flat round dense color=primary").tooltip(
+                                "复制这一行"
+                            )
+                            ui.button(
+                                icon="delete_outline",
+                                on_click=lambda i=index: _remove_record(i),
+                            ).props("flat round dense color=negative").tooltip(
+                                "删除这一行"
+                            )
+
+    with ui.card().classes("w-full"):
+        with ui.row().classes("w-full items-center justify-between gap-2 no-wrap"):
+            ui.label("开奖记录").classes("font-semibold")
+            ui.button("添加一行", icon="add", on_click=_add_record).props(
+                "flat dense color=primary"
+            )
+        records_container = ui.column().classes("w-full gap-2")
+    render_records()
 
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）

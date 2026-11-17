@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +378,28 @@ class GiveawayState:
                 conn.execute("ROLLBACK")
                 raise
         return max(0, cur.rowcount or 0)
+
+    def channels(self, accounts: Optional[Sequence[str]] = None) -> List[str]:
+        """参与记录里出现过的来源频道/群组名称（按记录条数倒序）。
+
+        只统计真正的参与记录（排除中奖去重用的 ``win:`` 记录）；传入
+        ``accounts`` 时只统计这些账号的记录。中奖扫描任务本身不监控频道，
+        进度页用它展示「有参与记录的频道」有几个。
+        """
+        sql = (
+            "SELECT channel, COUNT(*) AS n FROM participations"
+            " WHERE param NOT LIKE '" + WIN_PARAM_PREFIX + "%'"
+            " AND channel != ''"
+        )
+        params: list = []
+        if accounts:
+            marks = ",".join("?" for _ in accounts)
+            sql += f" AND account IN ({marks})"
+            params = [str(a) for a in accounts]
+        sql += " GROUP BY channel ORDER BY n DESC, channel"
+        with self._lock:
+            rows = self._db().execute(sql, params).fetchall()
+        return [str(row["channel"]) for row in rows]
 
     def bots_for(self, account: str) -> List[str]:
         """该账号有过交互记录的全部 bot 用户名（按最近交互时间倒序）。
