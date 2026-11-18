@@ -874,6 +874,11 @@ class TaskRunnerBlock:
         rows = []
         for r in sorted(visible, key=_id_key, reverse=True):
             acc_short, acc_full = list_field_summary(r.get("accounts"))
+            rid = str(r.get("id") or "")
+            # 运行中的记录明细只在内存里（收尾才落库），优先取内存的最新明细
+            run = self.runs.get(rid)
+            details = (run or {}).get("details") or r.get("details") or []
+            failed_count = sum(1 for d in details if d.get("status") == "失败")
             rows.append(
                 {
                     "id": r.get("id", ""),
@@ -887,6 +892,7 @@ class TaskRunnerBlock:
                     "status": r.get("status", ""),
                     "duration": r.get("duration") or "—",
                     "result": r.get("result", ""),
+                    "failed_count": failed_count,
                 }
             )
         self.history_rows = rows
@@ -949,6 +955,20 @@ class TaskRunnerBlock:
                             "明细",
                             on_click=lambda r=row: self._detail_row(r),
                         ).props("flat dense color=grey-8")
+                        failed_n = int(row.get("failed_count") or 0)
+                        if failed_n > 0 and "签到" in str(row.get("type") or ""):
+                            running = row.get("status") in ("运行中", "排队中")
+                            retry_btn = ui.button(
+                                "重试失败",
+                                on_click=lambda r=row: self._retry_failed_row(r),
+                            ).props("flat dense color=primary")
+                            retry_btn.tooltip(
+                                "任务运行中，结束后可重试失败频道"
+                                if running
+                                else f"重试该次运行的 {failed_n} 个失败频道"
+                            )
+                            if running:
+                                retry_btn.set_enabled(False)
                         if row.get("status") in ("运行中", "排队中"):
                             ui.button(
                                 "停止",
@@ -1807,13 +1827,15 @@ class TaskRunnerBlock:
             "combo_subs": [],
         }
         append_task_history(record)
-        self._refresh_history_table()
         self._poll_enabled = True
         self._update_status()
         msg = f"已开始重试签到: {task_name}（{len(procs)} 个账号，{total} 个频道）"
         if skipped:
             msg += f"，另有 {skipped} 条无法定位未重试"
+        # 先通知再刷新列表：卡片按钮触发的重试会在刷新时删掉当前卡片
+        # （含按钮自身），之后再 notify 会因按钮 slot 已销毁而抛 RuntimeError
         ui.notify(msg, type="positive" if not skipped else "warning")
+        self._refresh_history_table()
         return True
 
     def _join_reader(
@@ -1978,6 +2000,56 @@ class TaskRunnerBlock:
         self._set_row_status(record_id, STOPPING_STATUS)
         result = await stop_with_feedback(lambda: stop_run_core(record_id))
         self._apply_stop_result(record_id, *result)
+
+    def _record_details(self, rid: str) -> list[dict]:
+        """取一条运行记录的明细：运行中优先内存（最新），否则读历史记录。"""
+        run = self.runs.get(rid)
+        if run is not None:
+            return list(run.get("details") or [])
+        for r in load_task_history():
+            if str(r.get("id") or "") == rid:
+                return list(r.get("details") or [])
+        return []
+
+    def _retry_failed_row(
+        self, row: dict
+    ) -> None:  # tgs-io-allow: 用户点击「重试失败」时一次性读取历史明细
+        """卡片「重试失败」：直接重跑该次记录里所有失败的「账号 × 频道」。
+
+        等价于打开明细、全选失败后点「重试签到」，省去两步操作。
+        """
+        rid = str(row.get("id") or "")
+        task_type = str(row.get("type") or "")
+        task_name = str(row.get("task") or "")
+        if "签到" not in task_type or "组合" in task_type or not task_name:
+            ui.notify("该任务类型不支持重试失败频道", type="warning")
+            return
+        details = self._record_details(rid)
+        by_account: dict[str, list[dict]] = {}
+        missing = 0
+        for d in details:
+            if d.get("status") != "失败":
+                continue
+            account = str(d.get("account") or "")
+            token = self._detail_chat_token(d)
+            if not account or not token:
+                missing += 1
+                continue
+            bucket = by_account.setdefault(account, [])
+            if all(x["token"] != token for x in bucket):
+                bucket.append({"token": token})
+        if not by_account:
+            ui.notify(
+                "失败项缺少 Chat ID，无法定位频道（请等新的任务执行后再试）",
+                type="negative",
+            )
+            return
+        if missing:
+            ui.notify(
+                f"另有 {missing} 条缺少 Chat ID，未包含在本次重试",
+                type="warning",
+            )
+        self._launch_sign_retry(task_name, by_account)
 
     def _on_detail_event(self, e) -> None:
         """桌面表格「明细」按钮事件入口。"""

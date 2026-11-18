@@ -2504,7 +2504,8 @@ class ComboTaskBlock:
                             COMBO_RETRY_RUNNING,
                             COMBO_RETRY_QUEUED,
                         ):
-                            # 进行中用播放图标，重试用同步图标（重试中旋转）
+                            # 进行中用播放图标，重试用同步图标（重试中旋转）；
+                            # 只是排队等重试的格子保持静止，不参与闪动/旋转
                             cell = ui.element("div").classes(
                                 f"tgs-prog-cell bg-{cell_color}{dark}"
                                 + (
@@ -3618,17 +3619,31 @@ _PROGRESS_PAGE_STYLE = """
         border: 1px dashed #e5e7eb;
         color: #cbd5e1;
     }
-    /* 进行中/重试中的单元呼吸白色内描边，和静态的成功/失败区分开 */
+    /* 进行中/重试中的单元高对比闪烁：白色内描边 + 亮度提升同时变化，
+       在浅色状态底色（info 青、warning 黄）上也能一眼看出是在跑；周期压到
+       0.9s，即使轮询重建 DOM 把动画重置，也能在两次重建之间看到亮峰 */
     @keyframes tgs-prog-busy {
-        0%, 100% { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0); }
-        50% { box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.75); }
+        0%, 100% {
+            box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.15);
+            filter: brightness(0.95);
+        }
+        50% {
+            box-shadow: inset 0 0 0 3px #ffffff;
+            filter: brightness(1.3);
+        }
     }
-    .tgs-prog-cell-busy { animation: tgs-prog-busy 1.4s ease-in-out infinite; }
+    .tgs-prog-cell-busy { animation: tgs-prog-busy 0.9s ease-in-out infinite; }
     @keyframes tgs-prog-spin {
         from { transform: rotate(0deg); }
         to { transform: rotate(360deg); }
     }
     .tgs-prog-spin { animation: tgs-prog-spin 1.1s linear infinite; }
+    /* 忙碌闪烁是「任务正在执行」的状态指示，不是装饰动效：系统开了「减少动态
+       效果」时也要保留，否则格子完全静止会被误读成已完成/未开始 */
+    @media (prefers-reduced-motion: reduce) {
+        .tgs-prog-cell-busy { animation-duration: 0.9s !important; }
+        .tgs-prog-spin { animation-duration: 1.1s !important; }
+    }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {
         position: sticky;
