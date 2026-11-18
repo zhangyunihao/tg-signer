@@ -86,3 +86,35 @@ def test_run_poll_reraises_cancellation():
         return None
 
     assert isinstance(asyncio.run(main()), asyncio.CancelledError)
+
+
+async def _run_guard(scope_type: str, exc: BaseException) -> Optional[BaseException]:
+    """用最小 ASGI 应用跑一遍断连兜底中间件，返回未被吞掉的异常。"""
+    from tg_signer.webui.app import _EarlyDisconnectGuard
+
+    async def app(scope, receive, send):
+        raise exc
+
+    guard = _EarlyDisconnectGuard(app)
+    try:
+        await guard({"type": scope_type}, None, None)
+    except BaseException as caught:  # noqa: BLE001 - 测试需要观察任意异常
+        return caught
+    return None
+
+
+def test_early_disconnect_guard_swallows_request_method_keyerror():
+    # engineio 在客户端提前断开时抛 KeyError('REQUEST_METHOD')，属于良性竞态
+    assert asyncio.run(_run_guard("http", KeyError("REQUEST_METHOD"))) is None
+    assert asyncio.run(_run_guard("websocket", KeyError("REQUEST_METHOD"))) is None
+
+
+def test_early_disconnect_guard_keeps_other_keyerror():
+    caught = asyncio.run(_run_guard("http", KeyError("other")))
+    assert isinstance(caught, KeyError)
+    assert caught.args == ("other",)
+
+
+def test_early_disconnect_guard_keeps_non_http_scope_errors():
+    caught = asyncio.run(_run_guard("lifespan", KeyError("REQUEST_METHOD")))
+    assert isinstance(caught, KeyError)

@@ -1842,6 +1842,31 @@ def _install_loop_exception_handler() -> None:
     loop.set_exception_handler(_handler)
 
 
+class _EarlyDisconnectGuard:
+    """吞掉 engineio 在客户端提前断开时抛出的 ``KeyError('REQUEST_METHOD')``。
+
+    engineio 的 ASGI ``translate_request`` 只有首个事件是 ``http.request`` /
+    ``websocket.connect`` 时才构造 environ；手机切网、页面刷新、socket.io 轮询
+    被取消时 ``receive()`` 直接拿到 ``http.disconnect``，于是返回空字典，随后
+    ``handle_request`` 取 ``environ['REQUEST_METHOD']`` 抛 KeyError。此时客户端
+    已经离开，没有任何可发送的响应；不拦截只会让 uvicorn 每次断开都打印整段
+    异常堆栈。这里仅忽略该特定异常，其余异常照常抛出。
+    """
+
+    def __init__(self, asgi_app: Callable) -> None:
+        self._app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await self._app(scope, receive, send)
+        except KeyError as exc:
+            if exc.args != ("REQUEST_METHOD",) or scope.get("type") not in (
+                "http",
+                "websocket",
+            ):
+                raise
+
+
 def main(host: str = None, port: int = None, storage_secret: str = None) -> None:
     # WebUI 主进程此前没有配置 logging，告警/异常只走 logging.lastResort：
     # 没有时间/级别前缀，也不写日志文件（关掉终端即丢失）。这里把
@@ -1900,6 +1925,10 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
     from starlette.middleware.gzip import GZipMiddleware
 
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    # 兜底 engineio 的「客户端提前断开 → KeyError('REQUEST_METHOD')」竞态：
+    # 后添加的中间件在最外层，异常不会再传到 Starlette 的 ServerErrorMiddleware
+    # 和 uvicorn，避免手机端每次切网/刷新都在终端刷一整段堆栈。
+    app.add_middleware(_EarlyDisconnectGuard)
 
     ui.run(
         build_ui,
