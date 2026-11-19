@@ -1,5 +1,6 @@
 """组合任务失败项重试的状态机与结果回写测试。"""
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -65,6 +66,106 @@ def test_apply_retry_results_keeps_success_rows_untouched():
     assert details[0]["note"] == "重试成功"
     assert details[1]["status"] == "成功"
     assert details[2]["status"] == "成功"
+
+
+def test_parse_giveaway_chat_marker_and_progress_text():
+    parsed = combo.parse_giveaway_chat_marker(
+        "[12:00:00] [INFO] [#5 alice] [频道失败] [2/3] @chan"
+    )
+    assert parsed == (False, 2, 3, "@chan")
+    assert combo.parse_giveaway_chat_marker("扫描完成：本次参与 1 个") is None
+
+    row = {"chat_total": 3, "chat_done": 2, "failed_chats": ["@chan"]}
+    assert (
+        combo.giveaway_progress_text(row, joined=4)
+        == "频道 2/3（失败 1） · 已参与 4 个"
+    )
+
+
+def test_apply_retry_results_updates_channel_progress():
+    """重试结果带频道进度时回写失败频道列表，成功时清空。"""
+    details = [_detail(LABEL_A, "alice", "失败", "频道 1/3（失败 2）")]
+    details[0].update({"chat_total": 3, "chat_done": 1, "failed_chats": ["@b", "@c"]})
+    updates = {
+        (LABEL_A, "alice"): combo.RetryUpdate(
+            "失败",
+            "重试失败（频道 2/3（失败 1））",
+            chat_done=2,
+            chat_total=3,
+            failed_chats=["@c"],
+        )
+    }
+    assert combo.combo_apply_retry_results(details, updates) == 1
+    assert details[0]["chat_done"] == 2
+    assert details[0]["failed_chats"] == ["@c"]
+
+    done = {
+        (LABEL_A, "alice"): combo.RetryUpdate(
+            "成功", "重试成功（频道 3/3）", chat_done=3, chat_total=3, failed_chats=[]
+        )
+    }
+    assert combo.combo_apply_retry_results(details, done) == 1
+    assert details[0]["status"] == "成功"
+    assert details[0]["failed_chats"] == []
+
+
+def test_giveaway_retry_only_runs_failed_chats(tmp_path, monkeypatch):
+    """抽奖子任务重试：按明细里的失败频道收窄 chats，不重扫已成功频道。"""
+    subs = [{"type": "自动抽奖 (giveaway run)", "task": "5"}]
+    label = "自动抽奖 (giveaway run) · 5"
+    rid = "rid-giveaway-chats"
+    details = [
+        {
+            "chat": label,
+            "account": "alice",
+            "status": "失败",
+            "note": "频道 1/3（失败 2）",
+            "chat_total": 3,
+            "chat_done": 1,
+            "failed_chats": ["@b", "@c"],
+        }
+    ]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "抽奖频道重试",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    (tmp_path / "giveaway_tasks.json").write_text(
+        json.dumps(
+            {
+                "seq": 2,
+                "tasks": {
+                    "5": {
+                        "accounts": ["alice"],
+                        "chats": ["@a", "@b", "@c"],
+                        "session_dir": ".",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    captured: list[dict] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        captured.extend(built for items in groups.values() for _, built in items)
+        keys = [key for items in groups.values() for key, _ in items]
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+    run = {"record": record, "details": record["details"]}
+    units = combo.combo_failed_units(record["details"], subs)
+    assert combo.request_combo_retry(view, run, subs, units) == 1
+    _wait_retry_idle(rid)
+
+    assert captured and captured[0]["spec"]["chats"] == ["@b", "@c"]
+    # 收窄重试仍保留原总频道数与已成功数，展示的是整体进度
+    assert captured[0]["retry_chat_total"] == 3
+    assert captured[0]["retry_chat_base_done"] == 1
 
 
 def test_record_status_flips_only_when_no_failure_remains():

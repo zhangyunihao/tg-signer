@@ -20,7 +20,7 @@ def test_combo_runner_runs_subs_sequentially(monkeypatch):
     """子任务按顺序执行，整体退出码取所有子任务的成败。"""
     calls = []
 
-    def fake_run(cmd, timeout=None):
+    def fake_run(cmd, timeout=None, capture=None):
         calls.append(cmd[-1])  # 最后一个参数代表子任务标识
         return 0
 
@@ -51,7 +51,9 @@ def test_combo_runner_runs_subs_sequentially(monkeypatch):
 
 def test_combo_runner_failed_sub_makes_exit_code_1(monkeypatch):
     """子任务失败但网络探测正常：不退避不补跑，整体按失败退出。"""
-    monkeypatch.setattr(combo_runner, "_run_with_timeout", lambda cmd, timeout=None: 1)
+    monkeypatch.setattr(
+        combo_runner, "_run_with_timeout", lambda cmd, timeout=None, capture=None: 1
+    )
     monkeypatch.setattr(combo_runner, "_check_telegram_network", lambda: (True, "直连"))
     monkeypatch.setattr(
         combo_runner.sys,
@@ -92,7 +94,9 @@ def test_combo_runner_start_at_waits_then_checks_network(monkeypatch):
         "_wait_for_network",
         lambda interval, retries: calls.append("network") or True,
     )
-    monkeypatch.setattr(combo_runner, "_run_with_timeout", lambda cmd, timeout=None: 0)
+    monkeypatch.setattr(
+        combo_runner, "_run_with_timeout", lambda cmd, timeout=None, capture=None: 0
+    )
     monkeypatch.setattr(
         combo_runner.sys,
         "argv",
@@ -121,7 +125,9 @@ def test_combo_runner_network_unavailable_skips_subs(monkeypatch):
         combo_runner, "_wait_for_network", lambda interval, retries: False
     )
     monkeypatch.setattr(
-        combo_runner, "_run_with_timeout", lambda cmd, timeout=None: runs.append(cmd)
+        combo_runner,
+        "_run_with_timeout",
+        lambda cmd, timeout=None, capture=None: runs.append(cmd),
     )
     monkeypatch.setattr(
         combo_runner.sys,
@@ -144,7 +150,9 @@ def test_combo_runner_network_unavailable_skips_subs(monkeypatch):
 
 
 def test_combo_runner_invalid_start_at_exits_2(monkeypatch):
-    monkeypatch.setattr(combo_runner, "_run_with_timeout", lambda cmd, timeout=None: 0)
+    monkeypatch.setattr(
+        combo_runner, "_run_with_timeout", lambda cmd, timeout=None, capture=None: 0
+    )
     monkeypatch.setattr(
         combo_runner.sys,
         "argv",
@@ -192,7 +200,9 @@ def test_combo_runner_uses_spec_retry_settings(monkeypatch):
         "_wait_for_network",
         lambda interval, retries: seen.append((interval, retries)) or True,
     )
-    monkeypatch.setattr(combo_runner, "_run_with_timeout", lambda cmd, timeout=None: 0)
+    monkeypatch.setattr(
+        combo_runner, "_run_with_timeout", lambda cmd, timeout=None, capture=None: 0
+    )
     monkeypatch.setattr(
         combo_runner.sys,
         "argv",
@@ -259,7 +269,7 @@ def test_combo_runner_module_sub(monkeypatch):
     """module 型子任务（自动抽奖/批量退频道）以 python -m <module> <spec> 执行。"""
     calls = []
 
-    def fake_run(cmd, timeout=None):
+    def fake_run(cmd, timeout=None, capture=None):
         calls.append(cmd)
         return 0
 
@@ -297,7 +307,7 @@ def test_combo_runner_failed_sub_healthy_network_no_backoff(monkeypatch):
     monkeypatch.setattr(
         combo_runner,
         "_run_with_timeout",
-        lambda cmd, timeout=None: runs.append(cmd[-1]) or next(codes),
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or next(codes),
     )
     monkeypatch.setattr(combo_runner, "_check_telegram_network", lambda: (True, "直连"))
     monkeypatch.setattr(
@@ -322,7 +332,7 @@ def test_combo_runner_net_fail_waits_then_reruns_failed_sub(monkeypatch, capsys)
     monkeypatch.setattr(
         combo_runner,
         "_run_with_timeout",
-        lambda cmd, timeout=None: runs.append(cmd[-1]) or next(codes),
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or next(codes),
     )
     # 首次失败后的探测结果：网络不通（补跑成功后不再探测）
     probes = iter([(False, "直连连接失败")])
@@ -351,6 +361,46 @@ def test_combo_runner_net_fail_waits_then_reruns_failed_sub(monkeypatch, capsys)
     assert "网络已恢复，补跑该子任务（第 1/2 次）" in out
 
 
+def test_combo_runner_net_retry_only_unfinished_chats(monkeypatch, capsys):
+    """网络恢复后补跑抽奖子任务只重跑未完成频道，已成功的频道不再重复扫描。"""
+    specs = []
+
+    def fake_run(cmd, timeout=None, capture=None):
+        spec = json.loads(cmd[-1])
+        specs.append(spec)
+        if capture is not None:
+            if len(specs) == 1:
+                capture.extend(["[频道完成] [1/3] @a", "[频道失败] [2/3] @b"])
+            else:
+                capture.extend(["[频道完成] [1/2] @b", "[频道完成] [2/2] @c"])
+        return 4 if len(specs) == 1 else 0
+
+    monkeypatch.setattr(combo_runner, "_run_with_timeout", fake_run)
+    probes = iter([(False, "直连连接失败")])
+    monkeypatch.setattr(combo_runner, "_check_telegram_network", lambda: next(probes))
+    monkeypatch.setattr(
+        combo_runner, "_wait_for_network", lambda interval, retries: True
+    )
+    sub = {
+        "label": "自动抽奖 · 1",
+        "module": "tg_signer.giveaway_runner",
+        "spec": {"account": "a", "chats": ["@a", "@b", "@c"]},
+    }
+    monkeypatch.setattr(
+        combo_runner.sys,
+        "argv",
+        ["combo_runner", json.dumps({"subs": [sub]}, ensure_ascii=False)],
+    )
+    with pytest.raises(SystemExit) as exc:
+        combo_runner.main()
+    assert exc.value.code == 0
+    assert specs[0]["chats"] == ["@a", "@b", "@c"]
+    # 补跑只带未完成对象（@a 已完成不再扫描）
+    assert specs[1]["chats"] == ["@b", "@c"]
+    out = capsys.readouterr().out
+    assert "补跑仅重试未完成的 2/3 个监控对象" in out
+
+
 def test_combo_runner_timeout_124_probes_network_then_reruns(monkeypatch):
     """超时强杀（124）与退出码 4 同样处理：立即探测，网络不通则补跑。"""
     codes = iter([124, 0])
@@ -358,7 +408,7 @@ def test_combo_runner_timeout_124_probes_network_then_reruns(monkeypatch):
     monkeypatch.setattr(
         combo_runner,
         "_run_with_timeout",
-        lambda cmd, timeout=None: runs.append(cmd[-1]) or next(codes),
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or next(codes),
     )
     monkeypatch.setattr(
         combo_runner, "_check_telegram_network", lambda: (False, "直连连接失败")
@@ -384,7 +434,7 @@ def test_combo_runner_rerun_limit_gives_up_then_continues(monkeypatch, capsys):
     monkeypatch.setattr(
         combo_runner,
         "_run_with_timeout",
-        lambda cmd, timeout=None: runs.append(cmd[-1]) or next(codes),
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or next(codes),
     )
     monkeypatch.setattr(
         combo_runner, "_check_telegram_network", lambda: (False, "直连连接失败")
@@ -410,7 +460,7 @@ def test_combo_runner_network_gives_up_skips_remaining(monkeypatch, capsys):
     monkeypatch.setattr(
         combo_runner,
         "_run_with_timeout",
-        lambda cmd, timeout=None: runs.append(cmd[-1]) or 4,
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or 4,
     )
     monkeypatch.setattr(
         combo_runner, "_check_telegram_network", lambda: (False, "直连连接失败")

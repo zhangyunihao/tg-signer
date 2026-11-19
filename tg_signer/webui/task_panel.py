@@ -29,8 +29,10 @@ from tg_signer.webui.auto_leave import load_config as _load_leave_config
 from tg_signer.webui.auto_leave import load_default_keywords as _load_leave_keywords
 from tg_signer.webui.auto_leave import load_leave_tasks as _load_leave_tasks
 from tg_signer.webui.combo import (
+    giveaway_progress_text,
     load_composite_tasks,
     normalize_auto_retry_times,
+    parse_giveaway_chat_marker,
     schedule_auto_retry,
 )
 from tg_signer.webui.common import (
@@ -75,6 +77,7 @@ from tg_signer.webui.giveaway import (
 )
 from tg_signer.webui.giveaway import (
     handle_giveaway_event,
+    load_giveaway_expired_stop_streak,
     load_giveaway_timeout_min,
 )
 from tg_signer.webui.giveaway import (
@@ -98,11 +101,14 @@ logger = logging.getLogger(__name__)
 ACCOUNT_STAGGER_SPREAD = 300
 
 
-def build_combo_sub_spec(account: str, sub: dict, workdir) -> Optional[dict]:
+def build_combo_sub_spec(
+    account: str, sub: dict, workdir, chats: list[str] | None = None
+) -> Optional[dict]:
     """把组合任务的一个子任务配置构建为可执行的子任务 spec。
 
     返回 {"label", "args"}（CLI 型）或 {"label", "module", "spec"}（内置
     runner 型：自动抽奖/批量退频道），无法构建时返回 None。
+    ``chats`` 非空时覆盖抽奖任务的监控对象（失败重试只跑失败的频道）。
     """
     sub_type = str(sub.get("type") or "")
     task_name = str(sub.get("task") or "")
@@ -177,7 +183,12 @@ def build_combo_sub_spec(account: str, sub: dict, workdir) -> Optional[dict]:
                 "source_type": str(gcfg.get("source_type") or "channel"),
                 "bot_username": str(gcfg.get("bot_username") or ""),
                 "scan_limit": gcfg.get("scan_limit"),
-                "chats": [str(c) for c in (gcfg.get("chats") or [])],
+                # 组合任务启动时的止损快照优先，旧组合/旧运行回退任务配置
+                "expired_stop_streak": sub.get("expired_stop_streak")
+                or gcfg.get("expired_stop_streak"),
+                "chats": [
+                    str(c) for c in (chats if chats else (gcfg.get("chats") or []))
+                ],
                 "keywords": list(gcfg.get("keywords") or []),
                 "auto_scan": bool(gcfg.get("auto_scan", True)),
                 "auto_join": bool(gcfg.get("auto_join", True)),
@@ -344,6 +355,29 @@ def watch_combo_giveaway_events(
             pass
 
 
+def _finalize_giveaway_chat_progress(item: dict, row: dict) -> None:
+    """进程结束（含超时/异常）时收尾频道进度：未扫描频道也计入失败列表。"""
+    total = int(row.get("chat_total") or 0)
+    if not total:
+        return
+    status = str(row.get("status") or "")
+    if status == "成功":
+        row["chat_done"] = total
+        row["failed_chats"] = []
+    else:
+        all_chats = (item.get("sub_chat_lists") or {}).get(
+            str(row.get("chat") or "")
+        ) or []
+        ok_chats = (item.get("stats") or {}).get("chat_ok") or []
+        if all_chats:
+            row["failed_chats"] = [c for c in all_chats if c not in ok_chats]
+        row["chat_done"] = len(ok_chats)
+    stats = item.get("stats") or {}
+    row["note"] = giveaway_progress_text(
+        row, stats.get("sub_joined", 0), stats.get("sub_rounds", 0)
+    )
+
+
 def close_pending_details(run: dict, default_status: str) -> None:
     """进程结束后，把仍在「进行中」的子任务标记为最终状态。"""
     for item in run["procs"]:
@@ -355,6 +389,7 @@ def close_pending_details(run: dict, default_status: str) -> None:
                 rows[pos]["status"] = "成功" if rc == 0 else "失败"
             else:
                 rows[pos]["status"] = default_status
+            _finalize_giveaway_chat_progress(item, rows[pos])
     # 手动停止：兜底清理残留的「进行中」，避免记录已停止却仍显示进行中
     if default_status != "自动":
         for row in run["details"]:
@@ -1106,6 +1141,13 @@ class TaskRunnerBlock:
                 if not combo_subs:
                     ui.notify("请至少勾选一个子任务", type="warning")
                     return False
+            # 抽奖子任务：启动组合任务时快照全局「连续已开奖止损」设置，
+            # 之后改设置只影响之后新建/启动的组合任务，已在跑的保持不变
+            streak = load_giveaway_expired_stop_streak(state.workdir)
+            combo_subs = [dict(sub) for sub in combo_subs]
+            for sub in combo_subs:
+                if "抽奖" in str(sub.get("type") or ""):
+                    sub["expired_stop_streak"] = streak
             if accounts:
                 # 执行弹窗显式指定账号：所有子任务仅用所选账号（覆盖绑定账号）
                 available = set(self._get_account_names())
@@ -1194,6 +1236,9 @@ class TaskRunnerBlock:
             """
             combo_events: list[Path] = []
             spec_subs: list[dict] = []
+            # 抽奖子任务的频道总数与频道列表：解析频道完成标记时初始化数字进度
+            sub_chat_totals: dict[str, int] = {}
+            sub_chats_by_label: dict[str, list[str]] = {}
             if is_combo:
                 # 组合任务：每账号一个进程，进程内按顺序执行该账号参与的全部子任务
                 for sub, sub_accs in zip(combo_subs, sub_account_sets, strict=True):
@@ -1205,6 +1250,13 @@ class TaskRunnerBlock:
                             str(built.get("module") or "")
                             == "tg_signer.giveaway_runner"
                         ):
+                            spec = built.get("spec") or {}
+                            if str(spec.get("source_type") or "channel") == "channel":
+                                label = str(built.get("label") or "")
+                                chat_list = [str(c) for c in (spec.get("chats") or [])]
+                                if label and chat_list:
+                                    sub_chat_totals[label] = len(chat_list)
+                                    sub_chats_by_label[label] = chat_list
                             log_dir = Path(state.workdir) / "logs"
                             log_dir.mkdir(parents=True, exist_ok=True)
                             events_path = (
@@ -1243,6 +1295,8 @@ class TaskRunnerBlock:
                 "current_pos": None,
                 "last_sign": None,
                 "next_run": None,
+                # 当前抽奖子任务里已成功的频道（用于失败结束时推算剩余频道）
+                "chat_ok": [],
             }
             try:
                 # 该账号分配到错峰延迟时，通过独立 env 下发给子进程
@@ -1276,7 +1330,11 @@ class TaskRunnerBlock:
                     chats_labels,
                     detail_rows,
                 ),
-                kwargs={"combo": is_combo},
+                kwargs={
+                    "combo": is_combo,
+                    "sub_chat_totals": sub_chat_totals,
+                    "sub_chats_by_label": sub_chats_by_label,
+                },
                 daemon=True,
             )
             reader.start()
@@ -1302,6 +1360,8 @@ class TaskRunnerBlock:
                 "sub_labels": (
                     [str(s.get("label") or "") for s in spec_subs] if is_combo else []
                 ),
+                # 抽奖子任务监控对象列表：进程异常结束时据此推算未扫描的频道
+                "sub_chat_lists": sub_chats_by_label,
             }
 
         # 全局设置「同时扫描账号数」：单任务内同时运行的账号上限
@@ -1376,8 +1436,12 @@ class TaskRunnerBlock:
         chats_labels: list,
         detail_rows: list,
         combo: bool = False,
+        sub_chat_totals: dict[str, int] | None = None,
+        sub_chats_by_label: dict[str, list[str]] | None = None,
     ) -> None:
         prefix = f"[{task_name}:{account}] "
+        sub_chat_totals = sub_chat_totals or {}
+        sub_chats_by_label = sub_chats_by_label or {}
 
         def _set_note(text: str) -> None:
             """把当前子任务的进度备注写入对应明细行（进度页面展示）。"""
@@ -1410,6 +1474,14 @@ class TaskRunnerBlock:
                 stats["sub_left"] = 0
                 stats["sub_joined"] = 0
                 stats["sub_rounds"] = 0
+                stats["chat_ok"] = []
+                total_chats = sub_chat_totals.get(label)
+                if total_chats:
+                    row = detail_rows[-1]
+                    row["chat_total"] = total_chats
+                    row["chat_done"] = 0
+                    row["failed_chats"] = []
+                    row["note"] = giveaway_progress_text(row)
                 q.put(prefix + line.rstrip("\r\n"))
                 continue
             if combo and stripped.startswith(">>> 子任务结束"):
@@ -1421,7 +1493,29 @@ class TaskRunnerBlock:
                     and pos < len(detail_rows)
                     and detail_rows[pos]["status"] == "进行中"
                 ):
-                    detail_rows[pos]["status"] = "成功" if rc_ok else "失败"
+                    row = detail_rows[pos]
+                    row["status"] = "成功" if rc_ok else "失败"
+                    if row.get("chat_total"):
+                        # 成功时全部频道完成；失败时把未完成频道写入明细，
+                        # 失败重试只重跑这些频道
+                        if rc_ok:
+                            row["chat_done"] = int(row.get("chat_total") or 0)
+                            row["failed_chats"] = []
+                        else:
+                            all_chats = (
+                                sub_chats_by_label.get(str(row.get("chat") or "")) or []
+                            )
+                            ok_chats = stats.get("chat_ok") or []
+                            if all_chats:
+                                row["failed_chats"] = [
+                                    c for c in all_chats if c not in ok_chats
+                                ]
+                            row["chat_done"] = len(ok_chats)
+                        row["note"] = giveaway_progress_text(
+                            row,
+                            stats.get("sub_joined", 0),
+                            stats.get("sub_rounds", 0),
+                        )
                 if not rc_ok:
                     stats["failed"] += 1
                 q.put(prefix + line.rstrip("\r\n"))
@@ -1522,18 +1616,51 @@ class TaskRunnerBlock:
                         head = stripped.split("仅扫描：共", 1)[1].split("个", 1)[0]
                         _set_note(f"仅扫描，超期对话 {head.strip()} 个")
                 elif "抽奖" in label_now:
-                    if "[已参与]" in stripped:
+                    row = (
+                        detail_rows[pos]
+                        if pos is not None and 0 <= pos < len(detail_rows)
+                        else None
+                    )
+                    marker = parse_giveaway_chat_marker(stripped)
+                    if marker and row is not None:
+                        ok, idx, total, chat_label = marker
+                        row["chat_total"] = total
+                        failed = row.setdefault("failed_chats", [])
+                        if ok:
+                            ok_list = stats.setdefault("chat_ok", [])
+                            if chat_label not in ok_list:
+                                ok_list.append(chat_label)
+                            if chat_label in failed:
+                                failed.remove(chat_label)
+                            row["chat_done"] = len(ok_list)
+                        elif chat_label not in failed:
+                            failed.append(chat_label)
+                        _set_note(
+                            giveaway_progress_text(
+                                row,
+                                stats.get("sub_joined", 0),
+                                stats.get("sub_rounds", 0),
+                            )
+                        )
+                    elif "[已参与]" in stripped:
                         stats["sub_joined"] = stats.get("sub_joined", 0) + 1
                         stats["joined_total"] = stats.get("joined_total", 0) + 1
-                        note = f"已参与 {stats['sub_joined']} 个"
-                        if stats.get("sub_rounds"):
-                            note += f" · 扫描 {stats['sub_rounds']} 轮"
-                        _set_note(note)
+                        _set_note(
+                            giveaway_progress_text(
+                                row or {},
+                                stats["sub_joined"],
+                                stats.get("sub_rounds", 0),
+                            )
+                        )
                     elif "扫描完成：本次参与" in stripped:
                         stats["sub_rounds"] = stats.get("sub_rounds", 0) + 1
-                        note = f"已参与 {stats.get('sub_joined', 0)} 个"
-                        note += f" · 扫描 {stats['sub_rounds']} 轮"
-                        _set_note(note)
+                        _set_note(
+                            giveaway_progress_text(
+                                row or {},
+                                stats.get("sub_joined", 0),
+                                stats["sub_rounds"],
+                            )
+                        )
             q.put(prefix + line.rstrip("\r\n"))
 
     def _launch_join(

@@ -23,6 +23,7 @@ from tg_signer.giveaway_core import (
     DEFAULT_GLOBAL_QPS,
     DEFAULT_MAX_CONCURRENT_ACCOUNTS,
     DEFAULT_SCAN_CAP,
+    EXPIRED_STOP_STREAK,
     JOIN_DAILY_CAP,
     JOIN_FLOOD_BUFFER,
     JOIN_HOURLY_CAP,
@@ -1186,6 +1187,29 @@ def save_giveaway_scan_cap(workdir, val) -> None:
     _update_win_settings(workdir, giveaway_scan_cap=value)
 
 
+def load_giveaway_expired_stop_streak(workdir) -> int:
+    """连续已开奖止损条数（全局设置），默认 EXPIRED_STOP_STREAK。
+
+    新建或编辑保存抽奖任务时写入任务配置快照，因此修改只影响之后
+    新建/编辑保存的任务。
+    """
+    try:
+        val = int(state_cache.get_setting(workdir, "giveaway_expired_stop_streak"))
+    except (TypeError, ValueError):
+        return EXPIRED_STOP_STREAK
+    return val if val > 0 else EXPIRED_STOP_STREAK
+
+
+def save_giveaway_expired_stop_streak(workdir, val) -> None:
+    """保存连续已开奖止损条数，保留文件中其他键。"""
+    try:
+        value = max(1, int(val))
+    except (TypeError, ValueError):
+        logger.debug("连续已开奖止损条数非法，忽略写入: %r", val)
+        return
+    _update_win_settings(workdir, giveaway_expired_stop_streak=value)
+
+
 def load_giveaway_global_qps(workdir) -> float:
     """所有账号合计的 API 调用上限（次/秒，全局设置），默认 DEFAULT_GLOBAL_QPS。
 
@@ -1265,6 +1289,8 @@ _CFG_FIELDS = {
     "source_type": lambda: SOURCE_CHANNEL,
     "bot_username": lambda: "",
     "scan_limit": lambda: None,
+    # 连续已开奖止损条数：新建任务时从全局设置取快照，旧任务缺失时按默认值
+    "expired_stop_streak": lambda: EXPIRED_STOP_STREAK,
     "keywords": lambda: list(DEFAULT_KEYWORDS),
     "auto_scan": lambda: True,
     "auto_join": lambda: True,
@@ -1459,6 +1485,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                     max(1, int(cfg.get("scan_limit") or 0))
                     if cfg.get("scan_limit")
                     else None
+                ),
+                "expired_stop_streak": max(
+                    1, int(cfg.get("expired_stop_streak") or EXPIRED_STOP_STREAK)
                 ),
                 "keywords": list(cfg.get("keywords") or []),
                 "auto_scan": bool(cfg.get("auto_scan", True)),
@@ -1998,8 +2027,11 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         except Exception:
             logger.debug("更新任务运行状态回调执行失败", exc_info=True)
 
-    def _collect_cfg() -> Optional[dict]:
-        """读取弹窗表单并校验，构造任务配置；校验不通过返回 None。"""
+    def _collect_cfg(expired_stop_streak: int) -> Optional[dict]:
+        """读取弹窗表单并校验，构造任务配置；校验不通过返回 None。
+
+        expired_stop_streak 为保存时的全局设置快照，随任务配置落盘。
+        """
         accounts = list(account_select.value or [])
         # 清理历史标签后缀
         accounts = [str(a).replace(" ⚠️未授权", "") for a in accounts]
@@ -2078,6 +2110,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             if source_type in (SOURCE_BOT, SOURCE_WIN)
             else "",
             "scan_limit": scan_limit,
+            "expired_stop_streak": max(1, int(expired_stop_streak)),
             "keywords": keywords,
             "max_joins": max_joins,
             "auto_scan": True if is_win else bool(auto_scan_switch.value),
@@ -2099,7 +2132,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         return cfg
 
     async def on_add_task() -> None:
-        cfg = _collect_cfg()
+        # 止损条数按创建时的全局设置取快照：之后改设置不影响已建任务
+        streak = await asyncio.to_thread(load_giveaway_expired_stop_streak, workdir)
+        cfg = _collect_cfg(streak)
         if cfg is None:
             return
         edit = editing_name.get("name")

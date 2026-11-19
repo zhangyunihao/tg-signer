@@ -31,12 +31,16 @@ spec 可带可选的 ``start_at``（``YYYY-MM-DD HH:MM:SS``）：进程先等待
 
 补跑期间只输出普通日志行，不重复打「>>> 子任务开始/结束」标记行——
 WebUI 明细进度与失败项重试都按标记行做下标映射，重复标记会打乱映射。
+抽奖子任务的补跑会按子进程输出的「[频道完成]」标记收窄监控对象，只重跑
+本轮未完成的频道/群组，已成功的不再重复扫描。
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -56,6 +60,10 @@ NETWORK_BACKOFF_INTERVAL = 5 * 60
 NETWORK_BACKOFF_MAX_RETRIES = 3
 # 等待开始时间期间输出剩余时间的间隔（秒）
 _WAIT_LOG_INTERVAL = 600
+
+# 抽奖子进程的单频道结果标记（与 webui.combo.parse_giveaway_chat_marker 一致）：
+# 「[频道完成] [3/5] 频道名」/「[频道失败] [3/5] 频道名」
+_CHAT_MARKER_RE = re.compile(r"\[频道(完成|失败)\]\s*\[(\d+)/(\d+)\]\s*(.*)$")
 
 _START_AT_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
 
@@ -155,30 +163,65 @@ def _wait_for_network(interval: int, max_retries: int) -> bool:
     return True
 
 
-def _run_with_timeout(cmd: list[str], timeout: int | None) -> int:
+def _terminate(proc: subprocess.Popen) -> None:
+    """超时后强杀子进程及其进程树。"""
+    try:
+        if os.name == "nt":
+            subprocess.call(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            proc.kill()
+    except OSError:
+        proc.kill()
+
+
+def _run_with_timeout(
+    cmd: list[str], timeout: int | None = None, capture: list[str] | None = None
+) -> int:
     """运行子进程并等待退出；timeout（秒）为空/<=0 时不限时长。
 
     超时强杀整个进程树（子任务进程及其子进程），返回 124 作为超时退出码。
+    子进程输出逐行转写到当前 stdout（保持 WebUI 实时日志），同时追加到
+    capture（若提供），供补跑时按「[频道完成]」标记收窄未完成对象。
     """
-    proc = subprocess.Popen(cmd)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+
+    def _pump() -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for raw in stream:
+                line = raw.rstrip("\r\n")
+                if capture is not None:
+                    capture.append(line)
+                print(line, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
     try:
         if timeout and timeout > 0:
             return proc.wait(timeout=timeout)
         return proc.wait()
     except subprocess.TimeoutExpired:
-        try:
-            if os.name == "nt":
-                subprocess.call(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            else:
-                proc.kill()
-        except OSError:
-            proc.kill()
+        _terminate(proc)
         proc.wait()
         return 124
+    finally:
+        reader.join(timeout=5)
 
 
 def _sub_label(sub: dict) -> str:
@@ -222,18 +265,68 @@ def _sub_timeout(sub: dict) -> int | None:
     return timeout if timeout and timeout > 0 else None
 
 
-def _run_sub(sub: dict, pos: str) -> int:
+def _unfinished_giveaway_chats(sub: dict, lines: list[str]) -> list[str]:
+    """抽奖子任务中本轮未完成的监控对象（没有「[频道完成]」标记的对象）。"""
+    if str(sub.get("module") or "") != "tg_signer.giveaway_runner":
+        return []
+    chats = [
+        str(c).strip()
+        for c in ((sub.get("spec") or {}).get("chats") or [])
+        if str(c).strip()
+    ]
+    if not chats:
+        return []
+    done: set[str] = set()
+    for line in lines:
+        match = _CHAT_MARKER_RE.search(line)
+        if match and match.group(1) == "完成":
+            done.add(match.group(4).strip())
+    return [c for c in chats if c not in done]
+
+
+def _narrow_to_chats(sub: dict, chats: list[str]) -> dict:
+    """把抽奖子任务 spec 收窄到指定监控对象；其他类型子任务原样返回。"""
+    spec = dict(sub.get("spec") or {})
+    spec["chats"] = list(chats)
+    return {**sub, "spec": spec}
+
+
+def _narrow_retry_sub(sub: dict, pos: str, lines: list[str]) -> dict:
+    """补跑前把抽奖子任务收窄到未完成的监控对象。
+
+    返回原子任务表示没有可收窄的空间（全部未完成、非抽奖类型或没有标记）。
+    """
+    unfinished = _unfinished_giveaway_chats(sub, lines)
+    total = len((sub.get("spec") or {}).get("chats") or [])
+    if not unfinished or not total or len(unfinished) >= total:
+        return sub
+    print(
+        f">>> 补跑仅重试未完成的 {len(unfinished)}/{total} 个监控对象："
+        + "、".join(unfinished),
+        flush=True,
+    )
+    return _narrow_to_chats(sub, unfinished)
+
+
+def _run_sub(sub: dict, pos: str, capture: list[str] | None = None) -> int:
     """执行单个子任务并返回退出码；超时强杀返回 124。pos 为 [i/total] 展示串。"""
     timeout = _sub_timeout(sub)
     if timeout:
         print(f"    子任务超时限制：{timeout} 秒", flush=True)
-    code = _run_with_timeout(_build_sub_cmd(sub), timeout)
+    code = _run_with_timeout(_build_sub_cmd(sub), timeout, capture)
     if code == 124:
         print(f">>> 子任务超时 {pos} 已达 {timeout} 秒强制退出", flush=True)
     return code
 
 
 def main() -> None:
+    # 子进程输出改由本进程逐行转写，stdout 必须是 UTF-8，否则中文/表情在
+    # WebUI 侧解码为乱码（Windows 管道默认 GBK）
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     if len(sys.argv) < 2:
         print("缺少组合任务参数", flush=True)
         raise SystemExit(2)
@@ -260,7 +353,9 @@ def main() -> None:
         pos = f"[{i}/{total}]"
         label = _sub_label(sub)
         print(f">>> 子任务开始 {pos}: {label}", flush=True)
-        code = _run_sub(sub, pos)
+        current = sub
+        lines: list[str] = []
+        code = _run_sub(current, pos, capture=lines)
         # 任意失败（含 124 超时强杀）立即探测网络：不通视为网络故障，
         # 退避等待恢复后补跑该子任务；网络正常则判定为子任务自身失败。
         # 补跑只输出普通日志行、不重复打开始/结束标记行，保证 WebUI 明细
@@ -299,7 +394,11 @@ def main() -> None:
                 f"（第 {net_retries}/{NETWORK_SUB_MAX_RETRIES} 次）",
                 flush=True,
             )
-            code = _run_sub(sub, pos)
+            # 补跑只重试本轮未完成部分：按「[频道完成]」标记收窄抽奖任务的
+            # 监控对象，已成功的频道不再重复扫描
+            current = _narrow_retry_sub(current, pos, lines)
+            lines = []
+            code = _run_sub(current, pos, capture=lines)
         codes.append(code)
         # 多账号错峰延迟只对首个子任务生效，避免后续串行子任务重复等待
         if i == 1:

@@ -172,6 +172,7 @@ class GiveawayProcess:
             "source_type": str(cfg.get("source_type") or "channel"),
             "bot_username": str(cfg.get("bot_username") or ""),
             "scan_limit": cfg.get("scan_limit"),
+            "expired_stop_streak": cfg.get("expired_stop_streak"),
             "auto_scan": bool(cfg.get("auto_scan", True)),
             "auto_join": bool(cfg.get("auto_join", True)),
             "ignore_history": bool(cfg.get("ignore_history", True)),

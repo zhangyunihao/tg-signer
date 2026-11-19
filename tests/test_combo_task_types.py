@@ -446,12 +446,85 @@ def test_giveaway_runner_limits_from_spec():
     assert kwargs["join_flood_buffer"] == 0
 
 
+def test_giveaway_runner_expired_stop_streak_from_spec():
+    """连续已开奖止损条数随任务配置透传；旧任务缺省由引擎回退默认值。"""
+    kwargs = engine_kwargs_from_spec({"account": "alice", "expired_stop_streak": "3"})
+    assert kwargs["expired_stop_streak"] == 3
+    kwargs = engine_kwargs_from_spec({"account": "alice"})
+    assert kwargs["expired_stop_streak"] is None
+
+
 def test_giveaway_runner_engine_kwargs_multi_accounts():
     """WebUI 抽奖任务把账号列表传给子进程（而非单个 account）。"""
     kwargs = engine_kwargs_from_spec(
         {"accounts": ["alice", " bob ", ""], "chats": ["-100123"]}
     )
     assert kwargs["accounts"] == ["alice", "bob"]
+
+
+def test_build_combo_sub_spec_giveaway_narrow_chats(tmp_path):
+    """失败重试：chats 覆盖只保留失败频道，其余配置保持不变。"""
+    store_path = tmp_path / "giveaway_tasks.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "seq": 2,
+                "tasks": {
+                    "5": {
+                        "accounts": ["alice"],
+                        "chats": ["-100123", "@chan", "@other"],
+                        "session_dir": ".",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    spec = build_combo_sub_spec(
+        "alice",
+        {"type": "自动抽奖 (giveaway run)", "task": "5"},
+        tmp_path,
+        chats=["@other"],
+    )
+    assert spec is not None
+    assert spec["spec"]["chats"] == ["@other"]
+
+
+def test_build_combo_sub_spec_giveaway_expired_stop_streak(tmp_path):
+    """组合任务启动时的止损快照优先；旧运行缺字段时回退抽奖任务配置。"""
+    store_path = tmp_path / "giveaway_tasks.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "seq": 2,
+                "tasks": {
+                    "5": {
+                        "accounts": ["alice"],
+                        "chats": ["-100123"],
+                        "session_dir": ".",
+                        "expired_stop_streak": 5,
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    sub = {
+        "type": "自动抽奖 (giveaway run)",
+        "task": "5",
+        "expired_stop_streak": 8,
+    }
+    spec = build_combo_sub_spec("alice", sub, tmp_path)
+    assert spec is not None
+    assert spec["spec"]["expired_stop_streak"] == 8
+    # 旧组合/旧运行快照里没有该字段：沿用抽奖任务保存时的值
+    spec = build_combo_sub_spec(
+        "alice", {"type": "自动抽奖 (giveaway run)", "task": "5"}, tmp_path
+    )
+    assert spec is not None
+    assert spec["spec"]["expired_stop_streak"] == 5
 
 
 def test_giveaway_runner_exit_code_on_net_interrupt():
@@ -468,6 +541,15 @@ def test_giveaway_runner_exit_code_on_net_interrupt():
         unfinished_net_exit_code(SimpleNamespace(net_interrupted={"a": "扫描失败"}))
         == NET_UNFINISHED_EXIT_CODE
     )
+    # 仅部分频道扫描失败：返回频道失败退出码，重试只跑失败频道
+    from tg_signer.giveaway_runner import GIVEAWAY_CHAT_FAILED_EXIT_CODE
+
+    assert (
+        unfinished_net_exit_code(
+            SimpleNamespace(net_interrupted={}, chat_failures={"a": ["@b"]})
+        )
+        == GIVEAWAY_CHAT_FAILED_EXIT_CODE
+    )
 
 
 def test_giveaway_process_spec_and_stats(tmp_path):
@@ -482,6 +564,7 @@ def test_giveaway_process_spec_and_stats(tmp_path):
             "keywords": ["上海"],
             "session_dir": ".sessions",
             "max_joins": "5",
+            "expired_stop_streak": 9,
             "delay_min": 1,
             "delay_max": 2,
             "auto_scan": False,
@@ -500,6 +583,7 @@ def test_giveaway_process_spec_and_stats(tmp_path):
     assert spec["session_dir"] == str(Path(".sessions"))
     assert spec["auto_scan"] is False
     assert spec["max_joins"] == "5"
+    assert spec["expired_stop_streak"] == 9
     # 限流保护配置原样透传（缺省 None → 引擎用默认值）
     assert spec["join_pace_min"] == 20 and spec["join_pace_max"] == 60
     assert spec["join_hourly_cap"] == 8 and spec["join_daily_cap"] == 20

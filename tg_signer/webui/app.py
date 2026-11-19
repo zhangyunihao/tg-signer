@@ -56,6 +56,7 @@ from tg_signer.webui.data import (
 from tg_signer.webui.giveaway import (
     giveaway_block,
     list_known_channels,
+    load_giveaway_expired_stop_streak,
     load_giveaway_global_qps,
     load_giveaway_max_concurrent,
     load_giveaway_scan_cap,
@@ -66,6 +67,7 @@ from tg_signer.webui.giveaway import (
     load_win_extra_bots,
     load_win_forward_targets,
     load_win_sweep_limit,
+    save_giveaway_expired_stop_streak,
     save_giveaway_global_qps,
     save_giveaway_max_concurrent,
     save_giveaway_scan_cap,
@@ -521,6 +523,9 @@ def _build_dashboard(container) -> None:
             extra_bots = await run.io_bound(load_win_extra_bots, state.workdir)
             timeout_min = await run.io_bound(load_giveaway_timeout_min, state.workdir)
             scan_cap = await run.io_bound(load_giveaway_scan_cap, state.workdir)
+            expired_streak = await run.io_bound(
+                load_giveaway_expired_stop_streak, state.workdir
+            )
             skip_keywords = await run.io_bound(load_post_skip_keywords, state.workdir)
             global_qps = await run.io_bound(load_giveaway_global_qps, state.workdir)
             max_concurrent = await run.io_bound(
@@ -562,7 +567,7 @@ def _build_dashboard(container) -> None:
                     ).classes("w-full")
                 with ui.expansion(
                     "自动抽奖参数",
-                    caption="9 项 · 转发目标、回扫、限流与跳过规则",
+                    caption="10 项 · 转发目标、回扫、限流与跳过规则",
                     icon="casino",
                     value=False,
                 ).classes("w-full"):
@@ -636,6 +641,21 @@ def _build_dashboard(container) -> None:
                         max=10000,
                         precision=0,
                     ).classes("w-full")
+                    # 连续已开奖止损（全局）：新建/编辑保存任务时写入配置快照
+                    ui.label("连续已开奖止损（条）").classes(
+                        "text-lg font-semibold mt-2"
+                    )
+                    ui.label(
+                        "扫描连续遇到 N 条已开奖的抽奖帖即停止该频道；默认 5，"
+                        "对之后新建/编辑保存的抽奖任务与之后启动的组合任务生效。"
+                    ).classes("text-xs text-gray-500")
+                    expired_streak_input = ui.number(
+                        label="连续已开奖条数",
+                        value=expired_streak,
+                        min=1,
+                        max=100,
+                        precision=0,
+                    ).classes("w-full")
                     # 全局调用节奏（全局）：跨账号共享的 API 速率与并发账号数
                     ui.label("全局调用上限与同时扫描账号数").classes(
                         "text-lg font-semibold mt-2"
@@ -698,6 +718,10 @@ def _build_dashboard(container) -> None:
                             "超时：单独运行的抽奖任务与组合任务中的抽奖子任务共用；"
                             "0=不限。\n"
                             "扫描上限：每轮每频道最多回溯条数；达到上限会写入消息中心提醒。\n"
+                            "连续已开奖止损：每频道从新到旧扫描，连续命中该数量的"
+                            "已开奖帖即停止该频道，默认 5；修改后对之后新建/编辑保存"
+                            "的抽奖任务、以及之后启动的组合任务里的抽奖子任务生效，"
+                            "已在运行的任务保持不变。\n"
                             "全局调用：按所有同时运行的抽奖任务与全部账号合计生效，同目录"
                             "任务共用一个限速队列；用于规避 429 Transport flood（按出口 IP"
                             "计数），0=不限。\n"
@@ -734,6 +758,11 @@ def _build_dashboard(container) -> None:
                         )
                         await run.io_bound(
                             save_giveaway_scan_cap, state.workdir, scan_cap_input.value
+                        )
+                        await run.io_bound(
+                            save_giveaway_expired_stop_streak,
+                            state.workdir,
+                            expired_streak_input.value,
                         )
                         await run.io_bound(
                             save_giveaway_global_qps,

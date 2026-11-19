@@ -175,7 +175,8 @@ PASSWORD_SEND_GAP_RANGE = (20.0, 45.0)
 MAX_ENDED_STRIKES = 3
 
 
-# 扫描停止条件：连续这么多条「已开奖」的抽奖帖后，认为再往前都是旧抽奖
+# 扫描停止条件的默认值：连续这么多条「已开奖」的抽奖帖后，
+# 认为再往前都是旧抽奖；WebUI 设置可覆盖，任务创建时写入任务配置
 EXPIRED_STOP_STREAK = 5
 
 
@@ -186,14 +187,24 @@ SCAN_HARD_CAP = 1000
 # （关键词未命中时不会触发「连续已开奖」止损，靠该上限兜底）
 DEFAULT_SCAN_CAP = 500
 
+# 单频道扫描结果标记（组合任务解析后展示频道级数字进度，并用于失败重试
+# 只重跑失败的频道）。格式：[频道完成] [3/5] 频道名称
+CHAT_DONE_TAG = "[频道完成]"
+CHAT_FAILED_TAG = "[频道失败]"
+
 
 # —— 账号级网络超时熔断 ——
-# 同一账号连续 NET_TIMEOUT_PAUSE_STREAK 次网络超时/连接失败后，该账号本轮
-# 扫描暂停 NET_TIMEOUT_PAUSE_SECONDS 秒，避免整体断网时仍逐条硬等 30 秒
-# 超时把整轮任务空转到数小时。
+# 同一账号连续 NET_TIMEOUT_PAUSE_STREAK 次网络超时/连接失败后，暂停该账号
+# 扫描，避免整体断网时仍逐条硬等 30 秒超时把整轮任务空转到数小时。
+# 暂停后等待 NET_RESUME_WAIT_SECONDS 秒再续扫剩余监控对象；每个账号每轮
+# 最多等待 NET_RESUME_MAX_WAITS 次，仍无法恢复才判定本轮扫描未完成。
 NET_TIMEOUT_PAUSE_STREAK = 3
 
 NET_TIMEOUT_PAUSE_SECONDS = 300
+
+NET_RESUME_WAIT_SECONDS = 60
+
+NET_RESUME_MAX_WAITS = 2
 
 
 # —— session 数据库被其他任务占用 ——
@@ -833,6 +844,13 @@ class GiveawayEngine:
         # 账号级网络超时熔断：{account: 连续失败次数} / {account: 暂停恢复时刻}
         self._net_timeout_streak: Dict[str, int] = {}
         self._net_paused_until: Dict[str, datetime] = {}
+        # 暂停后已等待恢复的次数 {account: 次数}：超过上限才判定本轮扫描失败
+        self._net_resume_waits: Dict[str, int] = {}
+        self.net_resume_wait_seconds: int = NET_RESUME_WAIT_SECONDS
+        self.net_resume_max_waits: int = NET_RESUME_MAX_WAITS
+        # 账号级解析限流退避 {account: 恢复时刻（monotonic 秒）}：解析加入
+        # 目标被 420 FLOOD_WAIT 命中后，暂停期内不再逐个目标发起解析
+        self._resolve_flood_until: Dict[str, float] = {}
         # 聊天类型缓存 {str(chat): 是否群组}：群组只扫置顶，频道才全量扫描
         self._chat_types: Dict[str, bool] = {}
         # 监控对象 chat_id -> @username 映射（来自用户缓存）：数字 id 无法加入时兜底
@@ -868,6 +886,9 @@ class GiveawayEngine:
         # 标记为「双向」的账户集合：发言数要求类抽奖自动跳过
         self.two_way_accounts: set = set()
         self.chats: List = []
+        # 原始监控对象名称（与 chats 一一对应）：组合任务据此展示频道级进度，
+        # 数字 id/名称(id) 被解析后仍保留配置里的可读写法供失败重试定位
+        self.chat_labels: List[str] = []
         # 监控来源类型：channel=频道/群组（默认），bot=百宝箱扫描，win=中奖扫描
         self.source_type = "channel"
         # 机器人私聊来源时的目标用户名（不含 @），只参与该 bot 的抽奖链接
@@ -876,6 +897,8 @@ class GiveawayEngine:
         self.scan_limit: Optional[int] = None
         # 频道/群组每轮每频道的扫描上限（全局设置，默认 DEFAULT_SCAN_CAP）
         self.scan_cap: int = DEFAULT_SCAN_CAP
+        # 连续多少条已开奖帖后停止扫描该频道（任务配置快照，默认 5）
+        self.expired_stop_streak: int = EXPIRED_STOP_STREAK
         self.keywords: Tuple[str, ...] = DEFAULT_KEYWORDS
         self.max_joins: Optional[int] = None
         self.confirm_keywords: Tuple[str, ...] = DEFAULT_CONFIRM_KEYWORDS
@@ -895,6 +918,8 @@ class GiveawayEngine:
         # 本轮因网络异常中断的扫描：{account: 原因}（首次原因），
         # 供组合任务判定「网络超时导致扫描未完成」的子任务为失败
         self.net_interrupted: Dict[str, str] = {}
+        # 本轮扫描失败的频道：{account: [频道标签]}；组合任务据此只重试失败频道
+        self.chat_failures: Dict[str, List[str]] = {}
         self.scanning = False
         self.scan_text = ""
         # 中奖回扫进度（与频道扫描分开显示）：分母=本轮待回扫的账号×bot 数，
@@ -931,11 +956,13 @@ class GiveawayEngine:
         session_dir: Path,
         log: Callable[[str], None],
         *,
+        chat_labels: Optional[Iterable[str]] = None,
         keywords: Optional[Iterable[str]] = None,
         source_type: str = "channel",
         bot_username: Optional[str] = None,
         scan_limit: Optional[int] = None,
         scan_cap: Optional[int] = None,
+        expired_stop_streak: Optional[int] = None,
         auto_scan: bool = True,
         auto_join: bool = True,
         max_joins: Optional[int] = None,
@@ -970,7 +997,18 @@ class GiveawayEngine:
         self.scan_limit = max(1, int(scan_limit)) if scan_limit else None
         # 频道/群组单轮扫描上限：全局设置为空时沿用默认值
         self.scan_cap = max(1, int(scan_cap)) if scan_cap else DEFAULT_SCAN_CAP
+        # 连续已开奖止损条数：任务未配置时沿用默认值
+        self.expired_stop_streak = (
+            max(1, int(expired_stop_streak))
+            if expired_stop_streak
+            else EXPIRED_STOP_STREAK
+        )
         self.chats = list(chats)
+        # 组合任务传入原始配置写法作为频道标签；长度不匹配时退回解析后的值
+        labels = [str(x) for x in (chat_labels or ())]
+        self.chat_labels = (
+            labels if len(labels) == len(self.chats) else [str(c) for c in self.chats]
+        )
         self.keywords = tuple(
             str(k).strip() for k in (keywords or ()) if str(k).strip()
         )
@@ -1056,6 +1094,11 @@ class GiveawayEngine:
         self.joined_by_account = {}
         self.failed = 0
         self.net_interrupted.clear()
+        self.chat_failures.clear()
+        self._net_timeout_streak.clear()
+        self._net_paused_until.clear()
+        self._net_resume_waits.clear()
+        self._resolve_flood_until.clear()
         self.scan_text = ""
         self._stopping = False
         self._flood_counts.clear()
@@ -1237,7 +1280,12 @@ class GiveawayEngine:
         return bool(getattr(client, "is_connected", False))
 
     def _note_net_call_result(self, account: str, ok: bool) -> None:
-        """记录单次网络调用结果；连续失败达阈值则暂停该账号本轮扫描。"""
+        """记录单次网络调用结果；连续失败达阈值则暂停该账号的扫描。
+
+        暂停只表示「先停下来等网络恢复」，不直接判定本轮扫描失败：
+        恢复后续扫剩余监控对象，多次等待仍不可用才计入 net_interrupted
+        （见 _await_net_recovery）。
+        """
         if ok:
             self._net_timeout_streak.pop(account, None)
             return
@@ -1250,11 +1298,9 @@ class GiveawayEngine:
         self._net_timeout_streak.pop(account, None)
         until = datetime.now() + timedelta(seconds=NET_TIMEOUT_PAUSE_SECONDS)
         self._net_paused_until[account] = until
-        self._note_net_interrupt(account, "连续网络超时，本轮扫描未完成")
         self.log(
             f"[{account}] 连续 {NET_TIMEOUT_PAUSE_STREAK} 次网络超时，"
-            f"暂停该账号本轮扫描 {NET_TIMEOUT_PAUSE_SECONDS // 60} 分钟"
-            f"（{until:%H:%M:%S} 后恢复）"
+            f"暂停该账号扫描，等待 {self.net_resume_wait_seconds} 秒后续扫剩余监控对象"
         )
 
     def _is_net_paused(self, account: str) -> bool:
@@ -1278,6 +1324,33 @@ class GiveawayEngine:
         if account in self.net_interrupted:
             return
         self.net_interrupted[account] = reason
+
+    async def _await_net_recovery(self, account: str) -> bool:
+        """账号进入网络超时暂停后等待恢复，再续扫剩余监控对象。
+
+        等待次数达到 self.net_resume_max_waits 仍无法继续时，才记录
+        net_interrupted（本轮扫描未完成）并返回 False，由调用方结束该账号。
+        """
+        if not self._is_net_paused(account):
+            return True
+        waits = self._net_resume_waits.get(account, 0)
+        if waits >= self.net_resume_max_waits:
+            self._note_net_interrupt(account, "网络持续异常，本轮扫描未完成")
+            self.log(
+                f"[{account}] 网络连续异常，已等待 {waits} 次仍未恢复，"
+                "结束该账号本轮剩余扫描"
+            )
+            return False
+        self._net_resume_waits[account] = waits + 1
+        self.log(
+            f"[{account}] 网络超时暂停，等待 {self.net_resume_wait_seconds} 秒后"
+            "续扫剩余监控对象"
+        )
+        if self.net_resume_wait_seconds > 0:
+            await asyncio.sleep(self.net_resume_wait_seconds)
+        self._net_paused_until.pop(account, None)
+        self._net_timeout_streak.pop(account, None)
+        return True
 
     async def _run(self, accounts: List[str], auto_scan: bool) -> None:
         try:
@@ -1343,7 +1416,7 @@ class GiveawayEngine:
         每个频道持续向前扫描，直到满足任一停止条件：
           - 不重复参与（ignore_history=False）时，扫到上次完整扫描的水位线
           - 参与数达到参与条数上限（若设置）
-          - 连续 EXPIRED_STOP_STREAK 条已开奖的抽奖帖（再往前都是旧抽奖）
+          - 连续 expired_stop_streak 条已开奖的抽奖帖（默认 5，再往前都是旧抽奖）
           - 达到单频道扫描上限（全局设置，默认 DEFAULT_SCAN_CAP 条；
             关键词未命中时同样生效，防止翻完整个频道历史）
         """
@@ -1393,37 +1466,87 @@ class GiveawayEngine:
         if not await self._ensure_connected(client):
             self._note_net_interrupt(account, "连接不可用，未扫描")
             self.log(f"[{account}] 连接不可用，跳过该账号本轮扫描")
+            self._mark_remaining_chats_failed(account, 1, len(self.chats))
             return
-        if self._is_net_paused(account):
-            self.log(f"[{account}] 网络超时暂停中，跳过该账号本轮扫描")
+        chat_total = len(self.chats)
+        if self._is_net_paused(account) and not await self._await_net_recovery(account):
+            self._mark_remaining_chats_failed(account, 1, chat_total)
             return
-        for chat in self.chats:
+        for idx, chat in enumerate(self.chats, 1):
             if self._stop is not None and self._stop.is_set():
                 return
             if self._is_net_paused(account):
-                self.log(f"[{account}] 网络连续超时，暂停剩余监控对象扫描")
+                if not await self._await_net_recovery(account):
+                    self._mark_remaining_chats_failed(account, idx, chat_total)
+                    return
+                if not await self._ensure_connected(client):
+                    self._note_net_interrupt(account, "重连失败，未扫描")
+                    self.log(f"[{account}] 网络恢复后重连失败，跳过剩余监控对象")
+                    self._mark_remaining_chats_failed(account, idx, chat_total)
+                    return
+            ok = True
+            try:
+                if self.source_type == "bot":
+                    # 机器人私聊：无需加入，也不走群组置顶逻辑，直接回扫历史消息
+                    done["n"] += 1
+                    self.scan_text = f"({done['n']}/{total})"
+                    ok = await self._scan_chat_history(account, client, chat)
+                else:
+                    # 监控对象成员检查：账号未加入该频道/群组时自动尝试加入
+                    await self._ensure_monitor_membership(account, client, chat)
+                    done["n"] += 1
+                    self.scan_text = f"({done['n']}/{total})"
+                    # 识别聊天类型：群组仍只扫置顶；频道忽略置顶（多为长期
+                    # 挂着的旧抽奖帖），直接从最新历史消息开始扫
+                    is_group, chat_info = await self._detect_chat_type(
+                        account, client, chat
+                    )
+                    if is_group:
+                        ok = await self._scan_pinned(
+                            account, client, chat, chat_info=chat_info
+                        )
+                    if (
+                        ok
+                        and not is_group
+                        and not (
+                            self.max_joins is not None and self.joined >= self.max_joins
+                        )
+                    ):
+                        # 群组只扫指定（置顶）消息；达到上限也不再扫历史
+                        ok = await self._scan_chat_history(account, client, chat)
+            except Exception as exc:
+                ok = False
+                self.log(f"[{account}] 扫描 {chat} 失败: {exc}")
+            # 记录频道级结果：组合任务据此展示数字进度、重试只跑失败频道
+            self._log_chat_result(account, idx, chat_total, chat, ok)
+            if self._stop is not None and self._stop.is_set():
                 return
-            if self.source_type == "bot":
-                # 机器人私聊：无需加入，也不走群组置顶逻辑，直接回扫历史消息
-                done["n"] += 1
-                self.scan_text = f"({done['n']}/{total})"
-                await self._scan_chat_history(account, client, chat)
-                continue
-            # 监控对象成员检查：账号未加入该频道/群组时自动尝试加入
-            await self._ensure_monitor_membership(account, client, chat)
-            done["n"] += 1
-            self.scan_text = f"({done['n']}/{total})"
-            # 识别聊天类型：群组仍只扫置顶；频道忽略置顶（多为长期
-            # 挂着的旧抽奖帖），直接从最新历史消息开始扫
-            is_group, chat_info = await self._detect_chat_type(account, client, chat)
-            if is_group:
-                await self._scan_pinned(account, client, chat, chat_info=chat_info)
-            if is_group or (
-                self.max_joins is not None and self.joined >= self.max_joins
-            ):
-                # 群组只扫指定（置顶）消息；达到上限也不再扫历史
-                continue
-            await self._scan_chat_history(account, client, chat)
+
+    def _log_chat_result(
+        self, account: str, idx: int, total: int, chat: Any, ok: bool
+    ) -> None:
+        """输出单频道扫描结果标记；失败重试按标记里的频道名收窄范围。"""
+        label = (
+            self.chat_labels[idx - 1] if 0 < idx <= len(self.chat_labels) else str(chat)
+        )
+        tag = CHAT_DONE_TAG if ok else CHAT_FAILED_TAG
+        self.log(f"[{account}] {tag} [{idx}/{total}] {label}")
+        if not ok and self.source_type == "channel":
+            # 只有频道/群组巡检需要频道级重试；机器人/中奖扫描保持原语义
+            failed = self.chat_failures.setdefault(account, [])
+            if label not in failed:
+                failed.append(label)
+
+    def _mark_remaining_chats_failed(
+        self, account: str, start_idx: int, total: int
+    ) -> None:
+        """网络中断导致剩余监控对象未扫描时补打失败标记。
+
+        组合任务的补跑按「[频道完成]」标记收窄范围，未扫描对象必须显式记为
+        失败，否则会被当成已完成而漏扫。
+        """
+        for idx in range(start_idx, total + 1):
+            self._log_chat_result(account, idx, total, self.chats[idx - 1], False)
 
     async def _scan_one_delayed(
         self, idx: int, account: str, client: Any, done: Dict[str, int], total: int
@@ -1432,11 +1555,13 @@ class GiveawayEngine:
         await asyncio.sleep(idx * 5)
         await self._with_account_slot(self._scan_one, account, client, done, total)
 
-    async def _scan_chat_history(self, account: str, client: Any, chat: Any) -> None:
+    async def _scan_chat_history(self, account: str, client: Any, chat: Any) -> bool:
         """单频道回溯扫描历史消息：水位线去重 + 处理，命中停止条件即止。
 
         不重复参与（ignore_history=False）时按上次完整扫描水位线增量扫描，
         到达该水位线即停止；允许重复参与时仍每轮按上限回扫。
+        返回是否完整处理了该频道（网络暂停/扫描异常返回 False，供失败重试
+        精确只重跑失败的频道）。
         """
         expired_streak = 0
         scanned = 0
@@ -1460,7 +1585,7 @@ class GiveawayEngine:
             async for message in client.get_chat_history(chat):
                 if self._is_net_paused(account):
                     self.log(f"[{account}] 网络连续超时，暂停扫描 {chat}")
-                    return
+                    return False
                 mid = getattr(message, "id", None)
                 if stop_mark is not None and mid is not None and mid <= stop_mark:
                     self.log(
@@ -1499,23 +1624,26 @@ class GiveawayEngine:
                 if self.max_joins is not None and self.joined >= self.max_joins:
                     break
         except Exception as exc:
-            if _is_network_failure(exc):
-                self._note_net_interrupt(account, f"扫描 {chat} 失败")
+            # 单个监控对象失败不判定整轮扫描失败：其余对象继续扫，
+            # 只有账号级暂停后多次等待仍无法恢复才计入 net_interrupted
             self.log(f"[{account}] 扫描 {chat} 失败: {exc}")
+            return False
+        return True
 
     def _advance_expired_streak(
         self, account: str, chat: Any, outcome: Optional[str], expired_streak: int
     ) -> Tuple[int, bool]:
         """按消息处理结果推进「连续已开奖」计数。返回 (新计数, 是否停止扫描)。
 
-        连续 EXPIRED_STOP_STREAK 条已开奖的抽奖帖后认为再往前都是旧抽奖。
+        连续 expired_stop_streak 条（默认 5）已开奖的抽奖帖后，
+        认为再往前都是旧抽奖。
         """
         if outcome == "joined":
             return 0, False
         if outcome != "expired":
             return expired_streak, False
         expired_streak += 1
-        if expired_streak >= EXPIRED_STOP_STREAK:
+        if expired_streak >= self.expired_stop_streak:
             self.log(f"[{account}] 连续 {expired_streak} 条已开奖，停止扫描 {chat}")
             return expired_streak, True
         return expired_streak, False
@@ -1531,8 +1659,7 @@ class GiveawayEngine:
         try:
             chat_info = await client.get_chat(chat)
         except Exception as exc:
-            if _is_network_failure(exc):
-                self._note_net_interrupt(account, f"获取 {chat} 信息失败")
+            # 类型识别失败只跳过当前对象，不判定整轮扫描失败
             self.log(f"[{account}] 获取 {chat} 信息失败，跳过类型识别: {exc}")
             return self._chat_types.get(str(chat)), None
         type_name = getattr(getattr(chat_info, "type", None), "name", "")
@@ -1547,11 +1674,12 @@ class GiveawayEngine:
 
     async def _scan_pinned(
         self, account: str, client: Any, chat: Any, chat_info: Any = None
-    ) -> None:
+    ) -> bool:
         """扫描群组的置顶消息并参与（群组只扫指定/置顶消息）。
 
         置顶消息与历史消息走同一套处理流程（关键词过滤、开奖日期跳过、
         去重、自动加入）。聊天类型识别由 _detect_chat_type 完成。
+        返回是否完整处理（网络暂停返回 False，供失败重试定位）。
         """
         pinned_list = await self._collect_pinned_messages(
             account, client, chat, chat_info
@@ -1561,7 +1689,7 @@ class GiveawayEngine:
                 break
             if self._is_net_paused(account):
                 self.log(f"[{account}] 网络连续超时，暂停置顶扫描 {chat}")
-                return
+                return False
             if not self._mark_seen(account, str(chat), getattr(msg, "id", None)):
                 self.log(
                     f"[{account}] 置顶消息 {getattr(msg, 'id', '?')} 本轮已处理过，跳过"
@@ -1577,6 +1705,7 @@ class GiveawayEngine:
                 )  # 仅群组走此路径：置顶不受关键词过滤，且逐条打印跳过原因
             except Exception as exc:
                 self.log(f"[{account}] 处理 {chat} 置顶消息失败: {exc}")
+        return True
 
     async def _collect_pinned_messages(
         self, account: str, client: Any, chat: Any, chat_info: Any
@@ -1586,8 +1715,7 @@ class GiveawayEngine:
             try:
                 chat_info = await client.get_chat(chat)
             except Exception as exc:
-                if _is_network_failure(exc):
-                    self._note_net_interrupt(account, f"获取 {chat} 信息失败")
+                # 置顶扫描是附加能力，失败只跳过当前对象
                 self.log(f"[{account}] 获取 {chat} 信息失败，跳过置顶扫描: {exc}")
                 return []
         pinned = getattr(chat_info, "pinned_message", None)
@@ -1600,8 +1728,6 @@ class GiveawayEngine:
             async for m in client.search_messages(chat, filter=MessagesFilter.PINNED):
                 pinned_list.append(m)
         except Exception as exc:
-            if _is_network_failure(exc):
-                self._note_net_interrupt(account, f"枚举 {chat} 置顶消息失败")
             self.log(f"[{account}] 枚举置顶消息失败，仅处理最新置顶: {exc}")
             pinned_list = []
         latest_id = getattr(pinned, "id", None)
@@ -2208,8 +2334,12 @@ class GiveawayEngine:
             if self._stop is not None and self._stop.is_set():
                 return
             if self._is_net_paused(account):
-                self.log(f"[{account}] 网络连续超时，暂停中奖回扫")
-                return
+                if not await self._await_net_recovery(account):
+                    return
+                if not await self._ensure_connected(client):
+                    self._note_net_interrupt(account, "重连失败，未回扫")
+                    self.log(f"[{account}] 网络恢复后重连失败，结束该账号中奖回扫")
+                    return
             # bot 之间随机间隔：一个账号 10+ 个 bot 连发 GetHistory 会在很短的
             # 时间内把连接打到 Transport flood 429（尤其多个账号同时回扫时）
             if idx > 0:
@@ -2342,11 +2472,26 @@ class GiveawayEngine:
         key = f"{account}|{target.lower()}" if account else target.lower()
         if key in self._join_target_types:
             return self._join_target_types[key], False
+        if account and self._resolve_suspended(account):
+            # 账号处于解析限流/强制限流期间不再逐个目标发起解析，
+            # 直接按临时失败跳过
+            return None, True
         try:
             chat_info = await client.get_chat(target)
             type_name = getattr(getattr(chat_info, "type", None), "name", "") or None
         except Exception as exc:
             msg = str(exc).upper()
+            if account and self._is_peer_flood(exc):
+                # 解析用户名被 PEER_FLOOD 拦截：账号级强制限流，写账户页并
+                # 停止本轮加入/参与，避免继续逐个目标白刷请求
+                self._block_peer_flood(account, f"解析目标 {target}")
+                return None, True
+            flood_wait = self._flood_seconds(exc)
+            if account and (flood_wait > 0 or _is_transport_flood(exc)):
+                # 解析类调用被限流：暂停该账号所有目标解析，避免逐个目标
+                # 白白消耗请求、持续刷「解析目标失败」并延长限流
+                self._pause_resolve(account, flood_wait or 60, target)
+                return None, True
             permanent = _is_username_resolve_error(exc) or any(
                 code in msg
                 for code in (
@@ -2361,6 +2506,40 @@ class GiveawayEngine:
             type_name = None
         self._join_target_types[key] = type_name
         return type_name, False
+
+    def _resolve_suspended(self, account: str) -> bool:
+        """该账号是否应暂停目标解析（PEER_FLOOD 或 420 解析限流）。"""
+        return account in self._peer_flood_accounts or self._resolve_flood_paused(
+            account
+        )
+
+    def _resolve_flood_paused(self, account: str) -> bool:
+        """账号是否处于解析限流暂停期；到期自动解除。"""
+        until = self._resolve_flood_until.get(account)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._resolve_flood_until.pop(account, None)
+            return False
+        return True
+
+    def _pause_resolve(self, account: str, wait: int, target: str = "") -> None:
+        """解析目标命中限流：暂停该账号的目标解析并同步到账户页。"""
+        wait = max(1, int(wait)) + self.join_flood_buffer
+        self._resolve_flood_until[account] = time.monotonic() + wait
+        if self._state is not None:
+            # 落盘账号限流，账户页才能显示「限流中」而不是「正常」
+            self._state.set_account_limit(
+                account,
+                "flood_wait",
+                time.time() + wait,
+                f"解析目标 {target}" if target else "解析目标",
+            )
+        resume = datetime.now() + timedelta(seconds=wait)
+        self.log(
+            f"[{account}] 解析目标触发 Telegram 限流（需等待 {wait} 秒），"
+            f"暂停该账号目标解析至 {resume:%H:%M:%S}"
+        )
 
     def _chat_title(self, message: Any) -> str:
         chat = getattr(message, "chat", None)
@@ -2961,7 +3140,8 @@ class GiveawayEngine:
         try:
             return int(value)
         except (TypeError, ValueError):
-            m = re.search(r"wait (\d+) seconds", str(exc))
+            # 兼容「A wait of 808 seconds is required」这类无 value 的包装异常
+            m = re.search(r"wait (?:of )?(\d+) seconds", str(exc), re.IGNORECASE)
             return int(m.group(1)) if m else 0
 
     def _flood_paused(self, account: str, username: str) -> bool:
@@ -3610,6 +3790,10 @@ class GiveawayEngine:
                 # 否则一次抖动就把有效目标在该账号上永久判死
                 if not transient:
                     self._join_cache.add(key)
+                if self._resolve_suspended(account):
+                    # PEER_FLOOD / 解析限流：不再逐个目标继续解析
+                    blocked = True
+                    break
                 continue
             self._join_cache.add(key)
             joined, flood_paused = await self._join_single_target(
@@ -3787,10 +3971,12 @@ class GiveawayEngine:
                 client, target, account
             )
             if transient:
-                self.log(
-                    f"[{account}] 解析目标 {target} 失败（网络异常或限流），"
-                    "本轮跳过，稍后重试"
-                )
+                # 账号被限流暂停期间不再逐条打印，避免几十个目标重复刷屏
+                if not self._resolve_suspended(account):
+                    self.log(
+                        f"[{account}] 解析目标 {target} 失败（网络异常或限流），"
+                        "本轮跳过，稍后重试"
+                    )
                 return False, True
             if type_name is None:
                 self.log(f"[{account}] 跳过无效目标 {target}（无法解析或已失效）")

@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 # 网络异常导致本轮扫描未完成时的退出码（来自 tg_signer 包根）：组合任务按
 # 「退出码非 0 即失败」展示进度，若不区分，网络超时导致的空扫描会被当成成功子任务；
 # 退频道子任务与组合任务的网络退避共用同一语义
+# 部分频道扫描失败（非断网）：同样按子任务失败结束，组合任务重试时只重跑
+# 这些失败频道
+GIVEAWAY_CHAT_FAILED_EXIT_CODE = 5
 
 
 def engine_kwargs_from_spec(spec: dict) -> Dict[str, Any]:
@@ -72,6 +75,7 @@ def engine_kwargs_from_spec(spec: dict) -> Dict[str, Any]:
         "source_type": str(spec.get("source_type") or "channel"),
         "bot_username": str(spec.get("bot_username") or ""),
         "scan_limit": spec.get("scan_limit"),
+        "expired_stop_streak": _optional_int("expired_stop_streak"),
         "auto_scan": bool(spec.get("auto_scan", True)),
         "auto_join": bool(spec.get("auto_join", True)),
         "ignore_history": bool(spec.get("ignore_history", True)),
@@ -134,8 +138,16 @@ async def _stats_loop(engine: GiveawayEngine, emit: Callable[[dict], None]) -> N
 
 
 def unfinished_net_exit_code(engine: GiveawayEngine) -> int:
-    """本轮扫描是否因网络异常未完成：是则返回失败退出码，否则返回 0。"""
-    return NET_UNFINISHED_EXIT_CODE if engine.net_interrupted else 0
+    """本轮扫描未完整完成时的失败退出码，否则返回 0。
+
+    断网未完成优先按网络退出码（组合任务会做网络退避）；仅部分频道扫描失败
+    时返回频道失败退出码，重试只跑失败频道。
+    """
+    if engine.net_interrupted:
+        return NET_UNFINISHED_EXIT_CODE
+    if getattr(engine, "chat_failures", None):
+        return GIVEAWAY_CHAT_FAILED_EXIT_CODE
+    return 0
 
 
 def _attach_settings_store(workdir: str):
@@ -190,6 +202,8 @@ async def run_giveaway(spec: dict) -> int:
     if kwargs["source_type"] in ("bot", "win") and kwargs["bot_username"]:
         # 机器人私聊来源/中奖扫描：监控对象固定为该机器人本身
         kwargs["chats"] = [kwargs["bot_username"]]
+    # 原始配置写法传给引擎：频道级进度标记与失败重试都按该名称定位
+    kwargs["chat_labels"] = [str(c) for c in kwargs["chats"]]
     kwargs["chats"] = [
         parse_chat_id(c) if parse_chat_id(c) is not None else c for c in kwargs["chats"]
     ]
@@ -285,6 +299,15 @@ async def run_giveaway(spec: dict) -> int:
         accounts = "、".join(engine.net_interrupted)
         print(
             f"网络异常导致扫描未完成（账号：{accounts}），子任务按失败结束",
+            flush=True,
+        )
+    elif engine.chat_failures:
+        detail = "、".join(
+            f"{acc}（{len(chats)} 个频道）"
+            for acc, chats in engine.chat_failures.items()
+        )
+        print(
+            f"部分频道扫描失败（{detail}），子任务按失败结束，重试仅重跑失败频道",
             flush=True,
         )
     return unfinished_net_exit_code(engine)

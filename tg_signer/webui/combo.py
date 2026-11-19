@@ -10,6 +10,7 @@ import functools
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -398,6 +399,77 @@ _RETRY_WATCH_MAX_INTERVAL = 1.0
 _GIVEAWAY_TASKS_FILE = "giveaway_tasks.json"
 _LEAVE_TASKS_FILE = "webui_leave_tasks.json"
 
+# 抽奖子进程输出的单频道结果标记：[频道完成] [3/5] 频道名称
+_GIVEAWAY_CHAT_MARKER_RE = re.compile(r"\[频道(完成|失败)\]\s*\[(\d+)/(\d+)\]\s*(.*)$")
+
+
+def parse_giveaway_chat_marker(line: str):
+    """解析抽奖子进程的频道级结果标记，返回 (是否成功, 序号, 总数, 频道名)。"""
+    match = _GIVEAWAY_CHAT_MARKER_RE.search(str(line or ""))
+    if not match:
+        return None
+    label = match.group(4).strip()
+    if not label:
+        return None
+    return match.group(1) == "完成", int(match.group(2)), int(match.group(3)), label
+
+
+def giveaway_progress_text(row: dict, joined: int = 0, rounds: int = 0) -> str:
+    """明细备注：频道级数字进度 + 参与数/扫描轮数（有哪个展示哪个）。"""
+    parts: list[str] = []
+    try:
+        total = int(row.get("chat_total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total:
+        try:
+            done = int(row.get("chat_done") or 0)
+        except (TypeError, ValueError):
+            done = 0
+        failed = row.get("failed_chats") or []
+        text = f"频道 {done}/{total}"
+        if failed:
+            text += f"（失败 {len(failed)}）"
+        parts.append(text)
+    if joined:
+        parts.append(f"已参与 {joined} 个")
+    if rounds:
+        parts.append(f"扫描 {rounds} 轮")
+    return " · ".join(parts)
+
+
+class RetryUpdate(tuple):
+    """失败项重试结果：保持 (状态, 备注) 二元组兼容，附带频道级进度。
+
+    进度字段用于回写明细致「频道 3/5（失败 1）」，并让下一轮自动重试
+    只重跑仍失败的频道。
+    """
+
+    def __new__(
+        cls,
+        status: str,
+        note: str,
+        *,
+        chat_done: int | None = None,
+        chat_total: int | None = None,
+        failed_chats: list[str] | None = None,
+    ):
+        obj = super().__new__(cls, (status, note))
+        obj.chat_done = chat_done
+        obj.chat_total = chat_total
+        obj.failed_chats = failed_chats
+        return obj
+
+
+def narrow_giveaway_built(built: dict, chats) -> dict:
+    """把抽奖子任务 spec 的监控对象收窄到失败频道；其他类型原样返回。"""
+    selected = [str(c) for c in (chats or []) if str(c).strip()]
+    if not selected or str(built.get("module") or "") != "tg_signer.giveaway_runner":
+        return built
+    spec = dict(built.get("spec") or {})
+    spec["chats"] = selected
+    return {**built, "spec": spec}
+
 
 def _append_retry_log(record_id: str, line: str) -> None:
     """追加一条重试日志（带任务名前缀，与共享缓冲中的格式一致）。"""
@@ -481,9 +553,17 @@ def combo_failed_units(
 def combo_apply_retry_results(
     details: list[dict], updates: dict[tuple[str, str], tuple[str, str]]
 ) -> int:
-    """把重试结果写回原明细：只改仍为「失败」的匹配行，成功行不受影响。"""
+    """把重试结果写回原明细：只改仍为「失败」的匹配行，成功行不受影响。
+
+    重试结果附带频道级进度时，同步更新 ``chat_done`` / ``chat_total`` 与
+    失败频道列表，下一轮重试据此只重跑仍失败的频道。
+    """
     changed = 0
-    for (label, account), (status, note) in updates.items():
+    for (label, account), update in updates.items():
+        status, note = update[0], update[1]
+        meta_failed = getattr(update, "failed_chats", None)
+        meta_done = getattr(update, "chat_done", None)
+        meta_total = getattr(update, "chat_total", None)
         for row in details or []:
             if (
                 str(row.get("chat") or "") == label
@@ -492,6 +572,12 @@ def combo_apply_retry_results(
             ):
                 row["status"] = status
                 row["note"] = note
+                if meta_total is not None:
+                    row["chat_total"] = meta_total
+                if meta_done is not None:
+                    row["chat_done"] = meta_done
+                if meta_failed is not None:
+                    row["failed_chats"] = list(meta_failed)
                 changed += 1
                 break
     return changed
@@ -609,15 +695,33 @@ def cancel_combo_retry(record_id: str) -> bool:
     return True
 
 
-def _build_retry_sub(sub: dict, account: str, workdir) -> dict | None:
-    """复用组合任务原有的子任务 spec 构建逻辑；配置已删除时返回 None。"""
+def _build_retry_sub(
+    sub: dict,
+    account: str,
+    workdir,
+    chats: list[str] | None = None,
+    chat_total: int | None = None,
+    chat_done: int | None = None,
+) -> dict | None:
+    """复用组合任务原有的子任务 spec 构建逻辑；配置已删除时返回 None。
+
+    ``chats`` 非空时把抽奖子任务收窄到这些失败频道，重试不再全量重扫；
+    ``chat_total`` / ``chat_done`` 记录收窄前的总频道数与已成功数，重试
+    完成后仍能展示整体数字进度。
+    """
     from tg_signer.webui.task_panel import build_combo_sub_spec
 
     try:
-        return build_combo_sub_spec(account, sub, workdir)
+        built = build_combo_sub_spec(account, sub, workdir, chats=chats)
     except Exception:
         logger.debug("构建失败项重试子任务失败: %s", sub, exc_info=True)
         return None
+    if built and chats:
+        if chat_total is not None:
+            built["retry_chat_total"] = int(chat_total)
+        if chat_done is not None:
+            built["retry_chat_base_done"] = int(chat_done)
+    return built
 
 
 def _merge_retry_updates(
@@ -697,6 +801,18 @@ def _requeue_auto_retry(
             account = accounts_by_key.get(key)
             if not built or not account:
                 continue
+            update = (updates or {}).get(key)
+            # 抽奖子任务只重跑本轮仍失败的频道，已成功的频道不再重复扫描
+            failed_chats = getattr(update, "failed_chats", None)
+            narrowed = narrow_giveaway_built(built, failed_chats)
+            if narrowed is not built:
+                # 保留收窄前的总频道数与已成功数，下一轮进度仍按整体统计
+                if getattr(update, "chat_total", None) is not None:
+                    narrowed["retry_chat_total"] = int(update.chat_total)
+                if getattr(update, "chat_done", None) is not None:
+                    narrowed["retry_chat_base_done"] = int(update.chat_done)
+            built = narrowed
+            built_by_key[key] = built
             job["units"][key] = {"state": COMBO_RETRY_QUEUED, "account": account}
             job["spawned"][key] = built
             job["pending"].append(key)
@@ -721,6 +837,70 @@ def _run_account_retry(
     """
     updates: dict[tuple[str, str], tuple[str, str]] = {}
     spec_subs = [built for _, built in items]
+
+    def _channel_state(built: dict) -> dict | None:
+        """抽奖子任务的频道级进度容器；其他类型或非频道来源返回 None。"""
+        if str(built.get("module") or "") != "tg_signer.giveaway_runner":
+            return None
+        spec = built.get("spec") or {}
+        if str(spec.get("source_type") or "channel") != "channel":
+            return None
+        chats = [str(c) for c in (spec.get("chats") or [])]
+        if not chats:
+            return None
+        # 收窄重试时携带原总频道数与已成功数，进度仍按整体展示
+        try:
+            total = int(built.get("retry_chat_total") or len(chats))
+        except (TypeError, ValueError):
+            total = len(chats)
+        try:
+            base_done = int(built.get("retry_chat_base_done") or 0)
+        except (TypeError, ValueError):
+            base_done = 0
+        return {
+            "all": chats,
+            "ok": [],
+            "failed": [],
+            "done": base_done,
+            "base_done": base_done,
+            "total": max(total, len(chats)),
+        }
+
+    # 每个失败项各自的频道进度：重试结果只保留真正失败的频道供下一轮收窄
+    progress = {key: _channel_state(built) for key, built in items}
+
+    def _channel_note(state: dict | None, base: str) -> tuple[str, list[str] | None]:
+        """把频道进度拼到备注末尾，返回 (备注, 失败频道列表)。"""
+        if state is None:
+            return base, None
+        failed = [
+            c for c in state["all"] if c not in state["ok"]
+        ]  # 未完整扫描的频道也算失败
+        if not failed:
+            failed = list(state["failed"])
+        text = giveaway_progress_text(
+            {
+                "chat_total": state["total"],
+                "chat_done": state["done"],
+                "failed_chats": failed,
+            }
+        )
+        return (f"{base}（{text}）" if text else base), failed
+
+    def _failure_update(key: tuple[str, str], base: str):
+        """失败结果：抽奖子任务附带已扫描频道与剩余失败频道。"""
+        state = progress.get(key)
+        if state is None:
+            return ("失败", base)
+        note, failed = _channel_note(state, base)
+        return RetryUpdate(
+            "失败",
+            note,
+            chat_done=state["done"],
+            chat_total=state["total"],
+            failed_chats=failed,
+        )
+
     payload = {"subs": spec_subs}
     cmd = [
         sys.executable,
@@ -784,7 +964,45 @@ def _run_account_retry(
                 code_ok = tail.isdigit() and int(tail) == 0
                 key = current_key
                 if key is not None:
-                    if code_ok:
+                    state = progress.get(key)
+                    if state is not None and code_ok:
+                        # 全部频道都已完成：清空失败列表，进度按整体总数收尾
+                        state["done"] = min(
+                            state["total"],
+                            state["base_done"] + len(state["all"]),
+                        )
+                        progress_text = giveaway_progress_text(
+                            {
+                                "chat_total": state["total"],
+                                "chat_done": state["done"],
+                            }
+                        )
+                        updates[key] = RetryUpdate(
+                            "成功",
+                            f"重试成功（{progress_text}）"
+                            if progress_text
+                            else "重试成功",
+                            chat_done=state["done"],
+                            chat_total=state["total"],
+                            failed_chats=[],
+                        )
+                    elif state is not None:
+                        state["done"] = min(
+                            state["total"],
+                            state["base_done"] + len(state["ok"]),
+                        )
+                        reason = combo_failure_reason(reasons) or (
+                            f"退出码 {tail}" if tail else "进程退出码非 0"
+                        )
+                        note, failed = _channel_note(state, f"重试失败：{reason}")
+                        updates[key] = RetryUpdate(
+                            "失败",
+                            note,
+                            chat_done=state["done"],
+                            chat_total=state["total"],
+                            failed_chats=failed,
+                        )
+                    elif code_ok:
                         updates[key] = ("成功", "重试成功")
                     else:
                         reason = combo_failure_reason(reasons) or (
@@ -793,13 +1011,26 @@ def _run_account_retry(
                         updates[key] = ("失败", f"重试失败：{reason}")
                 current_key = None
             elif current_key is not None:
+                marker = parse_giveaway_chat_marker(stripped)
+                state = progress.get(current_key)
+                if marker and state is not None:
+                    ok, idx, total, chat_label = marker
+                    state["total"] = max(state["total"], total)
+                    if ok:
+                        if chat_label not in state["ok"]:
+                            state["ok"].append(chat_label)
+                        if chat_label in state["failed"]:
+                            state["failed"].remove(chat_label)
+                        state["done"] = state["base_done"] + len(state["ok"])
+                    elif chat_label not in state["failed"]:
+                        state["failed"].append(chat_label)
                 reasons.append(line.strip())
         proc.wait()
     except Exception as exc:
         logger.exception("读取失败项重试进程输出失败: %s", account)
         reason = f"重试异常：{exc}"[:_RETRY_NOTE_MAX]
         for key, _ in items:
-            updates.setdefault(key, ("失败", reason))
+            updates.setdefault(key, _failure_update(key, reason))
     finally:
         try:
             if proc.stdout is not None:
@@ -814,7 +1045,7 @@ def _run_account_retry(
                 updates[key] = ("失败", "已手动停止重试")
                 continue
             code = proc.returncode
-            updates[key] = ("失败", f"重试进程提前退出（返回码 {code}）")
+            updates[key] = _failure_update(key, f"重试进程提前退出（返回码 {code}）")
     return updates
 
 
@@ -1184,7 +1415,26 @@ def request_combo_retry(
         if not _combo_account_available(account):
             skipped.append(_retry_account_skip_reason(account))
             continue
-        built = _build_retry_sub(sub, account, view.workdir)
+        # 抽奖子任务：按明细里记录的失败频道收窄重试范围
+        failed_row = next(
+            (
+                d
+                for d in details or []
+                if str(d.get("chat") or "") == label
+                and str(d.get("account") or "") == account
+                and str(d.get("status") or "") == "失败"
+            ),
+            None,
+        )
+        failed_chats = (failed_row or {}).get("failed_chats") or None
+        built = _build_retry_sub(
+            sub,
+            account,
+            view.workdir,
+            chats=failed_chats,
+            chat_total=(failed_row or {}).get("chat_total"),
+            chat_done=(failed_row or {}).get("chat_done"),
+        )
         if not built:
             skipped.append(_retry_sub_skip_reason(sub, view.workdir))
             continue
@@ -2369,6 +2619,22 @@ class ComboTaskBlock:
                 int((p.get("stats") or {}).get("joined_total") or 0)
                 for p in run.get("procs") or []
             )
+            # 抽奖子任务的频道级数字进度：所有账号已完成频道 / 总频道数
+            chat_done_n = sum(
+                int(d.get("chat_done") or 0)
+                for d in run.get("details") or []
+                if "抽奖" in str(d.get("chat") or "")
+            )
+            chat_total_n = sum(
+                int(d.get("chat_total") or 0)
+                for d in run.get("details") or []
+                if "抽奖" in str(d.get("chat") or "")
+            )
+            chat_failed_n = sum(
+                len(d.get("failed_chats") or [])
+                for d in run.get("details") or []
+                if "抽奖" in str(d.get("chat") or "")
+            )
             with ui.row().classes("w-full items-center gap-1 flex-wrap mt-1"):
                 for key in ("进行中", "成功", "失败", "中断", "排队中", "未开始"):
                     if counts.get(key):
@@ -2379,6 +2645,11 @@ class ComboTaskBlock:
                     ui.badge(f"已退频道 {left_n} 个").props("color=orange outline")
                 if joined_n and "抽奖" in sub_types:
                     ui.badge(f"已参与抽奖 {joined_n} 个").props("color=orange outline")
+                if chat_total_n and "抽奖" in sub_types:
+                    text = f"频道 {chat_done_n}/{chat_total_n}"
+                    if chat_failed_n:
+                        text += f"（失败 {chat_failed_n}）"
+                    ui.badge(text).props("color=teal outline")
             # 失败项重试：只重跑仍失败的「子任务 × 账号」，不重跑已成功项
             record_id = str(rec.get("id") or "")
             failed_units = combo_failed_units(run.get("details") or [], combo_subs)
@@ -2481,6 +2752,14 @@ class ComboTaskBlock:
         if not entries:
             ui.label("暂无账号执行记录").classes("text-xs text-gray-400 tgs-empty")
             return
+        # 行顺序与「用户管理」页保持一致，不受本任务实际启动先后影响
+        from tg_signer.webui.data import apply_account_order
+
+        order = apply_account_order(
+            [str(e.get("account") or "") for e in entries], self.workdir
+        )
+        rank = {name: i for i, name in enumerate(order)}
+        entries.sort(key=lambda e: rank.get(str(e.get("account") or ""), len(rank)))
         accounts = [str(e.get("account") or "") for e in entries]
         expected: list[set[str]] = []
         for label in labels:
@@ -2574,33 +2853,23 @@ class ComboTaskBlock:
                             COMBO_RETRY_RUNNING,
                             COMBO_RETRY_QUEUED,
                         ):
-                            # 进行中用播放图标，重试用同步图标（重试中旋转）；
-                            # 只是排队等重试的格子保持静止，不参与闪动/旋转
+                            # 不做闪烁/旋转动效，只用图标区分：
+                            # 进行中 ▶、重试中 ⟳、排队重试 ⏱
+                            icon = {
+                                COMBO_RETRY_RUNNING: "autorenew",
+                                COMBO_RETRY_QUEUED: "schedule",
+                            }.get(unit_status, "play_arrow")
                             cell = ui.element("div").classes(
                                 f"tgs-prog-cell bg-{cell_color}{dark}"
-                                + (
-                                    " tgs-prog-cell-busy"
-                                    if unit_status != COMBO_RETRY_QUEUED
-                                    else ""
-                                )
                             )
                             with cell:
-                                ui.icon(
-                                    "sync" if "重试" in unit_status else "play_arrow"
-                                ).classes(
-                                    "tgs-prog-cell-icon"
-                                    + (
-                                        " tgs-prog-spin"
-                                        if unit_status == COMBO_RETRY_RUNNING
-                                        else ""
-                                    )
-                                )
+                                ui.icon(icon).classes("tgs-prog-cell-icon")
                         else:
                             cell = ui.label(
                                 self.UNIT_STATUS_GLYPH.get(unit_status, "")
                             ).classes(f"tgs-prog-cell bg-{cell_color}{dark}")
                         cell.tooltip(f"#{idx + 1} · {label}：{unit_status}")
-            legend = "进行中/重试中的格子会闪动"
+            legend = "▶ 进行中　⟳ 重试中　⏱ 排队重试"
             if any(set(accounts) - members for members in expected):
                 legend = "「–」= 未参与对应子任务　" + legend
             ui.label(legend).classes("text-[10px] text-gray-400")
@@ -2940,10 +3209,21 @@ class ComboTaskBlock:
                 {
                     "account": str(p.get("account") or ""),
                     "sub_labels": [str(x) for x in (p.get("sub_labels") or [])],
+                    # 抽奖频道列表与已成功频道：刷新后进程超时收尾仍能算出失败频道
+                    "sub_chat_lists": {
+                        str(k): [str(x) for x in v]
+                        for k, v in (p.get("sub_chat_lists") or {}).items()
+                    },
                     # 保留退频道/抽奖累计计数，任务结束后进度页仍可展示
                     "stats": {
                         k: (p.get("stats") or {}).get(k)
-                        for k in ("left_total", "joined_total")
+                        for k in (
+                            "left_total",
+                            "joined_total",
+                            "sub_joined",
+                            "sub_rounds",
+                            "chat_ok",
+                        )
                         if (p.get("stats") or {}).get(k)
                     },
                 }
@@ -3699,31 +3979,6 @@ _PROGRESS_PAGE_STYLE = """
         background: transparent;
         border: 1px dashed #e5e7eb;
         color: #cbd5e1;
-    }
-    /* 进行中/重试中的单元高对比闪烁：白色内描边 + 亮度提升同时变化，
-       在浅色状态底色（info 青、warning 黄）上也能一眼看出是在跑；周期压到
-       0.9s，即使轮询重建 DOM 把动画重置，也能在两次重建之间看到亮峰 */
-    @keyframes tgs-prog-busy {
-        0%, 100% {
-            box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.15);
-            filter: brightness(0.95);
-        }
-        50% {
-            box-shadow: inset 0 0 0 3px #ffffff;
-            filter: brightness(1.3);
-        }
-    }
-    .tgs-prog-cell-busy { animation: tgs-prog-busy 0.9s ease-in-out infinite; }
-    @keyframes tgs-prog-spin {
-        from { transform: rotate(0deg); }
-        to { transform: rotate(360deg); }
-    }
-    .tgs-prog-spin { animation: tgs-prog-spin 1.1s linear infinite; }
-    /* 忙碌闪烁是「任务正在执行」的状态指示，不是装饰动效：系统开了「减少动态
-       效果」时也要保留，否则格子完全静止会被误读成已完成/未开始 */
-    @media (prefers-reduced-motion: reduce) {
-        .tgs-prog-cell-busy { animation-duration: 0.9s !important; }
-        .tgs-prog-spin { animation-duration: 1.1s !important; }
     }
     /* 页面头部（返回 / 标题 / 停止）吸顶，长页面滚动时仍可操作 */
     .tgs-page-head {

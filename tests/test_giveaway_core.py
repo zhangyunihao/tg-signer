@@ -616,6 +616,57 @@ def test_scan_now_stops_on_expired_streak(tmp_path):
     assert any("本次参与 1 个" in line for line in logs)
 
 
+def test_scan_now_expired_streak_resets_after_join(tmp_path):
+    """参与成功后连续计数清零：清零后不足 5 条已开奖时继续扫到更旧的未开奖帖。"""
+    import asyncio
+    from datetime import datetime, timedelta
+
+    engine, _state = _engine(tmp_path)
+    engine.chats = [123]
+    client = FakeClient(bot_users={"LotteryBot", "OtherBot"})
+    engine._clients = {"acc": client}
+    logs: list = []
+    engine.log = logs.append
+    future = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client.history = [
+        _expired_msg(9, 1),
+        _expired_msg(8, 2),
+        _expired_msg(7, 3),
+        _msg(text="抽奖 https://t.me/LotteryBot?start=new1"),  # 参与，清零
+        _expired_msg(6, 4),
+        _expired_msg(5, 5),
+        _msg(text=f"抽奖 {future} 开奖 https://t.me/LotteryBot?start=new2"),
+    ]
+    asyncio.run(engine.scan_now())
+    # 清零后仅累计 2 条已开奖，不会触发止损，仍能扫到最旧的未开奖帖
+    assert client.started == [("LotteryBot", "new1"), ("LotteryBot", "new2")]
+    assert not any("连续 5 条已开奖" in line for line in logs)
+
+
+def test_scan_now_stops_on_configurable_expired_streak(tmp_path):
+    """连续已开奖止损条数可配置：设为 2 时第 2 条已开奖即停止该频道。"""
+    import asyncio
+    from datetime import datetime, timedelta
+
+    engine, _state = _engine(tmp_path)
+    engine.expired_stop_streak = 2
+    engine.chats = [123]
+    client = FakeClient(bot_users={"LotteryBot", "OtherBot"})
+    engine._clients = {"acc": client}
+    logs: list = []
+    engine.log = logs.append
+    future = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client.history = [
+        _expired_msg(9, 1),
+        _expired_msg(8, 2),
+        _msg(text=f"抽奖 {future} 开奖 https://t.me/LotteryBot?start=new2"),
+    ]
+    asyncio.run(engine.scan_now())
+    # 第 2 条已开奖即触发止损，更旧的未开奖帖不会被扫到
+    assert client.started == []
+    assert any("连续 2 条已开奖" in line for line in logs)
+
+
 def test_scan_now_stops_on_max_joins(tmp_path):
     """达到参与条数上限后停止扫描。"""
     import asyncio
@@ -4921,6 +4972,24 @@ def test_scan_cap_setting_roundtrip(tmp_path):
     assert load_giveaway_scan_cap(tmp_path) == 500
 
 
+def test_expired_stop_streak_setting_roundtrip(tmp_path):
+    """连续已开奖止损条数（全局设置）：默认 5，保存/读取往返，0 回退 1。"""
+    from tg_signer.giveaway_core import EXPIRED_STOP_STREAK
+    from tg_signer.webui.giveaway import (
+        load_giveaway_expired_stop_streak,
+        save_giveaway_expired_stop_streak,
+    )
+
+    assert EXPIRED_STOP_STREAK == 5
+    assert load_giveaway_expired_stop_streak(tmp_path) == 5
+    save_giveaway_expired_stop_streak(tmp_path, 8)
+    assert load_giveaway_expired_stop_streak(tmp_path) == 8
+    save_giveaway_expired_stop_streak(tmp_path, 0)
+    assert load_giveaway_expired_stop_streak(tmp_path) == 1
+    (tmp_path / "webui_win_settings.json").write_text("{bad", encoding="utf-8")
+    assert load_giveaway_expired_stop_streak(tmp_path) == 5
+
+
 def test_global_pacing_setting_roundtrip(tmp_path):
     """全局调用上限/同时扫描账号数（全局设置）：默认值、往返读写、0=不限、损坏回退。"""
     from tg_signer.giveaway_core import (
@@ -5977,7 +6046,7 @@ def test_net_timeout_breaker_pauses_account_after_consecutive_failures(tmp_path)
 
     engine._note_net_call_result(account, False)
     assert engine._is_net_paused(account) is True
-    assert any("暂停该账号本轮扫描" in line for line in logs)
+    assert any("暂停该账号扫描" in line for line in logs)
 
     # 暂停到期：自动解除并清空暂停记录
     engine._net_paused_until[account] = datetime.now() - timedelta(seconds=1)
@@ -5999,24 +6068,26 @@ def test_net_timeout_streak_resets_on_success(tmp_path):
     assert engine._net_timeout_streak[account] == 1
 
 
-def test_scan_one_skips_account_while_net_paused(tmp_path):
-    """处于网络超时暂停期的账号不再扫描监控对象，避免继续硬等超时。"""
+def test_scan_one_waits_pause_then_resumes_remaining_chats(tmp_path):
+    """处于网络超时暂停期的账号先等待恢复，再续扫剩余监控对象而不是直接放弃。"""
     import asyncio
 
     engine, _state = _engine(tmp_path)
+    engine.net_resume_wait_seconds = 0
     logs: list = []
     engine.log = logs.append
     engine.chats = ["chat"]
 
-    engine._note_net_call_result("acc", False)
-    for _ in range(2):
+    for _ in range(3):
         engine._note_net_call_result("acc", False)
     assert engine._is_net_paused("acc") is True
 
     done = {"n": 0}
     asyncio.run(engine._scan_one("acc", FakeClient(), done, 1))
-    assert done["n"] == 0
-    assert any("网络超时暂停中" in line for line in logs)
+
+    assert done["n"] == 1
+    assert engine.net_interrupted == {}
+    assert any("续扫剩余监控对象" in line for line in logs)
 
 
 def test_note_net_interrupt_keeps_first_reason(tmp_path):
@@ -6029,20 +6100,47 @@ def test_note_net_interrupt_keeps_first_reason(tmp_path):
     assert engine.net_interrupted == {"acc": "第一处失败"}
 
 
-def test_net_timeout_pause_marks_net_interrupt(tmp_path):
-    """触发账号级网络熔断即视为本轮扫描未完成，组合任务据此判子任务失败。"""
+def test_net_timeout_pause_does_not_fail_task_immediately(tmp_path):
+    """单次熔断只暂停等待恢复，不直接判定本轮扫描失败。"""
+    import asyncio
+
     import tg_signer.giveaway_core as gc
 
     engine, _state = _engine(tmp_path)
+    engine.net_resume_wait_seconds = 0
 
     for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
         engine._note_net_call_result("acc", False)
 
-    assert engine.net_interrupted["acc"] == "连续网络超时，本轮扫描未完成"
+    assert engine.net_interrupted == {}
+
+    assert asyncio.run(engine._await_net_recovery("acc")) is True
+    assert engine._is_net_paused("acc") is False
 
 
-def test_scan_chat_history_network_failure_marks_net_interrupt(tmp_path):
-    """拉取历史消息网络超时：记入 net_interrupted，不再按成功结束。"""
+def test_net_recovery_gives_up_after_max_waits(tmp_path):
+    """多次等待仍恢复不了才判定本轮扫描未完成，组合任务据此判子任务失败。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    engine, _state = _engine(tmp_path)
+    engine.net_resume_wait_seconds = 0
+    engine.net_resume_max_waits = 1
+
+    for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
+        engine._note_net_call_result("acc", False)
+    assert asyncio.run(engine._await_net_recovery("acc")) is True
+
+    for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
+        engine._note_net_call_result("acc", False)
+    assert asyncio.run(engine._await_net_recovery("acc")) is False
+
+    assert engine.net_interrupted == {"acc": "网络持续异常，本轮扫描未完成"}
+
+
+def test_scan_chat_history_network_failure_only_logs(tmp_path):
+    """单个频道拉取超时只跳过该对象，不再把整轮扫描判失败。"""
     import asyncio
 
     engine, _state = _engine(tmp_path)
@@ -6059,8 +6157,34 @@ def test_scan_chat_history_network_failure_marks_net_interrupt(tmp_path):
 
     asyncio.run(engine._scan_chat_history("acc", _TimeoutClient(), "chat"))
 
-    assert engine.net_interrupted == {"acc": "扫描 chat 失败"}
+    assert engine.net_interrupted == {}
     assert any("扫描 chat 失败" in line for line in logs)
+
+
+def test_scan_one_marks_unscanned_chats_failed_on_network_abort(tmp_path):
+    """网络中断放弃扫描时，剩余未扫对象补打失败标记，供组合任务只重试这些对象。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    engine, _state = _engine(tmp_path)
+    engine.net_resume_wait_seconds = 0
+    engine.net_resume_max_waits = 0
+    logs: list = []
+    engine.log = logs.append
+    engine.chats = ["@a", "@b"]
+    engine.chat_labels = ["@a", "@b"]
+
+    for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
+        engine._note_net_call_result("acc", False)
+
+    done = {"n": 0}
+    asyncio.run(engine._scan_one("acc", FakeClient(), done, 2))
+
+    assert done["n"] == 0
+    assert engine.chat_failures == {"acc": ["@a", "@b"]}
+    assert any("[频道失败] [1/2] @a" in line for line in logs)
+    assert any("[频道失败] [2/2] @b" in line for line in logs)
 
 
 def test_scan_one_connection_unavailable_marks_net_interrupt(tmp_path):
@@ -6110,6 +6234,104 @@ def test_join_target_resolve_transient_error_not_cached(tmp_path):
     )
     assert joined2 is True
     assert client.joined == ["FlakyChan"]
+
+
+def test_join_target_resolve_flood_wait_pauses_account_resolution(tmp_path):
+    """解析目标被 420 限流后暂停解析该账号的其余目标，不再逐个白刷请求。"""
+    import asyncio
+
+    class FloodResolveClient(JoinClient):
+        def __init__(self):
+            super().__init__()
+            self.resolve_calls = 0
+
+        async def get_chat(self, target):
+            self.resolve_calls += 1
+            raise RuntimeError(
+                "Telegram says: [420 FLOOD_WAIT_X] - Please wait 600 seconds"
+            )
+
+    engine, _state = _engine(tmp_path)
+    engine.join_flood_buffer = 0
+    logs: list = []
+    engine.log = logs.append
+    client = FloodResolveClient()
+
+    type_name, transient = asyncio.run(
+        engine._resolve_join_target_type(client, "ChanA", "acc")
+    )
+    assert (type_name, transient) == (None, True)
+    assert client.resolve_calls == 1
+    assert engine._resolve_flood_paused("acc") is True
+    assert any("解析目标触发 Telegram 限流" in line for line in logs)
+
+    for target in ("ChanB", "ChanC", "ChanD"):
+        result = asyncio.run(engine._resolve_join_target_type(client, target, "acc"))
+        assert result == (None, True)
+    # 暂停期间不再发起解析请求，避免继续消耗限流额度
+    assert client.resolve_calls == 1
+
+
+def test_join_target_resolve_flood_wait_records_account_limit(tmp_path):
+    """解析目标被 420 限流时同步写 account_limits（账户页显示限流中）。"""
+    import asyncio
+
+    class FloodResolveClient(JoinClient):
+        async def get_chat(self, target):
+            raise RuntimeError(
+                "Telegram says: [420 FLOOD_WAIT_X] - A wait of 600 seconds is required"
+            )
+
+    engine, state = _engine(tmp_path)
+    engine.join_flood_buffer = 0
+    engine.log = lambda _line: None
+    asyncio.run(engine._resolve_join_target_type(FloodResolveClient(), "ChanA", "acc"))
+    limits = state.active_account_limits().get("acc") or []
+    assert [item["kind"] for item in limits] == ["flood_wait"]
+    assert "ChanA" in str(limits[0]["note"])
+    # 无 value 的「A wait of N seconds」也能解析出等待秒数
+    assert (
+        GiveawayEngine._flood_seconds(
+            RuntimeError("Telegram says: [420 FLOOD_WAIT_X] - A wait of 808 seconds")
+        )
+        == 808
+    )
+
+
+def test_join_target_resolve_peer_flood_blocks_account(tmp_path):
+    """解析被 PEER_FLOOD 拦截时按账号强制限流处理：写账户页并停止继续解析。"""
+    import asyncio
+
+    class PeerFloodResolveClient(JoinClient):
+        def __init__(self):
+            super().__init__()
+            self.resolve_calls = 0
+
+        async def get_chat(self, target):
+            self.resolve_calls += 1
+            raise RuntimeError("Telegram says: [420 PEER_FLOOD] - peer flood")
+
+    engine, state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+    client = PeerFloodResolveClient()
+
+    assert asyncio.run(engine._resolve_join_target_type(client, "ChanA", "acc")) == (
+        None,
+        True,
+    )
+    assert "acc" in engine._peer_flood_accounts
+    limits = state.active_account_limits().get("acc") or []
+    assert [item["kind"] for item in limits] == ["peer_flood"]
+    assert any("PEER_FLOOD" in line for line in logs)
+
+    # 后续目标不再发起解析请求，也不再逐条刷「解析目标失败」
+    assert asyncio.run(engine._resolve_join_target_type(client, "ChanB", "acc")) == (
+        None,
+        True,
+    )
+    assert client.resolve_calls == 1
+    assert not any("解析目标 ChanB 失败" in line for line in logs)
 
 
 def test_join_target_type_cache_is_per_account(tmp_path):
@@ -6311,3 +6533,19 @@ def test_entry_card_bot_level_breaker_counts_distinct_params(tmp_path):
     )
     assert engine._entry_card_bot_params.get(key) is None
     assert engine._entry_card_bot_paused("acc", "jdcj555_bot") is False
+
+
+def test_chat_result_marker_records_failed_channels(tmp_path):
+    """单频道结果标记带原始频道名与序号，失败频道供失败重试收窄范围。"""
+    engine, _state = _engine(tmp_path)
+    engine.chats = [111, 222]
+    engine.chat_labels = ["名称A(111)", "@chan_b"]
+    logs: list = []
+    engine.log = logs.append
+
+    engine._log_chat_result("acc", 1, 2, 111, True)
+    engine._log_chat_result("acc", 2, 2, 222, False)
+
+    assert any("[频道完成] [1/2] 名称A(111)" in line for line in logs)
+    assert any("[频道失败] [2/2] @chan_b" in line for line in logs)
+    assert engine.chat_failures == {"acc": ["@chan_b"]}
