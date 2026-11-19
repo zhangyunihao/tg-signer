@@ -732,6 +732,11 @@ def _drop_alert(alerts: List[dict], fields: tuple[str, ...], key: str) -> List[d
 
 def _notify_alert(client, text: str, level: str, debug_msg: str) -> None:
     """在 WebUI 客户端上下文弹顶部通知；浏览器已断开时静默忽略。"""
+    # 引擎事件回调持有页面构建时的 client 引用：浏览器断开超过
+    # reconnect_timeout 后该 client 已被删除，继续 ui.notify 会触发
+    # 「Client has been deleted but is still being used」告警。
+    if client is None or getattr(client, "is_deleted", False):
+        return
     try:
         with client:
             ui.notify(text, type=level, multi_line=True)

@@ -482,7 +482,11 @@ def test_thread_start_failure_clears_retry_registry(tmp_path, monkeypatch):
         def is_alive(self):
             return False
 
-    monkeypatch.setattr(combo, "threading", SimpleNamespace(Thread=_BoomThread))
+    monkeypatch.setattr(
+        combo,
+        "threading",
+        SimpleNamespace(Thread=_BoomThread, Event=threading.Event),
+    )
 
     units = combo.combo_failed_units(record["details"], subs)
     run = {"record": record, "details": record["details"]}
@@ -789,3 +793,117 @@ def test_schedule_auto_retry_skips_when_disabled(tmp_path, monkeypatch):
     combo.schedule_auto_retry(rid, subs, tmp_path, 0)
     time.sleep(0.1)
     assert rid not in combo._retry_jobs
+
+
+# ---- 重试中手动停止 ----
+
+
+def _queued_job(rid, task_name, units, procs=None):
+    return {
+        "record_id": rid,
+        "task_name": task_name,
+        "units": dict(units),
+        "spawned": {},
+        "pending": [],
+        "thread": None,
+        "client": None,
+        "cancel": threading.Event(),
+        "procs": dict(procs or {}),
+    }
+
+
+def test_cancel_combo_retry_stops_procs_and_writes_back_failed(tmp_path, monkeypatch):
+    """重试中「停止」：结束在途进程、排队与执行中单元按失败收尾、注册表清空。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-cancel"
+    details = [_detail(label, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "停止重试",
+        "accounts": "alice, bob",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    messages = _capture_notify(monkeypatch)
+    terminated: list = []
+    monkeypatch.setattr(combo, "_terminate_retry_proc", terminated.append)
+
+    class _Proc:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    with combo._retry_lock:
+        combo._retry_jobs[rid] = _queued_job(
+            rid,
+            "停止重试",
+            {
+                (label, "alice"): {
+                    "state": combo.COMBO_RETRY_RUNNING,
+                    "account": "alice",
+                },
+                (label, "bob"): {
+                    "state": combo.COMBO_RETRY_QUEUED,
+                    "account": "bob",
+                },
+            },
+            {"alice": _Proc()},
+        )
+
+    assert combo.cancel_combo_retry(rid) is True
+    # 在途子进程被结束；注册表清空后按钮不再停在「重试进行中」
+    assert len(terminated) == 1
+    assert rid not in combo._retry_jobs
+    assert combo.combo_retry_active_count(rid) == 0
+    # 剩余单元按失败写回，并带上「已手动停止」的原因
+    rec = _current_record(rid)
+    assert rec["status"] == "失败"
+    assert rec["details"][0]["status"] == "失败"
+    assert "已手动停止重试" in rec["details"][0]["note"]
+    # 停止由页面回调提示，不再额外弹窗（message 为空时不通知）
+    assert messages == []
+    assert "已手动停止失败项重试" in combo.combo_retry_log_lines(rid)[-1]
+    # 没有重试任务时再次停止返回 False，不影响已结束的记录
+    assert combo.cancel_combo_retry(rid) is False
+
+
+def test_run_retry_batch_aborts_inflight_on_cancel(monkeypatch):
+    """重试执行中取消：结束在途进程，未完成单元按「已手动停止重试」返回。"""
+    label = "签到 (run-once) · A"
+    key = (label, "alice")
+    gate = threading.Event()
+    terminated: list = []
+
+    def fake_account_retry(
+        record_id, task_name, account, items, procs=None, heartbeat=None
+    ):
+        gate.wait(timeout=5.0)
+        return {}
+
+    monkeypatch.setattr(combo, "_run_account_retry", fake_account_retry)
+    monkeypatch.setattr(combo, "_terminate_retry_proc", terminated.append)
+    monkeypatch.setattr(combo, "_RETRY_KILL_GRACE_SEC", 0.1)
+
+    rid = "rid-batch-cancel"
+    with combo._retry_lock:
+        job = _queued_job(rid, "任务", {})
+        combo._retry_jobs[rid] = job
+    cancel = job["cancel"]
+
+    def _cancel_soon():
+        time.sleep(0.1)
+        cancel.set()
+
+    threading.Thread(target=_cancel_soon, daemon=True).start()
+    try:
+        results = combo._run_retry_batch(
+            rid, "任务", {"alice": [(key, {"label": label})]}
+        )
+    finally:
+        gate.set()
+
+    assert results[key] == ("失败", "已手动停止重试")

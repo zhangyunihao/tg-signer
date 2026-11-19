@@ -71,3 +71,26 @@ def test_combo_stop_without_ui_hook_still_works(tmp_path):
     outcome, record = asyncio.run(view._stop_shared("rid"))
     assert outcome == "missing"
     assert record is None
+
+
+def test_combo_stop_cancels_retry_when_run_finished(tmp_path, monkeypatch):
+    """原任务已结束、只剩失败项在重试时，停止操作取消重试而不是空操作。"""
+
+    class PlainRunner:
+        runs: dict = {}
+
+        @staticmethod
+        def _stop_run(run_id):
+            raise AssertionError("重试期间不应再去停止不存在的运行任务")
+
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    view.runner = PlainRunner()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        combo, "cancel_combo_retry", lambda rid: calls.append(rid) or True
+    )
+
+    outcome, record = asyncio.run(view._stop_shared("rid-retry"))
+    assert outcome == "retry_stopped"
+    assert record is None
+    assert calls == ["rid-retry"]

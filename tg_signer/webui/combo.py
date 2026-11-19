@@ -578,6 +578,37 @@ def combo_retry_active_count(record_id: str) -> int:
         )
 
 
+def combo_retry_cancelled(record_id: str) -> bool:
+    """该记录的失败项重试是否已被手动停止（无重试任务时返回 False）。"""
+    with _retry_lock:
+        job = _retry_jobs.get(record_id)
+        cancel = (job or {}).get("cancel")
+        return bool(cancel is not None and cancel.is_set())
+
+
+def cancel_combo_retry(record_id: str) -> bool:
+    """停止该记录的失败项重试，返回是否确有重试任务在执行。
+
+    先置取消标记并结束在途子进程（含 combo_runner 拉起的孙进程），再把
+    排队/执行中的单元按失败收尾并清理注册表，「重试全部失败项」按钮随之恢复。
+    """
+    with _retry_lock:
+        job = _retry_jobs.get(record_id)
+        if not job:
+            return False
+        cancel = job.get("cancel")
+        if cancel is not None:
+            cancel.set()
+        task_name = str(job.get("task_name") or "")
+        procs = list((job.get("procs") or {}).values())
+    for proc in procs:
+        _terminate_retry_proc(proc)
+    if task_name:
+        _append_retry_log(record_id, f"[{task_name}] 已手动停止失败项重试")
+    _abort_retry_units(record_id, "已手动停止重试", "")
+    return True
+
+
 def _build_retry_sub(sub: dict, account: str, workdir) -> dict | None:
     """复用组合任务原有的子任务 spec 构建逻辑；配置已删除时返回 None。"""
     from tg_signer.webui.task_panel import build_combo_sub_spec
@@ -720,8 +751,10 @@ def _run_account_retry(
         )
         _assign_to_job(proc)
         if procs is not None:
-            # 供批次看门狗在超时后终止该账号的进程
-            procs[account] = proc
+            # 供看门狗超时或手动停止时终止该账号的进程；登记与快照共用
+            # _retry_lock，避免「停止」遍历时恰好有新进程登记导致字典迭代异常
+            with _retry_lock:
+                procs[account] = proc
     except Exception as exc:
         logger.exception("启动失败项重试进程失败: %s", account)
         reason = f"重试启动失败：{exc}"[:_RETRY_NOTE_MAX]
@@ -773,8 +806,13 @@ def _run_account_retry(
                 proc.stdout.close()
         except OSError:
             logger.debug("关闭重试进程输出失败", exc_info=True)
+    cancelled = combo_retry_cancelled(record_id)
     for key, _ in items:
         if key not in updates:
+            if cancelled:
+                # 手动停止时子进程是被强行结束的，不能报成异常退出
+                updates[key] = ("失败", "已手动停止重试")
+                continue
             code = proc.returncode
             updates[key] = ("失败", f"重试进程提前退出（返回码 {code}）")
     return updates
@@ -843,6 +881,12 @@ def _run_retry_batch(
     results: dict[tuple[str, str], tuple[str, str]] = {}
     results_lock = threading.Lock()
     procs: dict[str, subprocess.Popen] = {}
+    with _retry_lock:
+        job = _retry_jobs.get(record_id)
+        cancel = (job or {}).get("cancel")
+        if job is not None:
+            # 供「停止」直接终止在途子进程，而不必等看门狗下一轮
+            job["procs"] = procs
     # 每个账号最近一次收到子进程输出的时间；线程启动时先记一次，
     # 保证「刚启动就卡死」也能被判超时
     heartbeat: dict[str, float] = {account: time.monotonic() for account in groups}
@@ -881,6 +925,13 @@ def _run_retry_batch(
         ]
         if not alive:
             break
+        if cancel is not None and cancel.is_set():
+            # 手动停止：结束所有在途进程树后立即收尾，不再等无输出超时
+            with _retry_lock:
+                running = list(procs.values())
+            for proc in running:
+                _terminate_retry_proc(proc)
+            break
         now = time.monotonic()
         for account, _thread in alive:
             if now - heartbeat.get(account, now) < _RETRY_ACCOUNT_TIMEOUT:
@@ -891,15 +942,28 @@ def _run_retry_batch(
             )
             _terminate_retry_proc(procs.get(account))
         time.sleep(watch_interval)
+    cancelled = cancel is not None and cancel.is_set()
     # 终止后给线程一点收尾时间；仍未退出的守护线程不影响本批结果
     for account, thread in threads:
-        if account in timed_out:
+        if account in timed_out or cancelled:
             thread.join(timeout=_RETRY_KILL_GRACE_SEC)
+    if cancelled:
+        # 收尾期间才登记上的进程再扫一遍，避免停止后仍有子进程在跑
+        with _retry_lock:
+            leftover = list(procs.values())
+        for proc in leftover:
+            _terminate_retry_proc(proc)
     with results_lock:
         final = dict(results)
     for account, reason in timed_out.items():
         for key, _ in groups.get(account, []):
             final[key] = ("失败", reason)
+    if cancelled:
+        for items in groups.values():
+            for key, _ in items:
+                # 已成功的单元保留真实结果，其余统一按「手动停止」写回
+                if final.get(key, ("", ""))[0] != "成功":
+                    final[key] = ("失败", "已手动停止重试")
     return final
 
 
@@ -920,7 +984,8 @@ def _abort_retry_units(
         _merge_retry_updates(
             record_id, dict.fromkeys(keys, ("失败", reason[:_RETRY_NOTE_MAX]))
         )
-    _safe_notify(client, message, type_=type_)
+    if message:
+        _safe_notify(client, message, type_=type_)
 
 
 def _retry_worker(record_id: str) -> None:
@@ -930,6 +995,10 @@ def _retry_worker(record_id: str) -> None:
         deadline = time.monotonic() + _RETRY_WAIT_RUN_TIMEOUT
         while _combo_run_active(record_id):
             waited = True
+            with _retry_lock:
+                if record_id not in _retry_jobs:
+                    # 等待原任务期间被手动停止：清理已由 cancel_combo_retry 完成
+                    return
             if time.monotonic() >= deadline:
                 _abort_retry_units(
                     record_id,
@@ -972,6 +1041,11 @@ def _retry_worker(record_id: str) -> None:
                 continue
             updates = _run_retry_batch(record_id, task_name, groups)
             merged = _merge_retry_updates(record_id, updates)
+            with _retry_lock:
+                job_alive = record_id in _retry_jobs
+            if not job_alive or combo_retry_cancelled(record_id):
+                # 执行期间被手动停止：结果已写回，不再提示「重试完成」或自动重试
+                return
             ok = sum(1 for status, _ in updates.values() if status == "成功")
             bad = len(updates) - ok
             msg = f"失败项重试完成：成功 {ok}，失败 {bad}"
@@ -1149,6 +1223,9 @@ def request_combo_retry(
                     "client": client,
                     "auto_left": auto_left,
                     "auto_total": auto_total,
+                    # 手动停止：取消标记 + 在途子进程表（供「停止」直接结束进程）
+                    "cancel": threading.Event(),
+                    "procs": {},
                 }
                 _retry_jobs[record_id] = job
             else:
@@ -1720,13 +1797,14 @@ class ComboTaskBlock:
             "? 'info' : 'grey-6'\">"
             "{{ props.row.status }}</q-badge></q-td>",
         )
-        # 操作列：进度（所有行）、停止（仅运行中）、复制（用该行参数打开新增弹窗）
+        # 操作列：进度（所有行）、停止（运行中/重试中）、复制（用该行参数打开新增弹窗）
         self.history_table.add_slot(
             "body-cell-actions",
             '<q-td :props="props" class="col-actions">'
             '<q-btn flat dense color="primary" '
             'label="进度" @click="$parent.$emit(\'progressTask\', props.row)" />'
-            '<q-btn v-if="props.row.status === \'运行中\'" flat dense color="negative" '
+            "<q-btn v-if=\"props.row.status === '运行中' || "
+            'props.row.status === \'重试中\'" flat dense color="negative" '
             'label="停止" @click="$parent.$emit(\'stopTask\', props.row)" />'
             '<q-btn flat dense color="grey-8" '
             'label="复制" @click="$parent.$emit(\'duplicateTask\', props.row)" />'
@@ -1955,7 +2033,7 @@ class ComboTaskBlock:
                     elif rec.get("result"):
                         mobile_card_result("结果", str(rec["result"]))
                     with ui.row().classes("w-full mobile-card-actions"):
-                        if run is not None:
+                        if run is not None or combo_retry_active_count(rid):
                             ui.button(
                                 "停止",
                                 on_click=functools.partial(self._stop, rid),
@@ -2012,16 +2090,8 @@ class ComboTaskBlock:
             self._duplicate_from_rec(row)
 
     def _duplicate_from_rec(self, rec: dict) -> None:
-        """「复制」：按历史记录参数预填并打开新增组合任务弹窗。"""
-        accounts = [
-            a.strip()
-            for a in str(rec.get("accounts") or "").replace("，", ",").split(",")
-            if a.strip()
-        ]
-        self.open_new_task_dialog(
-            template=str(rec.get("task_name") or "") or None,
-            accounts=accounts,
-        )
+        """「复制」：按历史记录参数预填并打开新增组合任务弹窗（账号不预选）。"""
+        self.open_new_task_dialog(template=str(rec.get("task_name") or "") or None)
 
     def _run_subs(self, run: dict) -> list[dict]:
         """本次实际执行的子任务列表；旧启动（无 combo_subs）回退读已保存组合。"""
@@ -2796,13 +2866,23 @@ class ComboTaskBlock:
                         ui.label(f"创建于 {created}").classes("text-xs text-gray-400")
 
     async def _stop(self, run_id: str) -> None:
-        await self._stop_shared(run_id)
+        outcome, _record = await self._stop_shared(run_id)
+        if outcome == "retry_stopped":
+            ui.notify("已停止失败项重试", type="positive")
         self._render_history()
 
     async def _stop_shared(self, run_id: str) -> tuple[str, dict | None]:
-        """停止任务并落盘终态快照；返回 (结果, 记录)，供历史列表与进度页面共用。"""
+        """停止任务并落盘终态快照；返回 (结果, 记录)，供历史列表与进度页面共用。
+
+        原组合任务已结束、只剩失败项在重试时，停止的是重试任务本身，
+        返回 ``retry_stopped``。
+        """
         run = self.runner.runs.get(run_id)
-        if run is not None:
+        if run is None:
+            cancelled = await stop_with_feedback(lambda: cancel_combo_retry(run_id))
+            if cancelled:
+                return "retry_stopped", None
+        else:
             # 停止前先落盘一次，确保中断前的明细与日志被保留
             self._persist_snapshot(self._build_snapshot(run), force=True)
         outcome, record = await stop_with_feedback(
@@ -2817,6 +2897,9 @@ class ComboTaskBlock:
             except Exception:
                 logger.debug("组合任务停止结果刷新失败", exc_info=True)
         if outcome == "stopped":
+            # 排队的失败项重试会在原任务结束后自动开始，这里一并取消，
+            # 避免用户点了「停止」之后重试又跑起来
+            await asyncio.to_thread(cancel_combo_retry, run_id)
             self._finalize_snapshot(run_id)
         self._live_ids.discard(run_id)
         return outcome, record
@@ -3373,9 +3456,9 @@ class ComboTaskBlock:
                 )
 
     def open_new_task_dialog(  # tgs-io-allow: 对话框打开时一次性读取
-        self, template: str | None = None, accounts: list[str] | None = None
+        self, template: str | None = None
     ) -> None:
-        """打开新增组合任务弹窗；传入 template/accounts 时按历史行参数预填（复制）。"""
+        """打开新增组合任务弹窗；传入 template 时按历史行模板预填（复制），账号始终清空。"""
         items = self._load() or []
         if not items:
             ui.notify(
@@ -3392,9 +3475,7 @@ class ComboTaskBlock:
         options = {a: a for a in valid_accounts}
         self.new_task_accounts.options = with_select_all(options)
         self.new_task_accounts.update()
-        self.new_task_accounts.set_value(
-            [a for a in (accounts or []) if a in valid_accounts]
-        )
+        self.new_task_accounts.set_value([])
         self.new_task_start_time.set_value("")
         self.new_task_retry_interval.set_value(30)
         self.new_task_retry_times.set_value(3)
@@ -3877,6 +3958,8 @@ def _build_progress_page(record_id: str) -> None:
         outcome, stopped = await view._stop_shared(record_id)
         if outcome == "stopped" and stopped is not None:
             ui.notify(f"已停止: {stopped['task_name']}", type="positive")
+        elif outcome == "retry_stopped":
+            ui.notify("已停止失败项重试", type="positive")
         elif outcome == "orphan":
             ui.notify(
                 "启动于上次服务期间，需在系统任务管理器结束进程",
@@ -4172,7 +4255,10 @@ def _build_progress_page(record_id: str) -> None:
         # 进度页常单独打开（主控台已关闭/手机切页），先收集子进程输出再渲染
         view.runner.drain_output()
         title.text = f"任务进度：{record.get('task_name') or record_id}"
-        stop_btn.set_visibility(view.runner.runs.get(record_id) is not None)
+        stop_btn.set_visibility(
+            view.runner.runs.get(record_id) is not None
+            or combo_retry_active_count(record_id) > 0
+        )
         view._render_progress_into(content, record)
         update_log()
 

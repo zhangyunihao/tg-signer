@@ -118,3 +118,34 @@ def test_early_disconnect_guard_keeps_other_keyerror():
 def test_early_disconnect_guard_keeps_non_http_scope_errors():
     caught = asyncio.run(_run_guard("lifespan", KeyError("REQUEST_METHOD")))
     assert isinstance(caught, KeyError)
+
+
+class _FakeDeletedClient:
+    """只实现 `with client` 与 is_deleted 的 client 替身。"""
+
+    def __init__(self, deleted: bool) -> None:
+        self.is_deleted = deleted
+
+    def __enter__(self) -> "_FakeDeletedClient":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+def test_notify_alert_skips_deleted_client(monkeypatch):
+    """页面已断开的 client 不再 ui.notify，避免 NiceGUI 刷「client 已删除」告警。"""
+    from tg_signer.webui import giveaway
+
+    calls = []
+    monkeypatch.setattr(giveaway.ui, "notify", lambda *a, **kw: calls.append((a, kw)))
+
+    giveaway._notify_alert(_FakeDeletedClient(True), "提醒", "warning", "debug")
+    assert calls == []
+
+    giveaway._notify_alert(_FakeDeletedClient(False), "提醒", "warning", "debug")
+    assert len(calls) == 1
+
+    # client=None 时同样直接跳过（引擎事件在无页面上下文时也会触发）
+    giveaway._notify_alert(None, "提醒", "warning", "debug")
+    assert len(calls) == 1
