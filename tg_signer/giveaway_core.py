@@ -191,20 +191,28 @@ DEFAULT_SCAN_CAP = 500
 # 只重跑失败的频道）。格式：[频道完成] [3/5] 频道名称
 CHAT_DONE_TAG = "[频道完成]"
 CHAT_FAILED_TAG = "[频道失败]"
+# 网络中断导致「没扫到」的对象：既不是成功也不是任务自身失败，单独标记，
+# 由组合任务展示为未完成并只重跑这些对象
+CHAT_UNFINISHED_TAG = "[频道未完成]"
 
 
 # —— 账号级网络超时熔断 ——
 # 同一账号连续 NET_TIMEOUT_PAUSE_STREAK 次网络超时/连接失败后，暂停该账号
 # 扫描，避免整体断网时仍逐条硬等 30 秒超时把整轮任务空转到数小时。
-# 暂停后等待 NET_RESUME_WAIT_SECONDS 秒再续扫剩余监控对象；每个账号每轮
-# 最多等待 NET_RESUME_MAX_WAITS 次，仍无法恢复才判定本轮扫描未完成。
+# 暂停后按指数退避等待网络恢复再续扫剩余监控对象；累计等待超过
+# NET_RESUME_TOTAL_SECONDS 仍未恢复才判定本轮扫描未完成（而不是提前放弃，
+# 手机代理切换/运营商抖经常常要几分钟才恢复）。
 NET_TIMEOUT_PAUSE_STREAK = 3
 
 NET_TIMEOUT_PAUSE_SECONDS = 300
 
 NET_RESUME_WAIT_SECONDS = 60
 
-NET_RESUME_MAX_WAITS = 2
+# 单次等待的退避上限（秒）：60 → 120 → 240 → 300 → 300…
+NET_RESUME_MAX_WAIT_SECONDS = 300
+
+# 每账号每轮最多等待网络恢复的总时长（秒），避免网络长时间不可用时无限占用任务
+NET_RESUME_TOTAL_SECONDS = 600
 
 
 # —— session 数据库被其他任务占用 ——
@@ -844,10 +852,11 @@ class GiveawayEngine:
         # 账号级网络超时熔断：{account: 连续失败次数} / {account: 暂停恢复时刻}
         self._net_timeout_streak: Dict[str, int] = {}
         self._net_paused_until: Dict[str, datetime] = {}
-        # 暂停后已等待恢复的次数 {account: 次数}：超过上限才判定本轮扫描失败
-        self._net_resume_waits: Dict[str, int] = {}
+        # 暂停后已等待恢复的累计秒数与轮次 {account: 秒} / {account: 轮次}
+        self._net_resume_waited: Dict[str, float] = {}
+        self._net_resume_rounds: Dict[str, int] = {}
         self.net_resume_wait_seconds: int = NET_RESUME_WAIT_SECONDS
-        self.net_resume_max_waits: int = NET_RESUME_MAX_WAITS
+        self.net_resume_total_seconds: int = NET_RESUME_TOTAL_SECONDS
         # 账号级解析限流退避 {account: 恢复时刻（monotonic 秒）}：解析加入
         # 目标被 420 FLOOD_WAIT 命中后，暂停期内不再逐个目标发起解析
         self._resolve_flood_until: Dict[str, float] = {}
@@ -920,6 +929,9 @@ class GiveawayEngine:
         self.net_interrupted: Dict[str, str] = {}
         # 本轮扫描失败的频道：{account: [频道标签]}；组合任务据此只重试失败频道
         self.chat_failures: Dict[str, List[str]] = {}
+        # 网络中断导致未扫描的对象 {account: [频道名]}：不算失败、也不算完成，
+        # 组合任务展示为「未完成」并在补跑时只重跑这些对象
+        self.chat_unfinished: Dict[str, List[str]] = {}
         self.scanning = False
         self.scan_text = ""
         # 中奖回扫进度（与频道扫描分开显示）：分母=本轮待回扫的账号×bot 数，
@@ -1095,9 +1107,11 @@ class GiveawayEngine:
         self.failed = 0
         self.net_interrupted.clear()
         self.chat_failures.clear()
+        self.chat_unfinished.clear()
         self._net_timeout_streak.clear()
         self._net_paused_until.clear()
-        self._net_resume_waits.clear()
+        self._net_resume_waited.clear()
+        self._net_resume_rounds.clear()
         self._resolve_flood_until.clear()
         self.scan_text = ""
         self._stopping = False
@@ -1288,6 +1302,9 @@ class GiveawayEngine:
         """
         if ok:
             self._net_timeout_streak.pop(account, None)
+            # 网络已恢复：清空等待预算，下次抖动重新按 60 秒起等
+            self._net_resume_waited.pop(account, None)
+            self._net_resume_rounds.pop(account, None)
             return
         if self._is_net_paused(account):
             return
@@ -1328,26 +1345,34 @@ class GiveawayEngine:
     async def _await_net_recovery(self, account: str) -> bool:
         """账号进入网络超时暂停后等待恢复，再续扫剩余监控对象。
 
-        等待次数达到 self.net_resume_max_waits 仍无法继续时，才记录
-        net_interrupted（本轮扫描未完成）并返回 False，由调用方结束该账号。
+        等待按指数退避递增（60 → 120 → 240 → 300 秒），累计等待超过
+        self.net_resume_total_seconds 仍未恢复时才记录 net_interrupted
+        （本轮扫描未完成）并返回 False；在此之前一律等待后继续，
+        不提前中止该账号的剩余扫描。
         """
         if not self._is_net_paused(account):
             return True
-        waits = self._net_resume_waits.get(account, 0)
-        if waits >= self.net_resume_max_waits:
+        waited = self._net_resume_waited.get(account, 0.0)
+        if waited >= self.net_resume_total_seconds:
             self._note_net_interrupt(account, "网络持续异常，本轮扫描未完成")
             self.log(
-                f"[{account}] 网络连续异常，已等待 {waits} 次仍未恢复，"
-                "结束该账号本轮剩余扫描"
+                f"[{account}] 网络已累计等待 {int(waited)} 秒仍未恢复，"
+                "结束该账号本轮剩余扫描（未扫描的对象标记为未完成）"
             )
             return False
-        self._net_resume_waits[account] = waits + 1
+        rounds = self._net_resume_rounds.get(account, 0)
+        delay = self.net_resume_wait_seconds
+        if delay > 0:
+            delay = min(NET_RESUME_MAX_WAIT_SECONDS, delay * (2**rounds))
+        self._net_resume_rounds[account] = rounds + 1
+        self._net_resume_waited[account] = waited + max(delay, 1)
         self.log(
-            f"[{account}] 网络超时暂停，等待 {self.net_resume_wait_seconds} 秒后"
-            "续扫剩余监控对象"
+            f"[{account}] 网络超时暂停，等待 {delay} 秒后续扫剩余监控对象"
+            f"（累计 {int(self._net_resume_waited[account])}/"
+            f"{int(self.net_resume_total_seconds)} 秒）"
         )
-        if self.net_resume_wait_seconds > 0:
-            await asyncio.sleep(self.net_resume_wait_seconds)
+        if delay > 0:
+            await asyncio.sleep(delay)
         self._net_paused_until.pop(account, None)
         self._net_timeout_streak.pop(account, None)
         return True
@@ -1449,9 +1474,11 @@ class GiveawayEngine:
             await asyncio.gather(*tasks)
             self.scan_text = ""
             gained = self.joined - joined_before
+            unfinished = sum(len(v) for v in self.chat_unfinished.values())
             self.log(
                 f"扫描完成：本次参与 {gained} 个"
                 + (f"，失败 {self.failed} 个" if self.failed else "")
+                + (f"，未完成 {unfinished} 个" if unfinished else "")
             )
         finally:
             self.scanning = False
@@ -1466,23 +1493,23 @@ class GiveawayEngine:
         if not await self._ensure_connected(client):
             self._note_net_interrupt(account, "连接不可用，未扫描")
             self.log(f"[{account}] 连接不可用，跳过该账号本轮扫描")
-            self._mark_remaining_chats_failed(account, 1, len(self.chats))
+            self._mark_remaining_chats_unfinished(account, 1, len(self.chats))
             return
         chat_total = len(self.chats)
         if self._is_net_paused(account) and not await self._await_net_recovery(account):
-            self._mark_remaining_chats_failed(account, 1, chat_total)
+            self._mark_remaining_chats_unfinished(account, 1, chat_total)
             return
         for idx, chat in enumerate(self.chats, 1):
             if self._stop is not None and self._stop.is_set():
                 return
             if self._is_net_paused(account):
                 if not await self._await_net_recovery(account):
-                    self._mark_remaining_chats_failed(account, idx, chat_total)
+                    self._mark_remaining_chats_unfinished(account, idx, chat_total)
                     return
                 if not await self._ensure_connected(client):
                     self._note_net_interrupt(account, "重连失败，未扫描")
                     self.log(f"[{account}] 网络恢复后重连失败，跳过剩余监控对象")
-                    self._mark_remaining_chats_failed(account, idx, chat_total)
+                    self._mark_remaining_chats_unfinished(account, idx, chat_total)
                     return
             ok = True
             try:
@@ -1526,9 +1553,7 @@ class GiveawayEngine:
         self, account: str, idx: int, total: int, chat: Any, ok: bool
     ) -> None:
         """输出单频道扫描结果标记；失败重试按标记里的频道名收窄范围。"""
-        label = (
-            self.chat_labels[idx - 1] if 0 < idx <= len(self.chat_labels) else str(chat)
-        )
+        label = self._chat_label(idx, chat)
         tag = CHAT_DONE_TAG if ok else CHAT_FAILED_TAG
         self.log(f"[{account}] {tag} [{idx}/{total}] {label}")
         if not ok and self.source_type == "channel":
@@ -1537,16 +1562,35 @@ class GiveawayEngine:
             if label not in failed:
                 failed.append(label)
 
-    def _mark_remaining_chats_failed(
+    def _chat_label(self, idx: int, chat: Any) -> str:
+        """取频道/群组的展示名（优先任务里配置的原始标签）。"""
+        return (
+            self.chat_labels[idx - 1] if 0 < idx <= len(self.chat_labels) else str(chat)
+        )
+
+    def _log_chat_unfinished(
+        self, account: str, idx: int, total: int, chat: Any
+    ) -> None:
+        """输出「未完成」标记：网络中断导致没扫到，不算成功也不算失败。"""
+        label = self._chat_label(idx, chat)
+        self.log(f"[{account}] {CHAT_UNFINISHED_TAG} [{idx}/{total}] {label}")
+        if self.source_type != "channel":
+            return
+        unfinished = self.chat_unfinished.setdefault(account, [])
+        if label not in unfinished:
+            unfinished.append(label)
+
+    def _mark_remaining_chats_unfinished(
         self, account: str, start_idx: int, total: int
     ) -> None:
-        """网络中断导致剩余监控对象未扫描时补打失败标记。
+        """网络中断导致剩余监控对象未扫描时补打「未完成」标记。
 
-        组合任务的补跑按「[频道完成]」标记收窄范围，未扫描对象必须显式记为
-        失败，否则会被当成已完成而漏扫。
+        这些对象是「没扫到」而不是「扫失败」：网络原因不该记为任务自身失败，
+        组合任务据此展示为未完成，并在补跑时只重跑这些对象（补跑按
+        「[频道完成]」收窄范围，未扫描对象天然不在完成集合里）。
         """
         for idx in range(start_idx, total + 1):
-            self._log_chat_result(account, idx, total, self.chats[idx - 1], False)
+            self._log_chat_unfinished(account, idx, total, self.chats[idx - 1])
 
     async def _scan_one_delayed(
         self, idx: int, account: str, client: Any, done: Dict[str, int], total: int

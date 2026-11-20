@@ -298,7 +298,9 @@ async def run_giveaway(spec: dict) -> int:
     if engine.net_interrupted:
         accounts = "、".join(engine.net_interrupted)
         print(
-            f"网络异常导致扫描未完成（账号：{accounts}），子任务按失败结束",
+            f"网络异常导致扫描未完成（账号：{accounts}），"
+            f"未扫描的对象按未完成处理（退出码 {NET_UNFINISHED_EXIT_CODE}），"
+            "稍后由组合任务补跑",
             flush=True,
         )
     elif engine.chat_failures:

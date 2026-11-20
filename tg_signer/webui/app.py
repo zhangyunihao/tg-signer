@@ -1250,7 +1250,8 @@ def _check_auth_code(input_code: str, auth_code: str) -> tuple[bool, str]:
 
 # —— 页面初始化科学上网检查 ——
 # 所有任务功能（签到/抽奖等）都依赖能连上 Telegram，
-# 页面初始化时通过 TG_PROXY（未配置则直连）对 Telegram DC 做一次 TCP 握手验证。
+# 页面初始化时通过 TG_PROXY（未配置则直连）对 Telegram DC 握手并发送一次
+# 真实 RPC：只验证握手会在链路拥塞时误报「网络正常」（RPC 仍会超时）。
 _NETWORK_CHECK_TIMEOUT = 8.0
 
 
@@ -1310,9 +1311,9 @@ async def _probe_telegram_connectivity(slot: ui.element) -> None:
             ):
                 ui.icon("wifi_off").classes("text-amber-600 mt-1")
                 ui.label(
-                    f"科学上网不可用：{detail}（{_NETWORK_CHECK_TIMEOUT:.0f} 秒内"
-                    "未握手成功）。所有任务功能都无法正常使用，请检查代理/VPN "
-                    "后刷新页面重试。"
+                    f"科学上网不可用：{detail}（TCP 握手或 Telegram RPC 往返未"
+                    "在限定时间内成功）。所有任务功能都无法正常使用，请检查代理/"
+                    "VPN 后刷新页面重试。"
                 ).classes("text-sm flex-1")
                 ui.button(icon="close", on_click=lambda: slot.clear()).props(
                     'flat round dense aria-label="关闭提示"'

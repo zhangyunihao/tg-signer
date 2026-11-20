@@ -72,7 +72,10 @@ def test_parse_giveaway_chat_marker_and_progress_text():
     parsed = combo.parse_giveaway_chat_marker(
         "[12:00:00] [INFO] [#5 alice] [频道失败] [2/3] @chan"
     )
-    assert parsed == (False, 2, 3, "@chan")
+    assert parsed == ("失败", 2, 3, "@chan")
+    assert combo.parse_giveaway_chat_marker(
+        "[12:00:00] [INFO] [#5 alice] [频道未完成] [3/3] @chan"
+    ) == ("未完成", 3, 3, "@chan")
     assert combo.parse_giveaway_chat_marker("扫描完成：本次参与 1 个") is None
 
     row = {"chat_total": 3, "chat_done": 2, "failed_chats": ["@chan"]}
@@ -168,6 +171,76 @@ def test_giveaway_retry_only_runs_failed_chats(tmp_path, monkeypatch):
     assert captured[0]["retry_chat_base_done"] == 1
 
 
+def test_interrupted_giveaway_retry_skips_finished_chats(tmp_path, monkeypatch):
+    """手动停止（中断）的抽奖子任务重试时，同样只跑该账号未完成的频道。"""
+    subs = [{"type": "自动抽奖 (giveaway run)", "task": "5"}]
+    label = "自动抽奖 (giveaway run) · 5"
+    rid = "rid-giveaway-interrupted"
+    details = [
+        {
+            "chat": label,
+            "account": "alice",
+            "status": "中断",
+            "note": "频道 1/3",
+            "chat_total": 3,
+            "chat_done": 1,
+            "failed_chats": ["@b", "@c"],
+        }
+    ]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "中断抽奖重试",
+        "status": "已停止",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    (tmp_path / "giveaway_tasks.json").write_text(
+        json.dumps(
+            {
+                "seq": 2,
+                "tasks": {
+                    "5": {
+                        "accounts": ["alice"],
+                        "chats": ["@a", "@b", "@c"],
+                        "session_dir": ".",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    captured: list[dict] = []
+    messages: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        combo,
+        "_safe_notify",
+        lambda _client, message, type_="info": messages.append((message, type_)),
+    )
+
+    def fake_batch(_record_id, _task_name, groups):
+        captured.extend(built for items in groups.values() for _, built in items)
+        keys = [key for items in groups.values() for key, _ in items]
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+    run = {"record": record, "details": record["details"]}
+    units = combo.combo_failed_units(record["details"], subs)
+    assert units == [(label, "alice")]
+    assert combo.request_combo_retry(view, run, subs, units) == 1
+    _wait_retry_idle(rid)
+
+    # 已完成的 @a 不再重跑，只重试 @b/@c
+    assert captured and captured[0]["spec"]["chats"] == ["@b", "@c"]
+    assert captured[0]["retry_chat_total"] == 3
+    assert captured[0]["retry_chat_base_done"] == 1
+    # 中断项重试成功后，已停止的记录收尾为已完成
+    rec = _current_record(rid)
+    assert rec["status"] == "已完成"
+    assert rec["details"][0]["status"] == "成功"
+
+
 def test_record_status_flips_only_when_no_failure_remains():
     record = {
         "status": "失败",
@@ -185,10 +258,29 @@ def test_record_status_flips_only_when_no_failure_remains():
     assert record["status"] == "已完成"
     assert "失败项重试后全部成功" in record["result"]
 
-    # 已经是已完成/已停止的记录不会被改动
-    stopped = {"status": "已停止", "details": [_detail(LABEL_A, "alice", "成功")]}
+    # 手动停止的记录：仍有「中断」未处理时保持已停止，全部重试成功后才收尾
+    stopped = {
+        "status": "已停止",
+        "details": [_detail(LABEL_A, "alice", "中断")],
+    }
     combo.combo_refresh_record_status(stopped)
     assert stopped["status"] == "已停止"
+    stopped["details"][0]["status"] = "成功"
+    combo.combo_refresh_record_status(stopped)
+    assert stopped["status"] == "已完成"
+
+
+def test_interrupted_units_are_retryable_and_updated():
+    """「中断」的子任务与失败项一样可重试，重试结果能写回原明细。"""
+    details = [
+        _detail(LABEL_A, "alice", "中断"),
+        _detail(LABEL_B, "alice", "成功"),
+    ]
+    assert combo.combo_failed_units(details, SUBS) == [(LABEL_A, "alice")]
+    updates = {(LABEL_A, "alice"): ("成功", "重试成功")}
+    assert combo.combo_apply_retry_results(details, updates) == 1
+    assert details[0]["status"] == "成功"
+    assert details[1]["status"] == "成功"
 
 
 def test_failure_reason_prefers_error_line():
@@ -1008,3 +1100,168 @@ def test_run_retry_batch_aborts_inflight_on_cancel(monkeypatch):
         gate.set()
 
     assert results[key] == ("失败", "已手动停止重试")
+
+
+# ---- 排队重试中 / 重试中 区分 ----
+
+
+def test_retry_shows_queued_until_subtask_starts(tmp_path, monkeypatch):
+    """子进程真正开始某项前保持「排队重试中」，开始后才切「重试中」。
+
+    重试批次是整批并发启动的，之前一启动就把所有单元标成「重试中」，
+    进度矩阵里永远看不到「排队重试中」，与图例不符。
+    """
+    subs = [
+        {"type": "签到 (run-once)", "task": "A"},
+        {"type": "签到 (run-once)", "task": "B"},
+    ]
+    label_a = "签到 (run-once) · A"
+    label_b = "签到 (run-once) · B"
+    rid = "rid-started-only"
+    details = [
+        _detail(label_a, "alice", "失败", "首次失败"),
+        _detail(label_b, "alice", "失败", "首次失败"),
+    ]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "逐个开始",
+        "accounts": "alice",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _stdout():
+        yield ">>> 子任务开始 A\n"
+        started.set()
+        release.wait(timeout=5.0)
+        yield ">>> 子任务结束，退出码 0\n"
+
+    class _Proc:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = _stdout()
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(combo.subprocess, "Popen", lambda *a, **k: _Proc())
+
+    with combo._retry_lock:
+        combo._retry_jobs[rid] = _queued_job(
+            rid,
+            "逐个开始",
+            {
+                (label_a, "alice"): {
+                    "state": combo.COMBO_RETRY_QUEUED,
+                    "account": "alice",
+                },
+                (label_b, "alice"): {
+                    "state": combo.COMBO_RETRY_QUEUED,
+                    "account": "alice",
+                },
+            },
+        )
+
+    results: dict = {}
+    worker = threading.Thread(
+        target=lambda: results.update(
+            combo._run_account_retry(
+                rid,
+                "逐个开始",
+                "alice",
+                [
+                    ((label_a, "alice"), {"label": label_a}),
+                    ((label_b, "alice"), {"label": label_b}),
+                ],
+            )
+        ),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert started.wait(timeout=5.0)
+        # A 已经开始执行：重试中；B 还没轮到：仍是排队重试中
+        assert (
+            combo.combo_retry_unit_state(rid, label_a, "alice")
+            == combo.COMBO_RETRY_RUNNING
+        )
+        assert (
+            combo.combo_retry_unit_state(rid, label_b, "alice")
+            == combo.COMBO_RETRY_QUEUED
+        )
+    finally:
+        release.set()
+    worker.join(timeout=5.0)
+
+    assert results[(label_a, "alice")][0] == "成功"
+    # 单项结束立即写回并退出重试态，不必等整批收尾
+    assert combo.combo_retry_unit_state(rid, label_a, "alice") == ""
+    rec = _current_record(rid)
+    assert next(d for d in rec["details"] if d["chat"] == label_a)["status"] == "成功"
+
+
+# ---- 重试历史 ----
+
+
+def test_retry_history_records_success_count_per_round(tmp_path, monkeypatch):
+    """每轮重试结束都记一条历史：提交数、成功数、失败数，并持久化到记录。"""
+    subs = [{"type": "签到 (run-once)", "task": "A"}]
+    label = "签到 (run-once) · A"
+    rid = "rid-retry-history"
+    details = [_detail(label, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "重试历史",
+        "accounts": "alice",
+        "status": "失败",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+
+    calls: list[int] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        keys = [key for items in groups.values() for key, _ in items]
+        calls.append(len(keys))
+        if len(calls) == 1:
+            return dict.fromkeys(keys, ("失败", "重试再次失败：超时"))
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+
+    run = {"record": record, "details": record["details"]}
+    units = combo.combo_failed_units(record["details"], subs)
+    assert combo.request_combo_retry(view, run, subs, units) == 1
+    _wait_retry_idle(rid)
+
+    rec1 = _current_record(rid)
+    history1 = rec1.get("retry_history") or []
+    assert [(h["total"], h["success"], h["failed"]) for h in history1] == [(1, 0, 1)]
+    assert history1[0].get("time")
+
+    # 第 2 轮成功：历史累加，最新一条记录成功数 1，记录校正为已完成
+    run2 = {"record": rec1, "details": rec1["details"]}
+    units2 = combo.combo_failed_units(rec1["details"], subs)
+    assert combo.request_combo_retry(view, run2, subs, units2) == 1
+    _wait_retry_idle(rid)
+
+    rec2 = _current_record(rid)
+    history2 = rec2.get("retry_history") or []
+    assert [(h["total"], h["success"], h["failed"]) for h in history2] == [
+        (1, 0, 1),
+        (1, 1, 0),
+    ]
+    assert rec2["status"] == "已完成"
+    # 历史同步进进度快照，任务结束后重开进度页仍可展示
+    snap = (combo.load_combo_progress(tmp_path) or {}).get(rid) or {}
+    assert len((snap.get("record") or {}).get("retry_history") or []) == 2

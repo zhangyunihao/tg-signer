@@ -400,18 +400,21 @@ _GIVEAWAY_TASKS_FILE = "giveaway_tasks.json"
 _LEAVE_TASKS_FILE = "webui_leave_tasks.json"
 
 # 抽奖子进程输出的单频道结果标记：[频道完成] [3/5] 频道名称
-_GIVEAWAY_CHAT_MARKER_RE = re.compile(r"\[频道(完成|失败)\]\s*\[(\d+)/(\d+)\]\s*(.*)$")
+# （未完成＝网络中断没扫到，既不算成功也不算失败）
+_GIVEAWAY_CHAT_MARKER_RE = re.compile(
+    r"\[频道(完成|失败|未完成)\]\s*\[(\d+)/(\d+)\]\s*(.*)$"
+)
 
 
 def parse_giveaway_chat_marker(line: str):
-    """解析抽奖子进程的频道级结果标记，返回 (是否成功, 序号, 总数, 频道名)。"""
+    """解析抽奖子进程的频道级结果标记，返回 (状态, 序号, 总数, 频道名)。"""
     match = _GIVEAWAY_CHAT_MARKER_RE.search(str(line or ""))
     if not match:
         return None
     label = match.group(4).strip()
     if not label:
         return None
-    return match.group(1) == "完成", int(match.group(2)), int(match.group(3)), label
+    return match.group(1), int(match.group(2)), int(match.group(3)), label
 
 
 def giveaway_progress_text(row: dict, joined: int = 0, rounds: int = 0) -> str:
@@ -427,9 +430,15 @@ def giveaway_progress_text(row: dict, joined: int = 0, rounds: int = 0) -> str:
         except (TypeError, ValueError):
             done = 0
         failed = row.get("failed_chats") or []
+        unfinished = row.get("unfinished_chats") or []
+        # 失败清单同时驱动重试范围（含未完成对象），展示时把未完成单列，
+        # 避免把网络抖动说成「扫描失败」
+        failed_only = [c for c in failed if c not in unfinished]
         text = f"频道 {done}/{total}"
-        if failed:
-            text += f"（失败 {len(failed)}）"
+        if failed_only:
+            text += f"（失败 {len(failed_only)}）"
+        if unfinished:
+            text += f"（未完成 {len(unfinished)}）"
         parts.append(text)
     if joined:
         parts.append(f"已参与 {joined} 个")
@@ -531,12 +540,12 @@ def _combo_account_available(account: str) -> bool:
 def combo_failed_units(
     details: list[dict], combo_subs: list[dict]
 ) -> list[tuple[str, str]]:
-    """从明细中取出仍失败的「子任务标签 × 账号」，按首次出现顺序去重。"""
+    """从明细中取出仍失败/未完成/被中断的「子任务标签 × 账号」，按首次出现顺序去重。"""
     label_set = {f"{s.get('type')} · {s.get('task')}" for s in combo_subs if s}
     units: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for d in details or []:
-        if str(d.get("status") or "") != "失败":
+        if str(d.get("status") or "") not in ("失败", "未完成", "中断"):
             continue
         label = str(d.get("chat") or "")
         account = str(d.get("account") or "")
@@ -553,7 +562,7 @@ def combo_failed_units(
 def combo_apply_retry_results(
     details: list[dict], updates: dict[tuple[str, str], tuple[str, str]]
 ) -> int:
-    """把重试结果写回原明细：只改仍为「失败」的匹配行，成功行不受影响。
+    """把重试结果写回原明细：只改仍为「失败/未完成/中断」的匹配行，成功行不受影响。
 
     重试结果附带频道级进度时，同步更新 ``chat_done`` / ``chat_total`` 与
     失败频道列表，下一轮重试据此只重跑仍失败的频道。
@@ -568,7 +577,7 @@ def combo_apply_retry_results(
             if (
                 str(row.get("chat") or "") == label
                 and str(row.get("account") or "") == account
-                and str(row.get("status") or "") == "失败"
+                and str(row.get("status") or "") in ("失败", "未完成", "中断")
             ):
                 row["status"] = status
                 row["note"] = note
@@ -584,11 +593,15 @@ def combo_apply_retry_results(
 
 
 def combo_refresh_record_status(record: dict) -> None:
-    """失败项全部重试成功后，把记录状态从「失败」校正为「已完成」。"""
-    if str(record.get("status") or "") != "失败":
+    """失败/中断项全部重试成功后，把记录状态校正为「已完成」。
+
+    手动停止的任务（记录状态「已停止」）里的「中断」子任务也能重试，
+    全部跑通后同样收尾为「已完成」。
+    """
+    if str(record.get("status") or "") not in ("失败", "已停止"):
         return
     details = record.get("details") or []
-    if any(str(d.get("status") or "") == "失败" for d in details):
+    if any(str(d.get("status") or "") in ("失败", "未完成", "中断") for d in details):
         return
     record["status"] = "已完成"
     result = str(record.get("result") or "").strip()
@@ -650,6 +663,17 @@ def combo_retry_unit_state(record_id: str, label: str, account: str) -> str:
         unit = job["units"].get((label, account))
         state = str((unit or {}).get("state") or "")
         return state if state in (COMBO_RETRY_QUEUED, COMBO_RETRY_RUNNING) else ""
+
+
+def _set_retry_unit_state(record_id: str, key: tuple[str, str], state: str) -> None:
+    """更新单个失败项的重试状态（排队重试中 ↔ 重试中），供进度矩阵实时展示。"""
+    with _retry_lock:
+        job = _retry_jobs.get(record_id)
+        if not job:
+            return
+        unit = job["units"].get(key)
+        if unit is not None:
+            unit["state"] = state
 
 
 def combo_retry_active_count(record_id: str) -> int:
@@ -772,6 +796,74 @@ def _merge_retry_updates(
         return False
 
 
+def combo_retry_history_sig(record: dict) -> tuple:
+    """重试历史指纹：轮数或某轮结果变化时，进度页据此重绘。"""
+    return tuple(
+        (
+            str(h.get("time") or ""),
+            int(h.get("total") or 0),
+            int(h.get("success") or 0),
+            int(h.get("failed") or 0),
+        )
+        for h in (record or {}).get("retry_history") or []
+        if isinstance(h, dict)
+    )
+
+
+_RETRY_HISTORY_LIMIT = 50
+
+
+def _append_retry_history(
+    record_id: str, total: int, success: int, failed: int
+) -> None:
+    """把本轮重试结果追加到任务记录的「重试历史」并持久化。
+
+    每轮（手动或自动）重试结束后记一条：时间、提交数、成功数、失败数，
+    重开进度页或服务重启后仍能看到历次重试各成功了多少个子任务。
+    """
+    entry = {
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "total": int(total),
+        "success": int(success),
+        "failed": int(failed),
+    }
+    try:
+        with _retry_lock:
+            from tg_signer.webui.task_history import (
+                load_task_history,
+                update_task_history,
+            )
+            from tg_signer.webui.task_panel import TaskRunnerBlock
+
+            items = load_task_history()
+            rec = next((r for r in items if str(r.get("id") or "") == record_id), None)
+            if rec is None:
+                return
+            history = rec.setdefault("retry_history", [])
+            if not isinstance(history, list):
+                history = rec["retry_history"] = []
+            history.append(dict(entry))
+            if len(history) > _RETRY_HISTORY_LIMIT:
+                del history[: len(history) - _RETRY_HISTORY_LIMIT]
+            update_task_history(rec)
+            frozen = [dict(e) for e in history if isinstance(e, dict)]
+            run = TaskRunnerBlock.runs.get(record_id)
+            if run is not None:
+                run.setdefault("record", {})["retry_history"] = [
+                    dict(e) for e in frozen
+                ]
+            store = load_combo_progress(state.workdir) or {}
+            snap = store.get(record_id)
+            if snap is not None:
+                snap_rec = dict(snap.get("record") or {})
+                snap_rec["retry_history"] = [dict(e) for e in frozen]
+                snap["record"] = snap_rec
+                snap["updated_at"] = time.time()
+                save_combo_progress(store, state.workdir)
+    except Exception:
+        logger.exception("写入失败项重试历史失败: %s", record_id)
+
+
 def _requeue_auto_retry(
     record_id: str,
     updates: dict[tuple[str, str], tuple[str, str]],
@@ -861,6 +953,7 @@ def _run_account_retry(
             "all": chats,
             "ok": [],
             "failed": [],
+            "unfinished": [],
             "done": base_done,
             "base_done": base_done,
             "total": max(total, len(chats)),
@@ -959,6 +1052,9 @@ def _run_account_retry(
                 current_key = items[pos][0] if pos < len(items) else None
                 pos += 1
                 reasons = []
+                # 只有真正轮到这一项执行时才切到「重试中」，其余保持「排队重试中」
+                if current_key is not None:
+                    _set_retry_unit_state(record_id, current_key, COMBO_RETRY_RUNNING)
             elif stripped.startswith(">>> 子任务结束"):
                 tail = stripped.rsplit("退出码", 1)[-1].strip()
                 code_ok = tail.isdigit() and int(tail) == 0
@@ -1009,19 +1105,30 @@ def _run_account_retry(
                             f"退出码 {tail}" if tail else "进程退出码非 0"
                         )
                         updates[key] = ("失败", f"重试失败：{reason}")
+                    # 单项结束立即回写并退出「重试中」，矩阵不必等整批收尾才更新
+                    _merge_retry_updates(record_id, {key: updates[key]})
                 current_key = None
             elif current_key is not None:
                 marker = parse_giveaway_chat_marker(stripped)
                 state = progress.get(current_key)
                 if marker and state is not None:
-                    ok, idx, total, chat_label = marker
+                    chat_status, idx, total, chat_label = marker
                     state["total"] = max(state["total"], total)
-                    if ok:
+                    unfinished = state.setdefault("unfinished", [])
+                    if chat_status == "完成":
                         if chat_label not in state["ok"]:
                             state["ok"].append(chat_label)
                         if chat_label in state["failed"]:
                             state["failed"].remove(chat_label)
+                        if chat_label in unfinished:
+                            unfinished.remove(chat_label)
                         state["done"] = state["base_done"] + len(state["ok"])
+                    elif chat_status == "未完成":
+                        # 网络中断没扫到：不算失败（重试仍会重跑该频道）
+                        if chat_label not in unfinished:
+                            unfinished.append(chat_label)
+                        if chat_label in state["failed"]:
+                            state["failed"].remove(chat_label)
                     elif chat_label not in state["failed"]:
                         state["failed"].append(chat_label)
                 reasons.append(line.strip())
@@ -1262,7 +1369,8 @@ def _retry_worker(record_id: str) -> None:
                     unit = job["units"].get(key)
                     if built is None or unit is None:
                         continue
-                    unit["state"] = COMBO_RETRY_RUNNING
+                    # 保持「排队重试中」：等子进程真正开始执行该项
+                    # （输出「>>> 子任务开始」）时再切成「重试中」
                     account = str(unit.get("account") or "")
                     groups.setdefault(account, []).append((key, built))
                     built_by_key[key] = built
@@ -1279,6 +1387,9 @@ def _retry_worker(record_id: str) -> None:
                 return
             ok = sum(1 for status, _ in updates.values() if status == "成功")
             bad = len(updates) - ok
+            # 本轮结果留痕：记录提交数与成功/失败数，供进度页「重试历史」展示
+            if merged:
+                _append_retry_history(record_id, len(updates), ok, bad)
             msg = f"失败项重试完成：成功 {ok}，失败 {bad}"
             if not merged:
                 msg += "（结果写回失败，请刷新页面后重试）"
@@ -1415,14 +1526,14 @@ def request_combo_retry(
         if not _combo_account_available(account):
             skipped.append(_retry_account_skip_reason(account))
             continue
-        # 抽奖子任务：按明细里记录的失败频道收窄重试范围
+        # 抽奖子任务：按明细里记录的失败频道收窄重试范围，已成功频道不再重跑
         failed_row = next(
             (
                 d
                 for d in details or []
                 if str(d.get("chat") or "") == label
                 and str(d.get("account") or "") == account
-                and str(d.get("status") or "") == "失败"
+                and str(d.get("status") or "") in ("失败", "未完成", "中断")
             ),
             None,
         )
@@ -1931,6 +2042,8 @@ class ComboTaskBlock:
     UNIT_STATUS_COLOR = {
         "成功": "positive",
         "失败": "negative",
+        # 网络中断导致没跑完：既不是成功也不是任务自身失败，用橙色区分
+        "未完成": "orange",
         "进行中": "info",
         "重试中": "info",
         "排队重试中": "warning",
@@ -1943,6 +2056,7 @@ class ComboTaskBlock:
     UNIT_STATUS_GLYPH = {
         "成功": "✓",
         "失败": "✕",
+        "未完成": "○",
         "中断": "‖",
         "排队中": "…",
     }
@@ -2132,6 +2246,7 @@ class ComboTaskBlock:
         """历史记录的状态；运行中任务以内存里的实时状态为准。
 
         失败项正在重试（或排队等待重试）时显示「重试中」，卡片不再显示「失败」；
+        手动停止的记录里「中断」单元重试时同样显示「重试中」；
         重试结束后由回写结果决定最终显示「已完成」还是「失败」。
         """
         rid = str(rec.get("id") or "")
@@ -2141,7 +2256,7 @@ class ComboTaskBlock:
             if run is not None
             else str(rec.get("status") or "未知")
         )
-        if status == "失败" and combo_retry_active_count(rid) > 0:
+        if status in ("失败", "已停止") and combo_retry_active_count(rid) > 0:
             return "重试中"
         return status
 
@@ -2273,7 +2388,7 @@ class ComboTaskBlock:
                         with ui.row().classes(
                             "w-full items-center gap-1 flex-wrap mt-1"
                         ):
-                            for key in ("成功", "失败", "中断"):
+                            for key in ("成功", "失败", "未完成", "中断"):
                                 cnt = counts.get(key, 0)
                                 if cnt:
                                     color = self.UNIT_STATUS_COLOR.get(key, "grey-6")
@@ -2360,20 +2475,21 @@ class ComboTaskBlock:
         expected = len(statuses)
         ok = statuses.count("成功")
         bad = statuses.count("失败")
+        unfinished = statuses.count("未完成")
         interrupted = statuses.count("中断")
         if statuses.count("进行中"):
             return "进行中"
-        if expected and ok + bad >= expected:
-            return "失败" if bad else "成功"
-        if expected and interrupted and ok + bad + interrupted >= expected:
+        if expected and ok + bad + unfinished >= expected:
+            return "失败" if bad else ("未完成" if unfinished else "成功")
+        if expected and interrupted and ok + bad + unfinished + interrupted >= expected:
             return "中断"
         # 任务已结束/已停止：未执行到的账号不会再继续，整体视为中断
         final = str((run.get("record") or {}).get("status") or "") != "运行中"
         if final and interrupted:
             return "中断"
-        if final and (ok or bad):
-            return "失败" if bad else "成功"
-        if ok or bad or interrupted:
+        if final and (ok or bad or unfinished):
+            return "失败" if bad else ("未完成" if unfinished else "成功")
+        if ok or bad or unfinished or interrupted:
             return "进行中"
         if expected and statuses.count("排队中") == expected:
             return "排队中"
@@ -2431,12 +2547,12 @@ class ComboTaskBlock:
                 for lb in labels:
                     _add(acc, lb)
         counts = dict.fromkeys(
-            ("成功", "失败", "中断", "进行中", "排队中", "未开始"), 0
+            ("成功", "失败", "未完成", "中断", "进行中", "排队中", "未开始"), 0
         )
         for acc, label in pairs:
             status = self._acc_sub_status(run, acc, label)
             counts[status] = counts.get(status, 0) + 1
-        done = counts["成功"] + counts["失败"] + counts["中断"]
+        done = counts["成功"] + counts["失败"] + counts["未完成"] + counts["中断"]
         return {"total": len(pairs), "done": done, "counts": counts}
 
     @staticmethod
@@ -2519,7 +2635,9 @@ class ComboTaskBlock:
             )
             statuses = [per.get(lb, queued_state) for lb in planned]
             finished = [
-                i for i, st in enumerate(statuses) if st in ("成功", "失败", "中断")
+                i
+                for i, st in enumerate(statuses)
+                if st in ("成功", "失败", "未完成", "中断")
             ]
             done = len(finished)
             total = len(planned)
@@ -2531,12 +2649,20 @@ class ComboTaskBlock:
             else:
                 interrupted = sum(1 for st in statuses if st == "中断")
                 failed = sum(1 for st in statuses if st == "失败")
+                unfinished = sum(1 for st in statuses if st == "未完成")
                 if interrupted:
                     status = "中断"
                     text = f"已停止（{interrupted} 个子任务被中断）"
                 elif total and done >= total:
-                    status = "失败" if failed else "成功"
-                    text = "已完成" + (f"（{failed} 个子任务失败）" if failed else "")
+                    if failed:
+                        status = "失败"
+                        text = f"已完成（{failed} 个子任务失败）"
+                    elif unfinished:
+                        status = "未完成"
+                        text = f"已完成（{unfinished} 个子任务网络未完成）"
+                    else:
+                        status = "成功"
+                        text = "已完成"
                 elif finished:
                     # 上一步已结束、下一步还没开始：账号仍在运行中
                     status = "进行中"
@@ -2631,12 +2757,31 @@ class ComboTaskBlock:
                 if "抽奖" in str(d.get("chat") or "")
             )
             chat_failed_n = sum(
-                len(d.get("failed_chats") or [])
+                len(
+                    [
+                        c
+                        for c in (d.get("failed_chats") or [])
+                        if c not in (d.get("unfinished_chats") or [])
+                    ]
+                )
+                for d in run.get("details") or []
+                if "抽奖" in str(d.get("chat") or "")
+            )
+            chat_unfinished_n = sum(
+                len(d.get("unfinished_chats") or [])
                 for d in run.get("details") or []
                 if "抽奖" in str(d.get("chat") or "")
             )
             with ui.row().classes("w-full items-center gap-1 flex-wrap mt-1"):
-                for key in ("进行中", "成功", "失败", "中断", "排队中", "未开始"):
+                for key in (
+                    "进行中",
+                    "成功",
+                    "失败",
+                    "未完成",
+                    "中断",
+                    "排队中",
+                    "未开始",
+                ):
                     if counts.get(key):
                         ui.badge(f"{key} {counts[key]}").props(
                             f"color={self.UNIT_STATUS_COLOR.get(key, 'grey-6')} outline"
@@ -2649,6 +2794,8 @@ class ComboTaskBlock:
                     text = f"频道 {chat_done_n}/{chat_total_n}"
                     if chat_failed_n:
                         text += f"（失败 {chat_failed_n}）"
+                    if chat_unfinished_n:
+                        text += f"（未完成 {chat_unfinished_n}）"
                     ui.badge(text).props("color=teal outline")
             # 失败项重试：只重跑仍失败的「子任务 × 账号」，不重跑已成功项
             record_id = str(rec.get("id") or "")
@@ -2674,6 +2821,22 @@ class ComboTaskBlock:
                         ).props("flat dense color=primary")
                         # 点击回调执行时 holder 已就绪，用于立即禁用按钮
                         holder["btn"] = retry_all_btn
+            # 重试历史：每轮重试结束记一条，重开页面/服务重启后仍可查看
+            history = [
+                h for h in (rec.get("retry_history") or []) if isinstance(h, dict)
+            ]
+            if history:
+                with ui.column().classes("w-full gap-0 mt-1"):
+                    ui.label("重试历史").classes("text-xs font-semibold text-gray-700")
+                    for i, h in enumerate(history, 1):
+                        ok_n = int(h.get("success") or 0)
+                        bad_n = int(h.get("failed") or 0)
+                        total_n = int(h.get("total") or (ok_n + bad_n))
+                        when = str(h.get("time") or "")
+                        ui.label(
+                            f"第 {i} 次 · {when[5:16] if len(when) >= 16 else when}"
+                            f" · 提交 {total_n} 项，成功 {ok_n}，失败 {bad_n}"
+                        ).classes("text-[11px] text-gray-500")
             # 子任务卡片：按类型展示绑定任务的参数与各账号执行状态
             ui.label(f"子任务（{len(combo_subs)} 个）").classes(
                 "text-sm font-semibold text-gray-800 mt-2"
@@ -2693,7 +2856,7 @@ class ComboTaskBlock:
             for d in run["details"]
             if d.get("chat") == label and str(d.get("account") or "") == acc
         ]
-        for st in ("进行中", "中断", "失败", "成功"):
+        for st in ("进行中", "中断", "失败", "未完成", "成功"):
             if any(d.get("status") == st for d in rows):
                 return st
         if acc in (run.get("waiting") or []) or acc in (run.get("pending") or []):
@@ -2782,7 +2945,9 @@ class ComboTaskBlock:
                         for acc in accounts
                         if acc in members
                     ]
-                    done = sum(1 for st in statuses if st in ("成功", "失败", "中断"))
+                    done = sum(
+                        1 for st in statuses if st in ("成功", "失败", "未完成", "中断")
+                    )
                     head = ui.element("div").classes("tgs-prog-mx-col")
                     with head:
                         ui.label(f"#{idx}").classes("tgs-prog-mx-col-no")
@@ -2803,7 +2968,7 @@ class ComboTaskBlock:
                             row_states.append("")
                             continue
                         unit = self._acc_sub_status(run, acc, label)
-                        if unit == "失败" and record_id:
+                        if unit in ("失败", "未完成") and record_id:
                             unit = combo_retry_unit_state(record_id, label, acc) or unit
                         row_states.append(unit)
                     retry_n = sum(
@@ -2931,14 +3096,16 @@ class ComboTaskBlock:
                         ),
                         "",
                     )
+                    # 失败/未完成/被中断的单元都能单独重试
+                    retryable = acc_status in ("失败", "未完成", "中断")
                     row_class = "w-full items-center gap-1 tgs-prog-acc-row"
-                    if acc_status == "失败":
+                    if retryable:
                         row_class += " flex-wrap"
                     # 该失败项正在重试时，徽章同步显示「重试中/排队重试中」，
                     # 不再只把按钮改成禁用态，避免看起来仍是「失败」
                     retry_state = (
                         combo_retry_unit_state(record_id, label, acc)
-                        if acc_status == "失败" and record_id
+                        if retryable and record_id
                         else ""
                     )
                     shown_status = retry_state or acc_status
@@ -2949,7 +3116,7 @@ class ComboTaskBlock:
                         if note:
                             ui.label(note).classes("text-xs font-medium text-gray-500")
                         ui.space()
-                        if acc_status == "失败" and record_id:
+                        if retryable and record_id:
                             if retry_state:
                                 ui.button(retry_state).props(
                                     "flat dense color=info disable"
@@ -3187,6 +3354,10 @@ class ComboTaskBlock:
             "start_time": str(rec.get("start_time") or ""),
             "duration": str(rec.get("duration") or ""),
             "result": str(rec.get("result") or ""),
+            # 重试历史随快照保留：任务结束/重开进度的页面仍能看到历次重试结果
+            "retry_history": [
+                dict(e) for e in rec.get("retry_history") or [] if isinstance(e, dict)
+            ],
         }
 
     def _combo_log_lines(
@@ -4467,6 +4638,7 @@ def _build_progress_page(record_id: str) -> None:
                     for p in run.get("procs") or []
                 ),
                 combo_retry_signature(record_id),
+                combo_retry_history_sig(run.get("record") or {}),
             )
         fresh = next(
             (
@@ -4493,6 +4665,7 @@ def _build_progress_page(record_id: str) -> None:
                 for d in (fresh or {}).get("details") or []
             ),
             combo_retry_signature(record_id),
+            combo_retry_history_sig(fresh or record),
         )
 
     def update_elapsed() -> None:

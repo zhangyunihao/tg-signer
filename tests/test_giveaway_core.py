@@ -6118,15 +6118,19 @@ def test_net_timeout_pause_does_not_fail_task_immediately(tmp_path):
     assert engine._is_net_paused("acc") is False
 
 
-def test_net_recovery_gives_up_after_max_waits(tmp_path):
-    """多次等待仍恢复不了才判定本轮扫描未完成，组合任务据此判子任务失败。"""
+def test_net_recovery_gives_up_after_wait_budget(tmp_path):
+    """累计等待超过预算仍未恢复才判定本轮扫描未完成，之前一直等待继续。"""
     import asyncio
 
     import tg_signer.giveaway_core as gc
 
     engine, _state = _engine(tmp_path)
     engine.net_resume_wait_seconds = 0
-    engine.net_resume_max_waits = 1
+    engine.net_resume_total_seconds = 2
+
+    for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
+        engine._note_net_call_result("acc", False)
+    assert asyncio.run(engine._await_net_recovery("acc")) is True
 
     for _ in range(gc.NET_TIMEOUT_PAUSE_STREAK):
         engine._note_net_call_result("acc", False)
@@ -6161,15 +6165,15 @@ def test_scan_chat_history_network_failure_only_logs(tmp_path):
     assert any("扫描 chat 失败" in line for line in logs)
 
 
-def test_scan_one_marks_unscanned_chats_failed_on_network_abort(tmp_path):
-    """网络中断放弃扫描时，剩余未扫对象补打失败标记，供组合任务只重试这些对象。"""
+def test_scan_one_marks_unscanned_chats_unfinished_on_network_abort(tmp_path):
+    """网络中断放弃扫描时，剩余未扫对象标为未完成：不算失败，但补跑仍会重跑它们。"""
     import asyncio
 
     import tg_signer.giveaway_core as gc
 
     engine, _state = _engine(tmp_path)
     engine.net_resume_wait_seconds = 0
-    engine.net_resume_max_waits = 0
+    engine.net_resume_total_seconds = 0
     logs: list = []
     engine.log = logs.append
     engine.chats = ["@a", "@b"]
@@ -6182,9 +6186,12 @@ def test_scan_one_marks_unscanned_chats_failed_on_network_abort(tmp_path):
     asyncio.run(engine._scan_one("acc", FakeClient(), done, 2))
 
     assert done["n"] == 0
-    assert engine.chat_failures == {"acc": ["@a", "@b"]}
-    assert any("[频道失败] [1/2] @a" in line for line in logs)
-    assert any("[频道失败] [2/2] @b" in line for line in logs)
+    # 未扫到 ≠ 扫描失败：不写失败列表，单独记入未完成
+    assert engine.chat_failures == {}
+    assert engine.chat_unfinished == {"acc": ["@a", "@b"]}
+    assert any("[频道未完成] [1/2] @a" in line for line in logs)
+    assert any("[频道未完成] [2/2] @b" in line for line in logs)
+    assert not any("[频道失败]" in line for line in logs)
 
 
 def test_scan_one_connection_unavailable_marks_net_interrupt(tmp_path):

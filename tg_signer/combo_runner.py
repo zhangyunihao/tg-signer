@@ -27,7 +27,8 @@ spec 可带可选的 ``start_at``（``YYYY-MM-DD HH:MM:SS``）：进程先等待
 （每条最多补跑 ``NETWORK_SUB_MAX_RETRIES`` 次，防止网络抖动下无限重跑）；
 等待恢复失败则当前子任务按实际退出码补打结束行、剩余子任务标记为跳过
 （补打开始/结束行、退出码 4）并整体退出码 3。探测到网络正常时判定为
-子任务自身失败，照常继续下一条。
+子任务自身失败，照常继续下一条。退出码 4（网络未完成）不探测网络，
+一律按网络故障退避补跑未完成部分。
 
 补跑期间只输出普通日志行，不重复打「>>> 子任务开始/结束」标记行——
 WebUI 明细进度与失败项重试都按标记行做下标映射，重复标记会打乱映射。
@@ -358,18 +359,28 @@ def main() -> None:
         code = _run_sub(current, pos, capture=lines)
         # 任意失败（含 124 超时强杀）立即探测网络：不通视为网络故障，
         # 退避等待恢复后补跑该子任务；网络正常则判定为子任务自身失败。
+        # 退出码 4 是子任务自己判定的「网络未完成」，不再探测（链路可能在
+        # 收尾时短暂恢复，探测会把它误判成任务自身失败、不给补跑机会）。
         # 补跑只输出普通日志行、不重复打开始/结束标记行，保证 WebUI 明细
         # 进度与失败项重试的下标映射不被打乱
         net_retries = 0
         while code != 0:
-            ok, detail = _check_telegram_network()
-            if ok:
+            if code == NET_UNFINISHED_EXIT_CODE:
                 print(
-                    f">>> 网络正常（{detail}），判定为子任务自身失败（退出码 {code}）",
+                    f">>> 子任务 {pos} 网络未完成（退出码 {code}），"
+                    "按网络故障处理，等待恢复后补跑未完成部分",
                     flush=True,
                 )
-                break
-            print(f">>> 子任务 {pos} 失败且网络不可用（{detail}）", flush=True)
+            else:
+                ok, detail = _check_telegram_network()
+                if ok:
+                    print(
+                        f">>> 网络正常（{detail}），判定为子任务自身失败"
+                        f"（退出码 {code}）",
+                        flush=True,
+                    )
+                    break
+                print(f">>> 子任务 {pos} 失败且网络不可用（{detail}）", flush=True)
             if net_retries >= NETWORK_SUB_MAX_RETRIES:
                 print(
                     f">>> 已补跑 {net_retries} 次仍失败，放弃补跑该子任务",

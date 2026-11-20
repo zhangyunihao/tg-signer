@@ -17,6 +17,7 @@ from typing import Dict, Optional
 
 from nicegui import ui
 
+from tg_signer import NET_UNFINISHED_EXIT_CODE
 from tg_signer.webui import task_service
 from tg_signer.webui.activity import (
     create_poll_task,
@@ -1481,12 +1482,17 @@ class TaskRunnerBlock:
                     row["chat_total"] = total_chats
                     row["chat_done"] = 0
                     row["failed_chats"] = []
+                    row["unfinished_chats"] = []
                     row["note"] = giveaway_progress_text(row)
                 q.put(prefix + line.rstrip("\r\n"))
                 continue
             if combo and stripped.startswith(">>> 子任务结束"):
                 tail = stripped.rsplit("退出码", 1)[-1].strip()
-                rc_ok = tail.isdigit() and int(tail) == 0
+                rc = int(tail) if tail.isdigit() else -1
+                rc_ok = rc == 0
+                # 退出码 4＝网络中断没跑完：既不是成功也不是任务自身失败，
+                # 展示为「未完成」，避免网络抖动把整批单元染成失败
+                rc_unfinished = rc == NET_UNFINISHED_EXIT_CODE
                 pos = stats["current_pos"]
                 if (
                     pos is not None
@@ -1494,13 +1500,19 @@ class TaskRunnerBlock:
                     and detail_rows[pos]["status"] == "进行中"
                 ):
                     row = detail_rows[pos]
-                    row["status"] = "成功" if rc_ok else "失败"
+                    if rc_ok:
+                        row["status"] = "成功"
+                    elif rc_unfinished:
+                        row["status"] = "未完成"
+                    else:
+                        row["status"] = "失败"
                     if row.get("chat_total"):
-                        # 成功时全部频道完成；失败时把未完成频道写入明细，
-                        # 失败重试只重跑这些频道
+                        # 成功时全部频道完成；失败时把没扫完的频道都写进失败清单，
+                        # 失败重试按它收窄范围；网络原因没扫到的单独记为未完成
                         if rc_ok:
                             row["chat_done"] = int(row.get("chat_total") or 0)
                             row["failed_chats"] = []
+                            row["unfinished_chats"] = []
                         else:
                             all_chats = (
                                 sub_chats_by_label.get(str(row.get("chat") or "")) or []
@@ -1510,13 +1522,24 @@ class TaskRunnerBlock:
                                 row["failed_chats"] = [
                                     c for c in all_chats if c not in ok_chats
                                 ]
+                            if rc_unfinished and all_chats:
+                                # 网络中断没跑到的频道全部按未完成展示
+                                row["unfinished_chats"] = [
+                                    c for c in all_chats if c not in ok_chats
+                                ]
+                            else:
+                                row["unfinished_chats"] = [
+                                    c
+                                    for c in (row.get("unfinished_chats") or [])
+                                    if c not in ok_chats
+                                ]
                             row["chat_done"] = len(ok_chats)
                         row["note"] = giveaway_progress_text(
                             row,
                             stats.get("sub_joined", 0),
                             stats.get("sub_rounds", 0),
                         )
-                if not rc_ok:
+                if not rc_ok and not rc_unfinished:
                     stats["failed"] += 1
                 q.put(prefix + line.rstrip("\r\n"))
                 continue
@@ -1623,16 +1646,26 @@ class TaskRunnerBlock:
                     )
                     marker = parse_giveaway_chat_marker(stripped)
                     if marker and row is not None:
-                        ok, idx, total, chat_label = marker
+                        chat_status, idx, total, chat_label = marker
                         row["chat_total"] = total
                         failed = row.setdefault("failed_chats", [])
-                        if ok:
+                        unfinished = row.setdefault("unfinished_chats", [])
+                        if chat_status == "完成":
                             ok_list = stats.setdefault("chat_ok", [])
                             if chat_label not in ok_list:
                                 ok_list.append(chat_label)
                             if chat_label in failed:
                                 failed.remove(chat_label)
+                            if chat_label in unfinished:
+                                unfinished.remove(chat_label)
                             row["chat_done"] = len(ok_list)
+                        elif chat_status == "未完成":
+                            # 网络中断没扫到：单独记录，不算失败（失败列表只
+                            # 保留真正扫描失败的频道，失败计数不被网络抖动灌水）
+                            if chat_label not in unfinished:
+                                unfinished.append(chat_label)
+                            if chat_label in failed:
+                                failed.remove(chat_label)
                         elif chat_label not in failed:
                             failed.append(chat_label)
                         _set_note(
@@ -2155,7 +2188,7 @@ class TaskRunnerBlock:
         by_account: dict[str, list[dict]] = {}
         missing = 0
         for d in details:
-            if d.get("status") != "失败":
+            if d.get("status") not in ("失败", "未完成"):
                 continue
             account = str(d.get("account") or "")
             token = self._detail_chat_token(d)
@@ -2207,7 +2240,7 @@ class TaskRunnerBlock:
         task_name = str((record or {}).get("task_name") or row.get("task") or "")
         # 只有签到类（非组合）明细是「账号 × 频道」，支持勾选失败频道重跑
         can_rerun = "签到" in task_type and "组合" not in task_type and bool(task_name)
-        counts = {"成功": 0, "失败": 0, "进行中": 0, "中断": 0}
+        counts = {"成功": 0, "失败": 0, "未完成": 0, "进行中": 0, "中断": 0}
         for d in details:
             counts[d.get("status", "中断")] = counts.get(d.get("status", "中断"), 0) + 1
         accounts = sorted({d.get("account", "") for d in details if d.get("account")})
@@ -2236,7 +2269,8 @@ class TaskRunnerBlock:
             )
             ui.label(
                 f"共 {len(details)} 个子任务 | 成功 {counts['成功']} · 失败 {counts['失败']}"
-                f" · 进行中 {counts['进行中']} · 中断 {counts['中断']}"
+                f" · 未完成 {counts['未完成']} · 进行中 {counts['进行中']}"
+                f" · 中断 {counts['中断']}"
             ).classes("text-sm text-gray-600")
             if can_rerun:
                 ui.label("仅重试失败频道；不在群可先重新加入。").classes(
@@ -2259,7 +2293,7 @@ class TaskRunnerBlock:
                         ).props("flat dense size=sm color=grey-8")
             with ui.row().classes("w-full gap-2 items-center"):
                 status_sel = ui.select(
-                    ["失败", "成功", "进行中", "中断", "全部"],
+                    ["失败", "未完成", "成功", "进行中", "中断", "全部"],
                     value="失败",
                     label="状态筛选",
                     on_change=lambda: render(),
@@ -2417,10 +2451,11 @@ class TaskRunnerBlock:
                         color = {
                             "成功": "text-green-700",
                             "失败": "text-red-700",
+                            "未完成": "text-orange-700",
                             "进行中": "text-blue-700",
                         }.get(status, "text-gray-500")
                         with ui.row().classes("w-full items-start gap-1 no-wrap"):
-                            if can_rerun and status == "失败":
+                            if can_rerun and status in ("失败", "未完成"):
                                 ui.checkbox(
                                     value=i in selected,
                                     on_change=lambda e, idx=i: toggle(

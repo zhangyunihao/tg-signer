@@ -301,8 +301,8 @@ def _net_fail_spec(count: int) -> str:
 
 
 def test_combo_runner_failed_sub_healthy_network_no_backoff(monkeypatch):
-    """子任务失败但网络探测正常：不算网络故障，不等待不补跑，直接下一条。"""
-    codes = iter([4, 0])
+    """子任务自身失败（非网络退出码）且网络探测正常：不等待不补跑，直接下一条。"""
+    codes = iter([5, 0])
     runs, waits = [], []
     monkeypatch.setattr(
         combo_runner,
@@ -322,6 +322,35 @@ def test_combo_runner_failed_sub_healthy_network_no_backoff(monkeypatch):
     assert exc.value.code == 1
     assert runs == ["sub1", "sub2"]
     assert waits == []
+
+
+def test_combo_runner_exit4_always_retries_even_if_probe_ok(monkeypatch, capsys):
+    """退出码 4 是子任务自判的网络未完成：探测刚好恢复也要补跑，不能判成自身失败。"""
+    codes = iter([4, 0])
+    runs, waits = [], []
+    monkeypatch.setattr(
+        combo_runner,
+        "_run_with_timeout",
+        lambda cmd, timeout=None, capture=None: runs.append(cmd[-1]) or next(codes),
+    )
+    monkeypatch.setattr(combo_runner, "_check_telegram_network", lambda: (True, "直连"))
+    monkeypatch.setattr(
+        combo_runner,
+        "_wait_for_network",
+        lambda interval, retries: waits.append((interval, retries)) or True,
+    )
+    monkeypatch.setattr(combo_runner.sys, "argv", ["combo_runner", _net_fail_spec(1)])
+    with pytest.raises(SystemExit) as exc:
+        combo_runner.main()
+    assert exc.value.code == 0
+    assert runs == ["sub1", "sub1"]
+    assert waits == [
+        (
+            combo_runner.NETWORK_BACKOFF_INTERVAL,
+            combo_runner.NETWORK_BACKOFF_MAX_RETRIES,
+        )
+    ]
+    assert "网络未完成（退出码 4）" in capsys.readouterr().out
 
 
 def test_combo_runner_net_fail_waits_then_reruns_failed_sub(monkeypatch, capsys):
