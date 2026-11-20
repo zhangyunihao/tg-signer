@@ -356,6 +356,8 @@ class _SharedRunner:
 # 排队与重试中状态；服务重启后注册表丢失，但快照中的失败项仍可再次重试。
 COMBO_RETRY_QUEUED = "排队重试中"
 COMBO_RETRY_RUNNING = "重试中"
+# 可重试的单元状态：手动停止留下的「中断」与失败/未完成同等对待
+RETRYABLE_UNIT_STATES = ("失败", "未完成", "中断")
 # 组合任务「失败自动重试次数」：任务因失败结束后，自动重试失败的
 # 「子任务 × 账号」；0=不自动重试，默认 1 次。按模板配置并随运行记录保存。
 COMBO_AUTO_RETRY_DEFAULT = 1
@@ -663,6 +665,19 @@ def combo_retry_unit_state(record_id: str, label: str, account: str) -> str:
         unit = job["units"].get((label, account))
         state = str((unit or {}).get("state") or "")
         return state if state in (COMBO_RETRY_QUEUED, COMBO_RETRY_RUNNING) else ""
+
+
+def combo_retry_unit_display(
+    record_id: str, label: str, account: str, status: str
+) -> str:
+    """单元展示状态：失败/未完成/中断项在重试队列里时返回「重试中/排队重试中」。
+
+    进度矩阵、子任务卡片与账号行共用同一套判断，避免手动停止产生的
+    「中断」单元重试时仍显示成中断（看不到重试进度）。
+    """
+    if record_id and status in RETRYABLE_UNIT_STATES:
+        return combo_retry_unit_state(record_id, label, account) or status
+    return status
 
 
 def _set_retry_unit_state(record_id: str, key: tuple[str, str], state: str) -> None:
@@ -2256,7 +2271,7 @@ class ComboTaskBlock:
             if run is not None
             else str(rec.get("status") or "未知")
         )
-        if status in ("失败", "已停止") and combo_retry_active_count(rid) > 0:
+        if status != "运行中" and combo_retry_active_count(rid) > 0:
             return "重试中"
         return status
 
@@ -2709,7 +2724,9 @@ class ComboTaskBlock:
                 if live:
                     ui.badge("运行中").props("color=info")
                 else:
-                    status = str(rec.get("status") or "未知")
+                    # 手动停止的记录重试时，卡片头部同样显示「重试中」，
+                    # 不再一直停在「已停止」
+                    status = self._record_status(rec)
                     ui.badge(status).props(
                         f"color={self.STATUS_COLOR.get(status, 'grey-6')} outline"
                     )
@@ -2961,15 +2978,15 @@ class ComboTaskBlock:
                     status = str(entry.get("status") or "未开始")
                     total = int(entry.get("total") or 0)
                     done = int(entry.get("done") or 0)
-                    # 行内单元：失败项若在重试队列里，按「重试中/排队重试中」展示
+                    # 行内单元：失败/未完成/中断项若在重试队列里，按「重试中/排队重试中」展示
                     row_states: list[str] = []
                     for idx, label in enumerate(labels):
                         if acc not in expected[idx]:
                             row_states.append("")
                             continue
-                        unit = self._acc_sub_status(run, acc, label)
-                        if unit in ("失败", "未完成") and record_id:
-                            unit = combo_retry_unit_state(record_id, label, acc) or unit
+                        unit = combo_retry_unit_display(
+                            record_id, label, acc, self._acc_sub_status(run, acc, label)
+                        )
                         row_states.append(unit)
                     retry_n = sum(
                         1
@@ -3042,7 +3059,17 @@ class ComboTaskBlock:
     def _render_subtask_card(self, run: dict, sub: dict, idx: int) -> None:
         """子任务卡片：沿用其类型任务的展示字段，并附加各账号执行状态。"""
         label = f"{sub.get('type')} · {sub.get('task')}"
+        record_id = str((run.get("record") or {}).get("id") or "")
+        accounts = self._sub_expected_accounts(run, label)
         status = self._sub_run_status(sub, run)
+        # 手动停止产生的「中断」单元重试时，子任务整体状态也要显示重试中，
+        # 不能因为明细里还是「中断」就一直停在中断
+        if status != "进行中" and record_id and accounts:
+            states = [combo_retry_unit_state(record_id, label, acc) for acc in accounts]
+            if COMBO_RETRY_RUNNING in states:
+                status = COMBO_RETRY_RUNNING
+            elif COMBO_RETRY_QUEUED in states:
+                status = COMBO_RETRY_QUEUED
         color = self.UNIT_STATUS_COLOR.get(status, "grey-6")
         with ui.card().classes("w-full border gap-1 tgs-combo-sub-card"):
             with ui.row().classes("w-full items-center gap-2 tgs-prog-sub-row"):
@@ -3077,11 +3104,9 @@ class ComboTaskBlock:
                     )
                     if full != short:
                         value.tooltip(f"{lbl}（全部）：\n{full}")
-            accounts = self._sub_expected_accounts(run, label)
             if not accounts:
                 ui.label("未绑定账号").classes("text-xs text-gray-400")
                 return
-            record_id = str((run.get("record") or {}).get("id") or "")
             combo_subs = run.get("combo_subs") or []
             with ui.column().classes("w-full gap-0 mt-1"):
                 for acc in accounts:
@@ -3097,7 +3122,7 @@ class ComboTaskBlock:
                         "",
                     )
                     # 失败/未完成/被中断的单元都能单独重试
-                    retryable = acc_status in ("失败", "未完成", "中断")
+                    retryable = acc_status in RETRYABLE_UNIT_STATES
                     row_class = "w-full items-center gap-1 tgs-prog-acc-row"
                     if retryable:
                         row_class += " flex-wrap"

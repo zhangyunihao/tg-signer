@@ -388,8 +388,66 @@ def test_card_status_shows_retrying_instead_of_failed(tmp_path):
     assert view._hist_signature([rec]) != before
 
     # 重试全部成功后记录被校正为已完成，卡片状态随记录走
+    with combo._retry_lock:
+        combo._retry_jobs.pop("rid-2", None)
     rec["status"] = "已完成"
     assert view._record_status(rec) == "已完成"
+
+
+def test_card_status_shows_retrying_for_stopped_record(tmp_path):
+    """手动停止（已停止）的记录重试时，卡片状态也要显示「重试中」。"""
+
+    class _Runner:
+        runs: dict = {}
+
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    view.runner = _Runner()
+    rid = "rid-stopped"
+    rec = {"id": rid, "status": "已停止"}
+    assert view._record_status(rec) == "已停止"
+    before = view._hist_signature([rec])
+
+    with combo._retry_lock:
+        combo._retry_jobs[rid] = {
+            "units": {
+                (LABEL_A, "alice"): {
+                    "state": combo.COMBO_RETRY_QUEUED,
+                    "account": "alice",
+                }
+            },
+            "pending": [],
+            "spawned": {},
+            "thread": None,
+            "client": None,
+        }
+    assert view._record_status(rec) == "重试中"
+    assert view._hist_signature([rec]) != before
+
+    # 原任务仍在运行时保持「运行中」，不被排队中的重试覆盖
+    rec["status"] = "运行中"
+    assert view._record_status(rec) == "运行中"
+
+
+def test_retry_unit_display_covers_interrupted_units():
+    """手动停止留下的「中断」单元重试时展示重试状态，其余状态原样返回。"""
+    rid = "rid-interrupted"
+    with combo._retry_lock:
+        combo._retry_jobs[rid] = {
+            "units": {
+                (LABEL_A, "alice"): {
+                    "state": combo.COMBO_RETRY_RUNNING,
+                    "account": "alice",
+                }
+            },
+            "pending": [],
+            "spawned": {},
+            "thread": None,
+            "client": None,
+        }
+    assert combo.combo_retry_unit_display(rid, LABEL_A, "alice", "中断") == "重试中"
+    assert combo.combo_retry_unit_display(rid, LABEL_A, "bob", "中断") == "中断"
+    assert combo.combo_retry_unit_display(rid, LABEL_A, "alice", "成功") == "成功"
+    assert combo.combo_retry_unit_display("", LABEL_A, "alice", "中断") == "中断"
 
 
 # ---- 子任务粒度标色 ----
