@@ -906,7 +906,7 @@ class GiveawayEngine:
         self.scan_limit: Optional[int] = None
         # 频道/群组每轮每频道的扫描上限（全局设置，默认 DEFAULT_SCAN_CAP）
         self.scan_cap: int = DEFAULT_SCAN_CAP
-        # 连续多少条已开奖帖后停止扫描该频道（任务配置快照，默认 5）
+        # 连续多少条已开奖帖后停止扫描该频道（全局设置，启动时传入，默认 5）
         self.expired_stop_streak: int = EXPIRED_STOP_STREAK
         self.keywords: Tuple[str, ...] = DEFAULT_KEYWORDS
         self.max_joins: Optional[int] = None

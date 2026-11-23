@@ -187,6 +187,7 @@ async def run_giveaway(spec: dict) -> int:
         return 2
     from tg_signer.webui.data import chat_username_map, load_two_way_accounts
     from tg_signer.webui.giveaway import (
+        load_giveaway_expired_stop_streak,
         load_giveaway_global_qps,
         load_giveaway_max_concurrent,
         load_giveaway_scan_cap,
@@ -216,6 +217,7 @@ async def run_giveaway(spec: dict) -> int:
         win_extra_bots = load_win_extra_bots(workdir)
         post_skip_keywords = load_post_skip_keywords(workdir)
         scan_cap = load_giveaway_scan_cap(workdir)
+        expired_stop_streak = load_giveaway_expired_stop_streak(workdir)
         global_qps = load_giveaway_global_qps(workdir)
         max_concurrent = load_giveaway_max_concurrent(workdir)
         two_way_accounts = sorted(load_two_way_accounts(workdir))
@@ -238,6 +240,9 @@ async def run_giveaway(spec: dict) -> int:
     kwargs["post_skip_keywords"] = post_skip_keywords
     # 频道/群组单轮扫描上限：全局设置，关键词未命中时也按此条数截断
     kwargs["scan_cap"] = scan_cap
+    # 连续已开奖止损条数：全局设置实时读取，覆盖任务创建/组合启动时的旧快照，
+    # 避免「改了设置但老任务仍按 5 条停止」
+    kwargs["expired_stop_streak"] = expired_stop_streak
     # 全局调用节奏：右上角「设置」配置，覆盖任务级旧配置（跨账号共享）
     kwargs["global_qps"] = global_qps
     kwargs["max_concurrent_accounts"] = max_concurrent

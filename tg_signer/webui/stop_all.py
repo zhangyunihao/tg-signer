@@ -15,11 +15,14 @@ from typing import Dict, Set
 async def stop_all_tasks(workdir) -> Dict[str, int]:
     """停止当前工作目录下所有运行中的任务，返回各类型实际停止的数量。"""
     from tg_signer.webui.auto_leave import stop_all_leave_tasks
+    from tg_signer.webui.channel_stats import stop_all_stats_tasks
     from tg_signer.webui.giveaway import stop_all_giveaway_tasks
     from tg_signer.webui.random_chat import stop_all_random_chat_tasks
     from tg_signer.webui.task_panel import stop_all_runs
 
     counts: Dict[str, int] = {}
+    # 频道统计是页面内的异步任务，取消后子任务自行断开连接、释放账号租约
+    counts["频道统计"] = stop_all_stats_tasks(workdir)
     # 子进程类任务需要等进程真正退出（每个最长 5 秒），放线程里避免阻塞界面
     counts["签到/组合"] = await asyncio.to_thread(stop_all_runs)
     counts["自动抽奖"] = await asyncio.to_thread(stop_all_giveaway_tasks, workdir)
@@ -36,7 +39,7 @@ def running_tabs(workdir) -> Set[str]:
     运行态不依赖面板是否构建、是否停留在该 tab，服务重启后残留的记录也只
     按真实运行情况统计。
     """
-    from tg_signer.webui import auto_leave, giveaway, random_chat, task_panel
+    from tg_signer.webui import auto_leave, combo, giveaway, random_chat, task_panel
 
     prefix = f"{Path(workdir).resolve()}|"
     running: set[str] = set()
@@ -51,6 +54,11 @@ def running_tabs(workdir) -> Set[str]:
             continue
         task_type = str((run.get("record") or {}).get("task_type") or "")
         running.add("combo" if "组合" in task_type else "run")
+    # 原任务已结束、只剩失败项重试时不在 TaskRunnerBlock.runs 里，
+    # 按重试任务注册表补上组合 tab 的运行高亮
+    if Path(combo.state.workdir).resolve() == Path(workdir).resolve():
+        if combo.combo_retry_jobs_active():
+            running.add("combo")
     for key, engine in giveaway._GLOBAL_ENGINES.items():
         if str(key).startswith(prefix) and engine is not None and engine.running:
             running.add("giveaway")

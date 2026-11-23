@@ -229,8 +229,9 @@ def release(task_id: str, accounts: Optional[Iterable[str]] = None) -> List[str]
         return released
 
 
-def cancel(task_id: str, accounts: Optional[Iterable[str]] = None) -> None:
-    """取消该任务的等待条目（不释放已持有的租约）。"""
+def cancel(task_id: str, accounts: Optional[Iterable[str]] = None) -> int:
+    """取消该任务的等待条目（不释放已持有的租约），返回移除的条目数。"""
+    removed = 0
     with _LOCK:
         targets = (
             _normalize(accounts) if accounts is not None else list(_WAITERS.keys())
@@ -240,10 +241,12 @@ def cancel(task_id: str, accounts: Optional[Iterable[str]] = None) -> None:
             if not waiters:
                 continue
             remain = [w for w in waiters if w.task_id != task_id]
+            removed += len(waiters) - len(remain)
             if remain:
                 _WAITERS[account] = remain
             else:
                 _WAITERS.pop(account, None)
+    return removed
 
 
 def release_all(task_id: str) -> None:

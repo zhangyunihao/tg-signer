@@ -100,6 +100,7 @@ from tg_signer.webui.task_history import (
     hydrate_from_store,
     load_task_history,
 )
+from tg_signer.webui.task_panel import stop_run_core
 from tg_signer.webui.theme import MOBILE_DESIGN_CSS
 
 logger = logging.getLogger(__name__)
@@ -641,13 +642,13 @@ def _build_dashboard(container) -> None:
                         max=10000,
                         precision=0,
                     ).classes("w-full")
-                    # 连续已开奖止损（全局）：新建/编辑保存任务时写入配置快照
+                    # 连续已开奖止损（全局）：任务启动时读取，修改后立即生效
                     ui.label("连续已开奖止损（条）").classes(
                         "text-lg font-semibold mt-2"
                     )
                     ui.label(
                         "扫描连续遇到 N 条已开奖的抽奖帖即停止该频道；默认 5，"
-                        "对之后新建/编辑保存的抽奖任务与之后启动的组合任务生效。"
+                        "对之后新启动的抽奖任务与组合任务立即生效，无需重新保存任务。"
                     ).classes("text-xs text-gray-500")
                     expired_streak_input = ui.number(
                         label="连续已开奖条数",
@@ -719,9 +720,9 @@ def _build_dashboard(container) -> None:
                             "0=不限。\n"
                             "扫描上限：每轮每频道最多回溯条数；达到上限会写入消息中心提醒。\n"
                             "连续已开奖止损：每频道从新到旧扫描，连续命中该数量的"
-                            "已开奖帖即停止该频道，默认 5；修改后对之后新建/编辑保存"
-                            "的抽奖任务、以及之后启动的组合任务里的抽奖子任务生效，"
-                            "已在运行的任务保持不变。\n"
+                            "已开奖帖即停止该频道，默认 5；修改后对之后启动的抽奖"
+                            "任务与组合任务里的抽奖子任务立即生效，已在运行的任务"
+                            "保持不变。\n"
                             "全局调用：按所有同时运行的抽奖任务与全部账号合计生效，同目录"
                             "任务共用一个限速队列；用于规避 429 Transport flood（按出口 IP"
                             "计数），0=不限。\n"
@@ -883,11 +884,32 @@ def _build_dashboard(container) -> None:
                         {"name": "state", "label": "状态", "field": "state"},
                         {"name": "holder", "label": "占用者", "field": "holder"},
                         {"name": "seconds", "label": "时长", "field": "seconds"},
+                        {
+                            "name": "actions",
+                            "label": "操作",
+                            "field": "actions",
+                            "align": "center",
+                        },
                     ]
                     table = (
                         ui.table(columns=columns, rows=[], row_key="key")
                         .classes("w-full")
                         .props("dense flat")
+                    )
+                    # 操作列：排队中可单独取消该账号的等待，运行中可停止整个任务
+                    # （仅签到/组合任务可由这里管理，其它任务走各自面板的停止按钮）
+                    table.add_slot(
+                        "body-cell-actions",
+                        '<q-td :props="props" class="col-actions">'
+                        "<q-btn v-if=\"props.row.kind === 'queued' && "
+                        'props.row.cancelable" flat dense color="grey-8" '
+                        'label="取消" @click="$parent.$emit(\'cancelQueue\', '
+                        'props.row)" />'
+                        "<q-btn v-if=\"props.row.kind === 'running' && "
+                        'props.row.cancelable" flat dense color="negative" '
+                        'label="停止" @click="$parent.$emit(\'stopQueue\', '
+                        'props.row)" />'
+                        "</q-td>",
                     )
                     # 无运行/排队条目时隐藏空表，改用统一虚线空态（此前是英文
                     # No data available），避免全站唯一一处英文占位
@@ -915,7 +937,14 @@ def _build_dashboard(container) -> None:
                                         f"{entry['kind']}|{entry['task_id']}"
                                         f"|{entry['account']}"
                                     ),
+                                    "kind": entry["kind"],
+                                    "task_id": entry["task_id"],
                                     "account": entry["account"],
+                                    # 只有签到/组合任务的运行记录能在这里安全地
+                                    # 取消排队或停止；其它任务由各自面板管理
+                                    "cancelable": (
+                                        entry["task_id"] in TaskRunnerBlock.runs
+                                    ),
                                     "task": entry["task_name"],
                                     "type": entry["task_type"],
                                     "state": (
@@ -931,6 +960,41 @@ def _build_dashboard(container) -> None:
                         table.update()
                         table.visible = bool(rows)
                         queue_empty.visible = not rows
+
+                    def _queue_row(e) -> dict:
+                        return TaskRunnerBlock._event_row(e) or {}
+
+                    async def _on_cancel_queue(e) -> None:
+                        row = _queue_row(e)
+                        task_id = str(row.get("task_id") or "")
+                        account = str(row.get("account") or "")
+                        if not task_id or not account:
+                            return
+                        if TaskRunnerBlock.cancel_queued_account(task_id, account):
+                            ui.notify(f"已取消 {account} 的排队", type="positive")
+                        else:
+                            ui.notify("该排队已结束", type="info")
+                        refresh()
+
+                    async def _on_stop_queue(e) -> None:
+                        row = _queue_row(e)
+                        task_id = str(row.get("task_id") or "")
+                        if not task_id:
+                            return
+                        outcome = await asyncio.to_thread(stop_run_core, task_id)
+                        refresh()
+                        if outcome[0] == "orphan":
+                            ui.notify(
+                                "任务启动于上次服务期间，需在系统任务管理器结束进程",
+                                type="warning",
+                            )
+                        elif outcome[0] == "stopped":
+                            ui.notify("已停止该任务", type="positive")
+                        else:
+                            ui.notify("任务已结束", type="info")
+
+                    table.on("cancelQueue", _on_cancel_queue)
+                    table.on("stopQueue", _on_stop_queue)
 
                     ui.timer(2.0, refresh)
                     refresh()

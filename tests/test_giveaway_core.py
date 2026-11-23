@@ -5167,6 +5167,44 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
     assert captured["post_skip_keywords"] == ["杭州森林"]
 
 
+def test_giveaway_runner_uses_live_expired_stop_streak(tmp_path, monkeypatch):
+    """全局「连续已开奖止损」启动时实时读取，覆盖任务配置里的旧快照。"""
+    import asyncio
+
+    from tg_signer import giveaway_runner
+    from tg_signer.giveaway_core import GiveawayEngine
+    from tg_signer.webui import state_cache
+    from tg_signer.webui.giveaway import save_giveaway_expired_stop_streak
+    from tg_signer.webui.store import open_store
+
+    store = open_store(tmp_path)
+    state_cache.attach_store(store)
+    save_giveaway_expired_stop_streak(tmp_path, 9)
+    state_cache.flush_state()
+    state_cache.detach_store()
+    store.close()
+
+    captured: dict = {}
+
+    async def _fake_start(self, **kwargs):
+        captured.update(kwargs)
+        return False
+
+    monkeypatch.setattr(GiveawayEngine, "start", _fake_start)
+    code = asyncio.run(
+        giveaway_runner.run_giveaway(
+            {
+                "accounts": ["a"],
+                "workdir": str(tmp_path),
+                "task": "t1",
+                "expired_stop_streak": 5,  # 创建任务时的旧快照
+            }
+        )
+    )
+    assert code == 1
+    assert captured["expired_stop_streak"] == 9
+
+
 # ---------------- 防脚本验证（按顺序点击 emoji） ----------------
 
 DBCHOUJIANG_VERIFY_TEXT = (

@@ -449,6 +449,44 @@ def giveaway_progress_text(row: dict, joined: int = 0, rounds: int = 0) -> str:
     return " · ".join(parts)
 
 
+def giveaway_channel_totals(details) -> dict[str, int]:
+    """抽奖子任务的频道级汇总（跨账号求和）：完成/总数/失败/未完成。"""
+    done = total = failed = unfinished = 0
+    for row in details or []:
+        if "抽奖" not in str(row.get("chat") or ""):
+            continue
+        try:
+            total += int(row.get("chat_total") or 0)
+            done += int(row.get("chat_done") or 0)
+        except (TypeError, ValueError):
+            continue
+        unf = row.get("unfinished_chats") or []
+        unfinished += len(unf)
+        failed += len([c for c in (row.get("failed_chats") or []) if c not in unf])
+    return {
+        "done": done,
+        "total": total,
+        "failed": failed,
+        "unfinished": unfinished,
+    }
+
+
+def giveaway_channel_summary_text(details) -> str:
+    """频道级汇总文案：「成功 41 / 共 99 个频道（失败 34）（未完成 1）」。
+
+    失败的任务同样展示成功数与总频道数，方便判断这一轮实际做成了多少。
+    """
+    totals = giveaway_channel_totals(details)
+    if not totals["total"]:
+        return ""
+    text = f"成功 {totals['done']} / 共 {totals['total']} 个频道"
+    if totals["failed"]:
+        text += f"（失败 {totals['failed']}）"
+    if totals["unfinished"]:
+        text += f"（未完成 {totals['unfinished']}）"
+    return text
+
+
 class RetryUpdate(tuple):
     """失败项重试结果：保持 (状态, 备注) 二元组兼容，附带频道级进度。
 
@@ -594,6 +632,39 @@ def combo_apply_retry_results(
     return changed
 
 
+# 结果文本开头的进度片段：「进度 76/77 · 失败 1」
+_RESULT_PROGRESS_RE = re.compile(r"^进度 (\d+)/(\d+) · 失败 (\d+)")
+
+
+def combo_progress_adjusted_result(record: dict) -> str:
+    """按明细状态校正结果文本里的「进度 a/b · 失败 n」（不改动入参）。"""
+    result = str(record.get("result") or "")
+    match = _RESULT_PROGRESS_RE.match(result)
+    if not match:
+        return result
+    total = int(match.group(2))
+    failed = sum(
+        1
+        for d in record.get("details") or []
+        if str(d.get("status") or "") in ("失败", "未完成", "中断")
+    )
+    failed = min(failed, total)
+    head = f"进度 {total - failed}/{total} · 失败 {failed}"
+    return head + result[match.end() :] if head != match.group(0) else result
+
+
+def combo_refresh_result_progress(record: dict) -> None:
+    """失败项重试后按明细实际状态校正结果里的「进度 a/b · 失败 n」。
+
+    任务收尾时写下的进度是重试前的快照：全部重试成功后卡片仍显示
+    「76/77 · 失败 1」，与「已完成」和「失败项重试后全部成功」自相矛盾。
+    这里以明细里仍处于失败/未完成/中断的单元数重算，成功后变为 y/y · 失败 0。
+    """
+    adjusted = combo_progress_adjusted_result(record)
+    if adjusted != str(record.get("result") or ""):
+        record["result"] = adjusted
+
+
 def combo_refresh_record_status(record: dict) -> None:
     """失败/中断项全部重试成功后，把记录状态校正为「已完成」。
 
@@ -703,6 +774,12 @@ def combo_retry_active_count(record_id: str) -> int:
         )
 
 
+def combo_retry_jobs_active() -> bool:
+    """是否有组合任务的失败项重试在排队/执行（供 tab 运行高亮）。"""
+    with _retry_lock:
+        return bool(_retry_jobs)
+
+
 def combo_retry_cancelled(record_id: str) -> bool:
     """该记录的失败项重试是否已被手动停止（无重试任务时返回 False）。"""
     with _retry_lock:
@@ -787,6 +864,7 @@ def _merge_retry_updates(
             rec = next((r for r in items if str(r.get("id") or "") == record_id), None)
             if rec is not None:
                 combo_apply_retry_results(rec.get("details") or [], updates)
+                combo_refresh_result_progress(rec)
                 combo_refresh_record_status(rec)
                 update_task_history(rec)
             store = load_combo_progress(state.workdir) or {}
@@ -2310,6 +2388,14 @@ class ComboTaskBlock:
         ratio = done / total * 100 if total else 0
         return f"{done}/{total} 步 · {int(ratio)}%"
 
+    @staticmethod
+    def _record_result_text(rec: dict) -> str:
+        """历史记录的结果文本；重试成功的旧记录按明细校正进度与失败数。"""
+        result_text = str(rec.get("result") or "")
+        if "失败项重试后全部成功" in result_text:
+            result_text = combo_progress_adjusted_result(rec)
+        return result_text
+
     def _render_history(self) -> None:
         self.history_container.clear()
         records = self._combo_history_records()
@@ -2319,7 +2405,7 @@ class ComboTaskBlock:
         for idx, rec in enumerate(records):
             rid = str(rec.get("id") or "")
             status = self._record_status(rec)
-            result_text = str(rec.get("result") or "")
+            result_text = self._record_result_text(rec)
             # 运行中任务：在 result 列最前面附上进度分数
             progress_text = self._run_progress_text(rid)
             if progress_text is not None:
@@ -2327,6 +2413,15 @@ class ComboTaskBlock:
                     f"进度 {progress_text}\n{result_text}"
                     if result_text
                     else f"进度 {progress_text}"
+                )
+            # 抽奖子任务的频道成果：任务失败也保留成功数与总频道数
+            run = self.runner.runs.get(rid)
+            chat_text = giveaway_channel_summary_text(
+                (run.get("details") if run is not None else rec.get("details")) or []
+            )
+            if chat_text:
+                result_text = (
+                    f"{result_text}\n{chat_text}" if result_text else chat_text
                 )
             table_rows.append(
                 {
@@ -2389,6 +2484,10 @@ class ComboTaskBlock:
                     )
                     # 运行中任务：卡片上直接显示进度条 + 状态徽章
                     run = self.runner.runs.get(rid)
+                    chat_text = giveaway_channel_summary_text(
+                        (run.get("details") if run is not None else rec.get("details"))
+                        or []
+                    )
                     if run is not None:
                         combo_subs = self._run_subs(run)
                         summary = self._progress_summary(run, combo_subs)
@@ -2410,8 +2509,16 @@ class ComboTaskBlock:
                                     ui.badge(f"{key} {cnt}").props(
                                         f"color={color} outline"
                                     ).classes("text-xs")
+                            if chat_text:
+                                ui.badge(chat_text).props("color=teal outline").classes(
+                                    "text-xs"
+                                )
                     elif rec.get("result"):
-                        mobile_card_result("结果", str(rec["result"]))
+                        result_text = self._record_result_text(rec)
+                        mobile_card_result(
+                            "结果",
+                            f"{result_text}\n{chat_text}" if chat_text else result_text,
+                        )
                     with ui.row().classes("w-full mobile-card-actions"):
                         if run is not None or combo_retry_active_count(rid):
                             ui.button(
@@ -2744,9 +2851,18 @@ class ComboTaskBlock:
             summary = self._progress_summary(run, combo_subs)
             if not live and rec.get("result"):
                 # 已结束任务：进度分数按快照的实际单元数校正，避免早期版本
-                # 用「子任务数 × 全部账号数」算出的虚高分母（如 65/72）
+                # 用「子任务数 × 全部账号数」算出的虚高分母（如 65/72）；
+                # 重试成功的旧记录还要把「失败 n」按明细校正
+                result_text = str(rec["result"])
+                if "失败项重试后全部成功" in result_text:
+                    result_text = combo_progress_adjusted_result(
+                        {
+                            "result": result_text,
+                            "details": rec.get("details") or run.get("details") or [],
+                        }
+                    )
                 ui.label(
-                    f"结果：{self._correct_result_units(rec['result'], summary)}"
+                    f"结果：{self._correct_result_units(result_text, summary)}"
                 ).classes("text-xs text-gray-600")
             counts = summary["counts"]
             # 整体进度：数字汇总 + 账号 × 子任务矩阵（账号进度与子任务进度合一）
@@ -2763,32 +2879,7 @@ class ComboTaskBlock:
                 for p in run.get("procs") or []
             )
             # 抽奖子任务的频道级数字进度：所有账号已完成频道 / 总频道数
-            chat_done_n = sum(
-                int(d.get("chat_done") or 0)
-                for d in run.get("details") or []
-                if "抽奖" in str(d.get("chat") or "")
-            )
-            chat_total_n = sum(
-                int(d.get("chat_total") or 0)
-                for d in run.get("details") or []
-                if "抽奖" in str(d.get("chat") or "")
-            )
-            chat_failed_n = sum(
-                len(
-                    [
-                        c
-                        for c in (d.get("failed_chats") or [])
-                        if c not in (d.get("unfinished_chats") or [])
-                    ]
-                )
-                for d in run.get("details") or []
-                if "抽奖" in str(d.get("chat") or "")
-            )
-            chat_unfinished_n = sum(
-                len(d.get("unfinished_chats") or [])
-                for d in run.get("details") or []
-                if "抽奖" in str(d.get("chat") or "")
-            )
+            chat_text = giveaway_channel_summary_text(run.get("details"))
             with ui.row().classes("w-full items-center gap-1 flex-wrap mt-1"):
                 for key in (
                     "进行中",
@@ -2807,13 +2898,8 @@ class ComboTaskBlock:
                     ui.badge(f"已退频道 {left_n} 个").props("color=orange outline")
                 if joined_n and "抽奖" in sub_types:
                     ui.badge(f"已参与抽奖 {joined_n} 个").props("color=orange outline")
-                if chat_total_n and "抽奖" in sub_types:
-                    text = f"频道 {chat_done_n}/{chat_total_n}"
-                    if chat_failed_n:
-                        text += f"（失败 {chat_failed_n}）"
-                    if chat_unfinished_n:
-                        text += f"（未完成 {chat_unfinished_n}）"
-                    ui.badge(text).props("color=teal outline")
+                if chat_text and "抽奖" in sub_types:
+                    ui.badge(chat_text).props("color=teal outline")
             # 失败项重试：只重跑仍失败的「子任务 × 账号」，不重跑已成功项
             record_id = str(rec.get("id") or "")
             failed_units = combo_failed_units(run.get("details") or [], combo_subs)
@@ -4087,7 +4173,7 @@ class ComboTaskBlock:
                     f"账号：{merged.get('accounts') or '—'}"
                 ).classes("text-xs text-gray-600")
                 if merged.get("result"):
-                    ui.label(f"结果：{merged['result']}").classes(
+                    ui.label(f"结果：{self._record_result_text(merged)}").classes(
                         "text-xs text-gray-600"
                     )
                 if status == "运行中":

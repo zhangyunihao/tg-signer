@@ -1190,8 +1190,8 @@ def save_giveaway_scan_cap(workdir, val) -> None:
 def load_giveaway_expired_stop_streak(workdir) -> int:
     """连续已开奖止损条数（全局设置），默认 EXPIRED_STOP_STREAK。
 
-    新建或编辑保存抽奖任务时写入任务配置快照，因此修改只影响之后
-    新建/编辑保存的任务。
+    抽奖子进程每次启动时读取本设置（见 giveaway_runner），修改后对之后
+    启动的任务立即生效，无需重新保存任务。
     """
     try:
         val = int(state_cache.get_setting(workdir, "giveaway_expired_stop_streak"))
@@ -1289,7 +1289,7 @@ _CFG_FIELDS = {
     "source_type": lambda: SOURCE_CHANNEL,
     "bot_username": lambda: "",
     "scan_limit": lambda: None,
-    # 连续已开奖止损条数：新建任务时从全局设置取快照，旧任务缺失时按默认值
+    # 连续已开奖止损条数：兼容旧任务配置；实际运行由全局设置覆盖
     "expired_stop_streak": lambda: EXPIRED_STOP_STREAK,
     "keywords": lambda: list(DEFAULT_KEYWORDS),
     "auto_scan": lambda: True,

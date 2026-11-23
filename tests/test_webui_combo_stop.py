@@ -94,3 +94,15 @@ def test_combo_stop_cancels_retry_when_run_finished(tmp_path, monkeypatch):
     assert outcome == "retry_stopped"
     assert record is None
     assert calls == ["rid-retry"]
+
+
+def test_running_tabs_highlights_combo_during_retry(tmp_path, monkeypatch):
+    """原任务结束、只剩失败项重试时，组合 tab 仍应显示运行中高亮。"""
+    from tg_signer.webui import stop_all
+
+    monkeypatch.setattr(combo.state, "workdir", tmp_path)
+    monkeypatch.setattr(combo, "_retry_jobs", {"rid": {"units": {}}})
+    assert "combo" in stop_all.running_tabs(tmp_path)
+
+    monkeypatch.setattr(combo, "_retry_jobs", {})
+    assert "combo" not in stop_all.running_tabs(tmp_path)

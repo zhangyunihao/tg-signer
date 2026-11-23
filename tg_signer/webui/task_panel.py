@@ -184,7 +184,7 @@ def build_combo_sub_spec(
                 "source_type": str(gcfg.get("source_type") or "channel"),
                 "bot_username": str(gcfg.get("bot_username") or ""),
                 "scan_limit": gcfg.get("scan_limit"),
-                # 组合任务启动时的止损快照优先，旧组合/旧运行回退任务配置
+                # 仅作兼容透传：giveaway_runner 启动时会以全局设置为准
                 "expired_stop_streak": sub.get("expired_stop_streak")
                 or gcfg.get("expired_stop_streak"),
                 "chats": [
@@ -1142,8 +1142,8 @@ class TaskRunnerBlock:
                 if not combo_subs:
                     ui.notify("请至少勾选一个子任务", type="warning")
                     return False
-            # 抽奖子任务：启动组合任务时快照全局「连续已开奖止损」设置，
-            # 之后改设置只影响之后新建/启动的组合任务，已在跑的保持不变
+            # 抽奖子任务：附带当前全局「连续已开奖止损」值作兼容透传，
+            # 实际以 giveaway_runner 启动时读取的全局设置为准
             streak = load_giveaway_expired_stop_streak(state.workdir)
             combo_subs = [dict(sub) for sub in combo_subs]
             for sub in combo_subs:
@@ -1381,14 +1381,30 @@ class TaskRunnerBlock:
             return False
         if is_combo:
             total_units = combo_total_units(combo_subs, sub_account_sets, accounts)
+            labels = [f"{s.get('type')} · {s.get('task')}" for s in combo_subs]
+            units_by_account = {
+                account: len(
+                    {
+                        label
+                        for label, sub_accs in zip(
+                            labels, sub_account_sets, strict=True
+                        )
+                        if account in sub_accs
+                    }
+                )
+                for account in accounts
+            }
         else:
             total_units = len(chats_labels) * len(accounts)
+            units_by_account = {account: len(chats_labels) for account in accounts}
         run = {
             "record": record,
             "procs": procs,
             "queue": run_queue,
             "start_ts": time.time(),
             "total_chats": total_units,
+            # 每个账号占的步数：单独取消排队时按它扣减总步数，避免进度分母虚高
+            "units_by_account": units_by_account,
             "details": detail_rows,
             # 组合任务：本次实际执行的子任务列表（已按勾选过滤），
             # 「组合任务」tab 据此渲染子任务进度卡片
@@ -2778,6 +2794,61 @@ class TaskRunnerBlock:
                 self._rendered_labels.popleft().delete()
             self.log_list.update()
 
+    @classmethod
+    def _release_finished_account_leases(cls, run: dict) -> None:
+        """账号子进程结束后立即释放该账号的租约。
+
+        签到/组合任务是「每账号一个子进程」，原先整轮租约只在任务收尾时统一
+        释放：先跑完的账号仍被算作占用，同一账号的后续任务会一直排队。这里
+        在进程退出后按账号释放，让等待该账号的任务马上能排到。
+        """
+        task_id = str((run.get("record") or {}).get("id") or "")
+        if not task_id:
+            return
+        released = run.get("released_leases")
+        if released is None:
+            released = run["released_leases"] = set()
+        done = {
+            str(item.get("account") or "")
+            for item in run.get("procs") or []
+            if item.get("proc") is not None and item["proc"].poll() is not None
+        }
+        fresh = [account for account in done if account and account not in released]
+        if not fresh:
+            return
+        released.update(fresh)
+        task_service.TaskService.release_accounts(task_id, fresh)
+
+    @classmethod
+    def cancel_queued_account(cls, task_id: str, account: str) -> bool:
+        """取消某任务里单个账号的跨任务排队（不停止该任务其它账号）。
+
+        除了删掉队列里的等待条目，还要把账号移出该运行的待启动/等待列表，
+        否则下一轮补位会重新登记，排队条目又会冒出来。
+        """
+        cancelled = task_service.TaskService.cancel_waiting(task_id, account)
+        run = cls.runs.get(task_id)
+        if run is None:
+            return cancelled
+        removed = False
+        for key in ("pending", "waiting"):
+            items = run.get(key) or []
+            if account in items:
+                items.remove(account)
+                removed = True
+        if removed:
+            # 扣掉该账号在本次运行里的步数，避免整体进度分母一直虚高
+            units = int((run.get("units_by_account") or {}).pop(account, 0))
+            run["total_chats"] = max(0, int(run.get("total_chats") or 0) - units)
+            # 与手动停止一致：已中断的单元可在失败重试里补跑
+            for row in run.get("details") or []:
+                if (
+                    str(row.get("account") or "") == account
+                    and row.get("status") == "进行中"
+                ):
+                    row["status"] = "中断"
+        return cancelled or removed
+
     @staticmethod
     def _start_pending_accounts(run: dict) -> None:
         """按全局「同时扫描账号数」与跨任务账号队列拉起待启动账号。
@@ -2786,6 +2857,8 @@ class TaskRunnerBlock:
         - pending 按本地并发上限启动；账号被其它任务占用则登记等待条目，
           状态显示为「排队中」。
         """
+        # 已经跑完的账号先释放租约，再决定要不要拉起后面的账号
+        TaskRunnerBlock._release_finished_account_leases(run)
         pending = run.get("pending")
         if not pending and not run.get("waiting"):
             return

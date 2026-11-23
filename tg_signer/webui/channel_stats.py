@@ -51,6 +51,23 @@ _SCAN_STAGGER_SECONDS = 3.0
 _FREE_LIMIT = 500
 _PREMIUM_LIMIT = 1000
 
+# 运行中的统计任务（key 为工作目录）：页面内「停止」与主控台
+# 「停止所有任务」共用这一份句柄
+_ACTIVE_TASKS: Dict[str, asyncio.Task] = {}
+
+
+def _task_key(workdir) -> str:
+    return str(Path(workdir).resolve())
+
+
+def stop_all_stats_tasks(workdir) -> int:
+    """取消该工作目录下运行中的统计任务，返回实际取消的数量。"""
+    task = _ACTIVE_TASKS.pop(_task_key(workdir), None)
+    if task is None or task.done():
+        return 0
+    task.cancel()
+    return 1
+
 
 def _chat_type(chat) -> str:
     return str(getattr(chat, "type", "")).upper().replace("CHATTYPE.", "")
@@ -395,6 +412,17 @@ def channel_stats_block(workdir) -> None:
                     "overflow-wrap: anywhere;"
                 )
 
+    def request_stop() -> None:
+        """停止统计：取消当前任务，未开始的账号不再扫描，进行中的连接随取消断开。"""
+        task = _ACTIVE_TASKS.get(_task_key(workdir))
+        if not running["flag"] or task is None or task.done():
+            return
+        stop_btn.disable()
+        stop_btn.text = "停止中…"
+        progress_status.text = "正在停止统计…"
+        progress_status.update()
+        task.cancel()
+
     async def do_update() -> None:
         accounts = [str(a) for a in (account_sel.value or []) if str(a)]
         if not accounts:
@@ -410,6 +438,12 @@ def channel_stats_block(workdir) -> None:
             return
         running["flag"] = True
         update_btn.disable()
+        stop_btn.text = "停止"
+        stop_btn.enable()
+        stop_btn.set_visibility(True)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            _ACTIVE_TASKS[_task_key(workdir)] = current_task
         total = len(accounts)
         progress_bar.set_value(0)
         progress_status.text = f"准备统计 {total} 个账号..."
@@ -518,9 +552,19 @@ def channel_stats_block(workdir) -> None:
             )
             progress_status.text = f"更新完成：{total} 个账号，耗时 {format_duration(time.time() - started)}"
             log(progress_status.text)
+        except asyncio.CancelledError:
+            progress_status.text = (
+                f"已停止：完成 {done['n']}/{total} 个账号，"
+                f"耗时 {format_duration(time.time() - started)}"
+            )
+            log(progress_status.text)
         finally:
+            _ACTIVE_TASKS.pop(_task_key(workdir), None)
+            # 取消时可能还有账号停留在排队中，统一清掉等待条目与未释放的租约
+            lease.release_all()
             progress_status.update()
             running["flag"] = False
+            stop_btn.set_visibility(False)
             update_btn.enable()
 
     ui.label("统计已加入的频道/超级群组，仅读取，不加入或退出。").classes(
@@ -543,6 +587,10 @@ def channel_stats_block(workdir) -> None:
         update_btn = ui.button("更新统计", icon="refresh", on_click=do_update).props(
             "color=primary"
         )
+        stop_btn = ui.button("停止", icon="stop", on_click=request_stop).props(
+            "flat dense color=negative"
+        )
+        stop_btn.set_visibility(False)
 
     update_time = ui.label(
         f"上次更新：{store.get('updated_at') or '尚未统计'}"
@@ -619,6 +667,16 @@ _STATS_PAGE_HEAD_STYLE = """
     body { background: linear-gradient(180deg, #eef1f5 0%, #e3e7ee 100%) fixed !important; }
     .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
     .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
+    /* 独立页面不经过主控台 build_ui，需自带日志退出全屏按钮的显隐规则，
+       否则按钮平时也会显示（表现为日志区下方多出一个 X） */
+    .tgs-log-exit-full { display: none !important; }
+    .tgs-log-exit-full.tgs-log-exit-visible {
+        display: inline-flex !important;
+        position: fixed;
+        top: 16px;
+        right: 16px;
+        z-index: 9001;
+    }
 </style>
 """
 

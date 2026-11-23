@@ -218,5 +218,15 @@ class TaskService:
         account_queue.release_all(task_id)
 
     @classmethod
+    def release_accounts(cls, task_id: str, accounts: Iterable[str]) -> List[str]:
+        """释放任务持有的部分账号租约（账号子进程结束时调用）。"""
+        return account_queue.release(task_id, accounts)
+
+    @classmethod
+    def cancel_waiting(cls, task_id: str, account: str) -> bool:
+        """取消某任务里单个账号的等待条目，返回是否真的取消了一条。"""
+        return account_queue.cancel(task_id, [account]) > 0
+
+    @classmethod
     def snapshot(cls) -> dict:
         return account_queue.snapshot()

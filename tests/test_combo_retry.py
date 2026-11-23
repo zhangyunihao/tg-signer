@@ -270,6 +270,34 @@ def test_record_status_flips_only_when_no_failure_remains():
     assert stopped["status"] == "已完成"
 
 
+def test_result_progress_rewritten_after_retry():
+    """重试成功后结果里的「进度 a/b · 失败 n」要按明细校正，不能停在收尾快照。"""
+    record = {
+        "status": "失败",
+        "result": "进度 1/2 · 失败 1，返回码: 0, 1，耗时 90分13秒",
+        "details": [
+            _detail(LABEL_A, "alice", "失败"),
+            _detail(LABEL_B, "alice", "成功"),
+        ],
+    }
+    combo.combo_refresh_result_progress(record)
+    assert record["result"].startswith("进度 1/2 · 失败 1")
+    combo.combo_apply_retry_results(
+        record["details"], {(LABEL_A, "alice"): ("成功", "重试成功")}
+    )
+    combo.combo_refresh_result_progress(record)
+    combo.combo_refresh_record_status(record)
+    assert record["status"] == "已完成"
+    assert record["result"] == (
+        "进度 2/2 · 失败 0，返回码: 0, 1，耗时 90分13秒，失败项重试后全部成功"
+    )
+
+    # 不是「进度 …」开头的结果（如手动停止）原样保留
+    stopped = {"status": "已停止", "result": "服务重启，任务已中断", "details": []}
+    combo.combo_refresh_result_progress(stopped)
+    assert stopped["result"] == "服务重启，任务已中断"
+
+
 def test_interrupted_units_are_retryable_and_updated():
     """「中断」的子任务与失败项一样可重试，重试结果能写回原明细。"""
     details = [
