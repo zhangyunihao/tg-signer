@@ -137,6 +137,7 @@ async def run_leave(spec: dict) -> int:
                     log,
                     account=account,
                     workdir=workdir,
+                    kind=str(row.get("type") or ""),
                 )
                 if success:
                     async with done_lock:

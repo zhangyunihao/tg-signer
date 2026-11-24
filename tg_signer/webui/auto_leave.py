@@ -526,16 +526,31 @@ async def leave_one(
     log: Callable[[str], None],
     account: str | None = None,
     workdir=None,
+    kind: str | None = None,
 ) -> bool:
     """退出单个对话，处理 FloodWait（等待后重试一次）；单次调用限时网络超时
 
-    account/workdir 用于把限流同步到状态库（账户页展示），不传则不记录。
+    account/workdir 用于把限流同步到状态库（账户页展示），不传则不记录；
+    kind 为对话类型（channel/supergroup/group），传出且退出成功时把频道统计 -1。
     """
+
+    async def _after_leave() -> None:
+        """退出成功后同步频道统计：只把该账号对应计数 -1，不做全量扫描。"""
+        if not (account and workdir and kind):
+            return
+        from tg_signer.webui.channel_stats import drop_joined_stats
+
+        try:
+            # 文件锁 + 读改写是同步 IO，放到线程里避免阻塞事件循环
+            await asyncio.to_thread(drop_joined_stats, workdir, str(account), str(kind))
+        except Exception:
+            logger.debug("退出后更新频道统计失败", exc_info=True)
 
     for attempt in (1, 2):
         try:
             await asyncio.wait_for(client.leave_chat(chat_id), _NET_CALL_TIMEOUT)
             log(f"[已退出] {title} ({chat_id})")
+            await _after_leave()
             return True
         except asyncio.TimeoutError:
             log(f"[失败] {title}: 网络超时（{_NET_CALL_TIMEOUT} 秒，网络异常）")
@@ -590,6 +605,7 @@ async def _leave_rows(
                     log,  # noqa: B023
                     account=account,  # noqa: B023
                     workdir=workdir,  # noqa: B023
+                    kind=str(row.get("type") or ""),  # noqa: B023
                 )
                 if success:
                     async with done_lock:  # noqa: B023

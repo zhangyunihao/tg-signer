@@ -12,11 +12,12 @@ import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Deque, Dict, List, Optional, Union
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Union
 
 from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
+from tg_signer.locks import file_lock
 from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import state_cache, task_service
@@ -220,6 +221,41 @@ def save_task_store(
     atomic_write_json(_store_path(workdir), store)
 
 
+def merge_task_store(
+    workdir,
+    tasks: Dict[str, dict],
+    *,
+    seq: int = 0,
+    deleted: Iterable[str] = (),
+) -> dict:
+    """读-合并-写任务配置，避免旧页面快照覆盖其它会话新建的任务。
+
+    每个浏览器会话各自持有一份内存快照，直接整文件覆盖写会把别的会话刚
+    创建的任务抹掉（表现为正在运行的任务从列表里消失，任务结束后又被
+    原会话写回来）。这里在跨进程文件锁内先读盘再合并：磁盘独有任务保留，
+    内存任务按名字覆盖，显式删除的名字在本次写入中移除。
+    """
+    path = _store_path(workdir)
+    with file_lock(path):
+        disk = load_task_store(
+            workdir
+        )  # tgs-io-allow: 任务配置为小 JSON，临界区内单次毫秒级读
+        merged = {
+            str(k): v
+            for k, v in (disk.get("tasks") or {}).items()
+            if isinstance(v, dict)
+        }
+        for name in deleted:
+            merged.pop(str(name), None)
+        merged.update({str(k): v for k, v in tasks.items()})
+        try:
+            next_seq = max(int(disk.get("seq") or 1), int(seq or 1))
+        except (TypeError, ValueError):
+            next_seq = int(disk.get("seq") or 1)
+        save_task_store(workdir, {"seq": next_seq, "tasks": merged})
+    return {"seq": next_seq, "tasks": merged}
+
+
 def parse_chat_id(raw) -> Optional[Union[int, str]]:
     text = (raw or "").strip()
     if not text:
@@ -262,6 +298,8 @@ class RandomChatEngine:
         self._task: Optional[asyncio.Task] = None
         self._stop: Optional[asyncio.Event] = None
         self._stopping: bool = False
+        # 本次运行的任务配置副本：任务列表据此在配置被写丢时兜底展示
+        self.task_cfg: Optional[Dict[str, object]] = None
         # 本轮运行截止时间（time.monotonic），每轮开始时重设
         self._deadline: float | None = None
         # 运行进度：{account: 本轮已发送条数}，供任务表格状态列展示
@@ -869,6 +907,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     chat_title_map: Dict[str, str] = {}
     # 当前渲染的任务表格引用，供轮询循环更新进度状态列
     table_ref: Dict[str, object] = {"table": None}
+    # 本会话显式删除的任务名：持久化时从磁盘配置里移除，
+    # 否则合并写入会把它们保留下来
+    deleted_names: set[str] = set()
 
     def _persist() -> None:
         clean = {}
@@ -889,8 +930,15 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 # 上次运行结果：已完成（自然跑完）/ 已停止（手动或超时停止）
                 "last_outcome": str(cfg.get("last_outcome") or ""),
             }
-        store["tasks"] = clean
-        save_task_store(workdir, store)
+        saved = merge_task_store(
+            workdir,
+            clean,
+            seq=int(store.get("seq") or 0),
+            deleted=deleted_names,
+        )
+        deleted_names.clear()
+        store["seq"] = saved["seq"]
+        store["tasks"] = saved["tasks"]
 
     def engine_key(name: str) -> str:
         return f"{wd_key}|{name}"
@@ -904,6 +952,49 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             engine = RandomChatEngine()
             _GLOBAL_ENGINES[engine_key(name)] = engine
         return engine
+
+    def _sync_tasks_from_disk() -> bool:
+        """把其它会话新建的任务并入当前页面，返回是否有新任务需要重绘。
+
+        任务列表只在页面构建时读盘：别的标签页/刷新前的旧会话新建的任务，
+        以及这类任务启动后正在运行的条目，都不会自动出现在列表里。
+        这里按名字做增量合并（已有的内存配置不覆盖，避免丢掉运行态字段）。
+        """
+        disk = load_task_store(workdir)  # tgs-io-allow: 小 JSON，每 2s 轮询一次
+        disk_tasks = disk.get("tasks") if isinstance(disk, dict) else None
+        if not isinstance(disk_tasks, dict):
+            return False
+        added = False
+        for raw_name, cfg in disk_tasks.items():
+            name = str(raw_name)
+            if name in tasks or not isinstance(cfg, dict):
+                continue
+            merged = dict(cfg)
+            merged.setdefault("repeat_count", 0)
+            merged.setdefault("repeat_interval", 0)
+            tasks[name] = merged
+            ensure_engine(name)
+            added = True
+        try:
+            if int(disk.get("seq") or 0) > int(store.get("seq") or 0):
+                store["seq"] = int(disk["seq"])
+        except (TypeError, ValueError):
+            pass
+        # 兜底：运行中的任务即使配置被别的会话写丢，也从运行中的引擎恢复
+        prefix = f"{wd_key}|"
+        for key, engine in list(_GLOBAL_ENGINES.items()):
+            if not key.startswith(prefix):
+                continue
+            name = key[len(prefix) :]
+            meta = getattr(engine, "task_cfg", None)
+            if name in tasks or not engine.running or not isinstance(meta, dict):
+                continue
+            tasks[name] = dict(meta)
+            added = True
+        if added:
+            # 把恢复出来的运行中任务写回配置，避免下次刷新页面又消失
+            _persist()
+        return added
 
     def chat_display(cid) -> str:
         return chat_title_map.get(str(cid), str(cid))
@@ -979,6 +1070,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
             return
         tasks.pop(name, None)
+        deleted_names.add(str(name))
         _GLOBAL_ENGINES.pop(engine_key(name), None)
         _GLOBAL_STATUS_CBS.pop(engine_key(name), None)
         _persist()
@@ -1075,6 +1167,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             cfg["last_duration"] = ""
             cfg["_start_ts"] = start_ts
             cfg.pop("last_outcome", None)  # 重新跑：清掉上一轮的结束结果
+            # 留一份干净配置：任务配置文件被其它会话写丢时用于兜底展示
+            engine.task_cfg = {
+                k: v for k, v in cfg.items() if not str(k).startswith("_")
+            }
             _persist()
             set_status(True)
             ui.notify(f"任务 #{name} 已启动", type="positive")
@@ -1580,6 +1676,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     # 页面不可见/不在该 tab 时跳过刷新，仅推进日志游标（保留最近 200 行）
                     _seen["n"] = max(_seen["n"], len(log_buf) - 200)
                     continue
+                # 别的会话新建的任务（含正在运行的）不会自动出现在列表里，
+                # 发现增量时重绘一次任务列表
+                if _sync_tasks_from_disk():
+                    with client:
+                        render_tasks()
                 # 刷新运行中任务的进度状态列（如 "运行中 (18/100)"）与实时执行时长
                 table = table_ref["table"]
                 if table is not None:
@@ -1710,5 +1811,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         add_dlg.open()
 
     refresh_options()
+    # 页面重建时也把其它会话新建/配置被写丢的运行中任务补回来
+    _sync_tasks_from_disk()
     render_tasks()
     return refresh_options

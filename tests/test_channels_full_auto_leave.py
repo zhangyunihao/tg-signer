@@ -399,3 +399,82 @@ def test_message_sort_key_orders_by_time_without_strptime():
     ]
     # 同组内按时间倒序（新消息在前），无法解析的排在最后
     assert ordered == ["b", "a", "c", "d"]
+
+
+def _seed_channel_stats(workdir, account="alice"):
+    from tg_signer.webui.channel_stats import STATS_FILE
+
+    data = {
+        "updated_at": "2026-11-24 10:00:00",
+        "accounts": {
+            account: {
+                "account": account,
+                "joined": 12,
+                "limit": 500,
+                "premium": False,
+                "channel": 10,
+                "supergroup": 2,
+                "basic_group": 3,
+                "private": 5,
+                "scanned": 20,
+                "updated_at": "2026-11-24 10:00:00",
+                "error": "",
+            }
+        },
+    }
+    (workdir / STATS_FILE).write_text(json.dumps(data), encoding="utf-8")
+
+
+def _stats_record(workdir, account="alice"):
+    from tg_signer.webui.channel_stats import load_stats
+
+    return load_stats(workdir)["accounts"][account]
+
+
+def test_drop_joined_stats_decrements_and_clamps(tmp_path):
+    """退出频道后统计就地 -1（频道与其名额），计数为 0 时不再减成负数。"""
+    from tg_signer.webui.channel_stats import drop_joined_stats, load_stats
+
+    _seed_channel_stats(tmp_path)
+    drop_joined_stats(tmp_path, "alice", "CHANNEL")
+    rec = _stats_record(tmp_path)
+    assert rec["channel"] == 9
+    assert rec["joined"] == 11
+    # 基础群不计入名额，只减自身计数
+    drop_joined_stats(tmp_path, "alice", "GROUP")
+    rec = _stats_record(tmp_path)
+    assert rec["basic_group"] == 2
+    assert rec["joined"] == 11
+    # 未统计过的账号：没有基数可减，不凭空造记录
+    drop_joined_stats(tmp_path, "bob", "CHANNEL")
+    assert "bob" not in load_stats(tmp_path)["accounts"]
+
+
+def test_leave_one_success_updates_channel_stats(tmp_path):
+    """真实退出成功后自动把该账号统计 -1，无需再手动「更新统计」。"""
+    from tg_signer.webui.channel_stats import load_stats, load_stats_log
+
+    _seed_channel_stats(tmp_path)
+
+    class OkLeaveClient:
+        async def leave_chat(self, chat_id):
+            return True
+
+    logs = []
+    ok = asyncio.run(
+        auto_leave.leave_one(
+            OkLeaveClient(),
+            -100123,
+            "测试频道",
+            logs.append,
+            account="alice",
+            workdir=tmp_path,
+            kind="CHANNEL",
+        )
+    )
+    assert ok is True
+    rec = load_stats(tmp_path)["accounts"]["alice"]
+    assert rec["channel"] == 9
+    assert rec["joined"] == 11
+    # 统计日志里留痕，便于在频道统计页回看
+    assert any("统计 -1" in line for line in load_stats_log(tmp_path))

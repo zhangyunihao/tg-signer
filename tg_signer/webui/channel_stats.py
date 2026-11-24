@@ -225,49 +225,91 @@ async def scan_account(
             await safe_disconnect(client)
 
 
+_KIND_KEYS = {
+    "channel": "channel",
+    "supergroup": "supergroup",
+    "group": "basic_group",
+}
+
+
+def _apply_joined_delta(workdir, account: str, kind: str, delta: int) -> Dict | None:
+    """把账号的统计就地加减 delta，返回调整后的记录（无变化返回 None）。
+
+    只改计数，不再发起 get_dialogs 全量扫描；频道与超级群组计入名额，
+    基础群只改 basic_group。读改写用文件锁跨进程互斥（WebUI 主进程与
+    抽奖 / 退频道子进程可能同时写）。
+    """
+    account = str(account or "").strip()
+    key = _KIND_KEYS.get(str(kind or "").lower())
+    if not account or key is None or not delta:
+        return None
+    with file_lock(Path(workdir) / STATS_FILE):
+        store = load_stats(workdir)
+        accounts = store.setdefault("accounts", {})
+        rec = dict(accounts.get(account) or {})
+        if not rec:
+            if delta < 0:
+                # 该账号从未统计过：没有基数可减，不凭空造记录
+                return None
+            rec = {
+                "account": account,
+                "joined": 0,
+                "limit": _FREE_LIMIT,
+                "premium": False,
+                "channel": 0,
+                "supergroup": 0,
+                "basic_group": 0,
+                "private": 0,
+                "scanned": 0,
+                "error": "",
+            }
+        before = int(rec.get(key) or 0)
+        applied = max(0, before + delta) - before
+        if applied == 0:
+            return None
+        rec[key] = before + applied
+        if key != "basic_group":
+            rec["joined"] = max(0, int(rec.get("joined") or 0) + applied)
+        rec["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+        accounts[account] = rec
+        store["updated_at"] = rec["updated_at"]
+        save_stats(workdir, store)
+        return rec
+
+
 def bump_joined_stats(workdir, account: str, kind: str) -> None:
     """抽奖任务成功加入频道/群组后，把该账号的统计就地 +1。
 
-    只累加计数，不再发起 get_dialogs 全量扫描；频道与超级群组计入名额，
-    基础群只累加 basic_group。调用方保证在单个事件循环线程内执行，
-    避免并发读改写导致计数丢失。
+    与 :func:`drop_joined_stats` 对称：只累加计数，不做全量扫描。
     """
-    account = str(account or "").strip()
-    key = {
-        "channel": "channel",
-        "supergroup": "supergroup",
-        "group": "basic_group",
-    }.get(str(kind or "").lower())
-    if not account or key is None:
-        return
     try:
-        # WebUI 主进程与抽奖子进程都会累加，读改写需跨进程互斥
-        with file_lock(Path(workdir) / STATS_FILE):
-            store = load_stats(workdir)
-            accounts = store.setdefault("accounts", {})
-            rec = dict(accounts.get(account) or {})
-            if not rec:
-                rec = {
-                    "account": account,
-                    "joined": 0,
-                    "limit": _FREE_LIMIT,
-                    "premium": False,
-                    "channel": 0,
-                    "supergroup": 0,
-                    "basic_group": 0,
-                    "private": 0,
-                    "scanned": 0,
-                    "error": "",
-                }
-            rec[key] = int(rec.get(key) or 0) + 1
-            if key != "basic_group":
-                rec["joined"] = int(rec.get("joined") or 0) + 1
-            rec["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-            accounts[account] = rec
-            store["updated_at"] = rec["updated_at"]
-            save_stats(workdir, store)
+        _apply_joined_delta(workdir, account, kind, 1)
     except TimeoutError:
         logger.debug("频道统计 +1 等待文件锁超时，跳过本次更新")
+
+
+def drop_joined_stats(workdir, account: str, kind: str) -> None:
+    """退出频道/群组成功后，把该账号的统计就地 -1（与加入的 +1 对称）。"""
+    account = str(account or "").strip()
+    try:
+        rec = _apply_joined_delta(workdir, account, kind, -1)
+    except TimeoutError:
+        logger.debug("频道统计 -1 等待文件锁超时，跳过本次更新")
+        return
+    if rec is None:
+        return
+    kind_name = {
+        "channel": "频道",
+        "supergroup": "超级群组",
+        "group": "基础群",
+    }.get(str(kind or "").lower(), "对话")
+    append_stats_log(
+        workdir,
+        f"[{account}] 已退出{kind_name}，统计 -1："
+        f"频道 {rec.get('channel', 0)}，超级群组 {rec.get('supergroup', 0)}，"
+        f"基础群 {rec.get('basic_group', 0)}（名额 {rec.get('joined', 0)} / "
+        f"{rec.get('limit', _FREE_LIMIT)}）",
+    )
 
 
 def _ordered_records(store: Dict, names: List[str]) -> List[tuple]:
