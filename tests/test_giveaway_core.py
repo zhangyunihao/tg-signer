@@ -6405,6 +6405,70 @@ def test_join_target_type_cache_is_per_account(tmp_path):
     assert any("跳过无效目标 GoodChan" in line for line in logs)
 
 
+def test_engine_restores_persisted_account_limits(tmp_path):
+    """新进程启动时沿用账户页未到期的限流，避免重试被限流账号把等待越拖越长。"""
+    import asyncio
+
+    from tg_signer.giveaway_core import GiveawayEngine
+
+    _ignored, state = _engine(tmp_path)
+    state.set_account_limit("acc", "flood_wait", time.time() + 600, "解析目标 tiantanx")
+    state.set_account_limit("acc2", "join_flood", time.time() + 600, "加入 somechan")
+    state.set_account_limit(
+        "acc3", "join_flood", time.time() + 600, "邀请链接 https://t.me/+abc"
+    )
+    state.set_account_limit("acc4", "peer_flood", time.time() + 600, "强制限流")
+    # 登录/扫描类限流不应影响本轮抽奖操作
+    state.set_account_limit("acc5", "flood_wait", time.time() + 600, "扫描对话")
+
+    engine = GiveawayEngine(state=state)
+    logs: list = []
+    engine.log = logs.append
+    engine._restore_account_limits()
+
+    assert engine._resolve_suspended("acc") is True
+    assert "acc2" in engine._join_suspended
+    assert "acc3" in engine._invite_suspended
+    assert "acc4" in engine._peer_flood_accounts
+    assert "acc5" not in engine._resolve_flood_until
+    assert "acc5" not in engine._join_suspended
+    assert any("沿用账号页未到期的限流状态" in line for line in logs)
+
+    class _CountingClient(JoinClient):
+        def __init__(self):
+            super().__init__()
+            self.resolve_calls = 0
+
+        async def get_chat(self, target):
+            self.resolve_calls += 1
+            return await super().get_chat(target)
+
+    client = _CountingClient()
+    # 解析限流期间直接按临时失败跳过，不再发起 get_chat
+    assert asyncio.run(engine._resolve_join_target_type(client, "tiantanx", "acc")) == (
+        None,
+        True,
+    )
+    assert client.resolve_calls == 0
+
+
+def test_resolve_join_target_type_uses_resolve_pace(tmp_path):
+    """加入目标类型解析也要走账号级节流，避免多账号同时解析同一批目标。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    paced: list = []
+
+    async def fake_pace(account):
+        paced.append(account)
+
+    engine._pace_resolve = fake_pace
+    assert asyncio.run(
+        engine._resolve_join_target_type(JoinClient(), "ChanA", "acc")
+    ) == ("CHANNEL", False)
+    assert paced == ["acc"]
+
+
 def test_verify_after_click_joins_revealed_checklist_and_retries(tmp_path, monkeypatch):
     """点击后才回「您需加入…」清单：就地补加入并重发 start，复核通过。"""
     import asyncio

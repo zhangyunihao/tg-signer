@@ -125,9 +125,9 @@ def save_composite_tasks(
 # 子任务明细与运行日志（内存 runs 已清理、甚至服务重启后也不丢）
 COMBO_PROGRESS_FILE = "webui_combo_progress.json"
 COMBO_PROGRESS_LIMIT = 30
-COMBO_PROGRESS_LOG_LINES = 200
-# 「一键复制」上限：运行中直接读共享输出缓冲，可比页面展示多取一些行
-COMBO_COPY_LOG_LINES = 1000
+COMBO_PROGRESS_LOG_LINES = 500
+# 「一键复制」上限：与进度快照保持一致，统一最多 500 行
+COMBO_COPY_LOG_LINES = 500
 
 # Store 接入：快照在内存里是唯一事实来源，落盘由防抖线程整表替换写回
 COMBO_PROGRESS_DOMAIN = "combo_progress"

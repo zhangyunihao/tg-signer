@@ -27,7 +27,6 @@ from tg_signer.webui import file_snapshot, task_service
 from tg_signer.webui.common import (
     add_dialog_close_button,
     attach_select_all,
-    copy_text_to_clipboard,
     format_duration,
     list_field_summary,
     load_account_parallel_limit,
@@ -38,6 +37,7 @@ from tg_signer.webui.common import (
 from tg_signer.webui.components import (
     LOG_AREA_CLASS,
     LogFullscreen,
+    copy_log_lines,
     exit_fullscreen_button,
 )
 from tg_signer.webui.health import reload_page
@@ -1662,11 +1662,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             ui.button("保存", on_click=_save_settings).props("color=primary")
 
     def copy_log() -> None:
-        if not log_lines:
-            ui.notify("暂无可复制的日志", type="warning")
-            return
-        copy_text_to_clipboard("\n".join(log_lines))
-        ui.notify(f"已复制 {len(log_lines)} 行日志", type="positive")
+        copy_log_lines(log_lines)
 
     def toggle_fullscreen() -> None:
         """切换运行日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""

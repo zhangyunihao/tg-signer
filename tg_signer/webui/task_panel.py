@@ -37,6 +37,7 @@ from tg_signer.webui.combo import (
     schedule_auto_retry,
 )
 from tg_signer.webui.common import (
+    COPY_LOG_MAX_LINES,
     SELECT_ALL_KEY,
     SOURCE_ROOT,
     _assign_to_job,
@@ -3054,8 +3055,8 @@ class TaskRunnerBlock:
         if TaskRunnerBlock.output_lines:
             sections.append(
                 (
-                    "本次运行输出（最近300行）",
-                    "\n".join(self.last_lines(300)),
+                    "本次运行输出（最近500行）",
+                    "\n".join(self.last_lines(COPY_LOG_MAX_LINES)),
                 )
             )
         history_tail = self._load_task_history_tail(15)
@@ -3064,14 +3065,18 @@ class TaskRunnerBlock:
         # 子进程日志相对服务进程 cwd 与工作目录都可能落盘，两处都尝试
         sections.append(
             (
-                "logs/tg-signer.log（工作目录）最近200行",
-                read_file_tail(wd / "logs" / "tg-signer.log"),
+                "logs/tg-signer.log（工作目录）最近500行",
+                read_file_tail(
+                    wd / "logs" / "tg-signer.log", max_lines=COPY_LOG_MAX_LINES
+                ),
             )
         )
         sections.append(
             (
-                "logs/tg-signer.log（服务进程目录）最近200行",
-                read_file_tail(Path("logs") / "tg-signer.log"),
+                "logs/tg-signer.log（服务进程目录）最近500行",
+                read_file_tail(
+                    Path("logs") / "tg-signer.log", max_lines=COPY_LOG_MAX_LINES
+                ),
             )
         )
         copy_text_to_clipboard(build_debug_report(wd, sections))

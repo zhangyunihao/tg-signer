@@ -20,7 +20,7 @@ from typing import Callable, Optional, Sequence
 
 from nicegui import ui
 
-from tg_signer.webui.common import copy_text_to_clipboard
+from tg_signer.webui.common import COPY_LOG_MAX_LINES, copy_text_to_clipboard
 
 # 日志区统一外观与限高；页面可在其后追加自己的类（如 sign-log-area 的移动端限高）
 LOG_AREA_CLASS = "w-full bg-gray-50 rounded-lg border border-gray-200 tgs-log-area"
@@ -87,8 +87,14 @@ def exit_fullscreen_button(on_click) -> ui.button:
     )
 
 
+def tail_log_lines(lines: Sequence[str], limit: int = COPY_LOG_MAX_LINES) -> list[str]:
+    """取日志末尾最多 limit 行，所有复制入口共用同一上限。"""
+    return list(lines)[-limit:]
+
+
 def copy_log_lines(lines: Sequence[str]) -> None:
-    """统一复制提示：无日志时警告，成功后提示复制行数。"""
+    """统一复制提示：最多复制末尾 500 行，无日志时警告。"""
+    lines = tail_log_lines(lines)
     if not lines:
         ui.notify("暂无可复制的日志", type="warning")
         return

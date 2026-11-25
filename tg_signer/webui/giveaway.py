@@ -45,6 +45,7 @@ from tg_signer.webui.activity import (
 )
 from tg_signer.webui.auto_leave import create_auto_leave_task, run_auto_leave_task
 from tg_signer.webui.common import (
+    COPY_LOG_MAX_LINES,
     add_dialog_close_button,
     attach_select_all,
     build_debug_report,
@@ -58,6 +59,7 @@ from tg_signer.webui.common import (
 from tg_signer.webui.components import (
     LOG_AREA_CLASS,
     LogFullscreen,
+    copy_log_lines,
     exit_fullscreen_button,
 )
 from tg_signer.webui.data import load_user_infos
@@ -2796,11 +2798,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         _sync_log_empty()
 
     def copy_log() -> None:
-        if not log_buf:
-            ui.notify("暂无可复制的日志", type="warning")
-            return
-        copy_text_to_clipboard("\n".join(log_buf))
-        ui.notify(f"已复制 {len(log_buf)} 行日志", type="positive")
+        copy_log_lines(log_buf)
 
     def copy_debug_log() -> None:  # tgs-io-allow: 用户点击复制调试日志时一次性读取
         """复制调试日志：环境信息 + 任务配置/状态 + 任务历史 + giveaway.log 尾部。
@@ -2827,8 +2825,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             logger.debug("读取任务历史失败", exc_info=True)
         sections.append(
             (
-                "logs/giveaway.log 最近200行",
-                read_file_tail(wd / "logs" / "giveaway.log"),
+                "logs/giveaway.log 最近500行",
+                read_file_tail(
+                    wd / "logs" / "giveaway.log", max_lines=COPY_LOG_MAX_LINES
+                ),
             )
         )
         copy_text_to_clipboard(build_debug_report(wd, sections))

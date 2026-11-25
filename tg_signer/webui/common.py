@@ -96,12 +96,15 @@ def _assign_to_job(proc: "subprocess.Popen") -> None:
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
+# 所有「复制日志」入口统一最多复制的行数，避免长日志撑爆手机剪贴板/粘贴卡顿
+COPY_LOG_MAX_LINES = 500
+
 
 class UIState:
     def __init__(self) -> None:
         self.workdir: Path = get_workdir(DEFAULT_WORKDIR)
         self.log_path: Path = DEFAULT_LOG_FILE
-        self.log_limit: int = 200
+        self.log_limit: int = COPY_LOG_MAX_LINES
 
     def set_workdir(self, path_str: str) -> None:
         self.workdir = get_workdir(Path(path_str).expanduser())

@@ -1138,6 +1138,9 @@ class GiveawayEngine:
         self._join_events.clear()
         self._last_resolve_at.clear()
         self._last_target_join_at.clear()
+        # 账号级限流跨运行生效：不回填未到期的限流，新任务会立刻重试同一
+        # 被限流账号，Telegram 会把等待时间越罚越长
+        self._restore_account_limits()
         # 监控对象 chat_id -> @username：数字 id 无法直接加入时兜底
         self.chat_usernames = self._normalize_chat_usernames(chat_usernames)
         self._stop = asyncio.Event()
@@ -2521,6 +2524,9 @@ class GiveawayEngine:
             # 直接按临时失败跳过
             return None, True
         try:
+            # 解析目标同样计入账号级最小间隔：一条消息可能挂多个目标，
+            # 多账号在同一秒解析同一批目标最容易触发 420 解析限流
+            await self._pace_resolve(account)
             chat_info = await client.get_chat(target)
             type_name = getattr(getattr(chat_info, "type", None), "name", "") or None
         except Exception as exc:
@@ -2584,6 +2590,64 @@ class GiveawayEngine:
             f"[{account}] 解析目标触发 Telegram 限流（需等待 {wait} 秒），"
             f"暂停该账号目标解析至 {resume:%H:%M:%S}"
         )
+
+    def _restore_account_limits(self) -> None:
+        """把账户页里仍未到期的账号限流回填到本次运行的内存暂停表。
+
+        限流记录是跨进程落盘的（账户页展示用），但运行时暂停表只在内存中；
+        启动时不回填的话，新任务会继续解析/加入被限流的账号，Telegram 会把
+        等待时间越罚越长（几十分钟 → 数小时）。
+        """
+        if self._state is None:
+            return
+        try:
+            limits = self._state.active_account_limits()
+        except Exception:
+            # 限流状态读取失败不应阻塞任务启动，按无历史限流处理
+            logger.debug("读取账号限流状态失败", exc_info=True)
+            return
+        if not limits:
+            return
+        now = time.time()
+        mono = time.monotonic()
+        labels: Dict[str, List[str]] = {}
+        for account, items in limits.items():
+            for item in items:
+                remaining = float(item.get("until") or 0.0) - now
+                if remaining <= 0:
+                    continue
+                kind = str(item.get("kind") or "")
+                note = str(item.get("note") or "")
+                until = mono + remaining
+                if kind == "peer_flood":
+                    self._peer_flood_accounts.add(account)
+                    label = "强制限流"
+                elif kind == "flood_wait" and note.startswith("解析目标"):
+                    self._resolve_flood_until[account] = max(
+                        self._resolve_flood_until.get(account, 0.0), until
+                    )
+                    label = "解析目标"
+                elif kind == "join_flood":
+                    if note.startswith("邀请链接"):
+                        self._invite_suspended[account] = max(
+                            self._invite_suspended.get(account, 0.0), until
+                        )
+                        label = "邀请链接加入"
+                    else:
+                        self._join_suspended[account] = max(
+                            self._join_suspended.get(account, 0.0), until
+                        )
+                        label = "加入"
+                else:
+                    # 登录/扫描/退频道等其它限流不影响本轮抽奖操作
+                    continue
+                labels.setdefault(account, []).append(label)
+        if labels:
+            detail = "、".join(
+                f"{acc}[{'/'.join(dict.fromkeys(parts))}]"
+                for acc, parts in labels.items()
+            )
+            self.log(f"沿用账号页未到期的限流状态：{detail}，到期前跳过对应操作")
 
     def _chat_title(self, message: Any) -> str:
         chat = getattr(message, "chat", None)

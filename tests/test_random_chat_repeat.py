@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from tg_signer.webui import account_queue as aq
 from tg_signer.webui import random_chat
+from tg_signer.webui import task_service as ts
 
 
 class FakeClient:
@@ -124,6 +126,43 @@ async def test_stop_during_wait_ends_task(monkeypatch):
 
     assert events == ["connect", "disconnect"]
     assert any("随机发言已停止" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_queued_task_is_stoppable_without_connecting(monkeypatch):
+    """排队等账号时 queued=True，停止后无需连接即可收尾（支持排队中直接删除）。"""
+    aq.reset()
+
+    def fail_get_client(name, workdir=None):
+        raise AssertionError("排队中的任务不应去连接账号")
+
+    monkeypatch.setattr(random_chat, "get_client", fail_get_client)
+
+    engine = random_chat.RandomChatEngine()
+    logs: list[str] = []
+    # 另一个任务先占住账号，让本任务只能排队
+    holder = ts.TaskService.session("holder", "占用任务", ts.TaskService.TASK_SIGN)
+    assert holder.request(["acc"]) == (["acc"], [])
+    try:
+        assert await engine.start(["acc"], 123, 5, Path("."), logs.append)
+        for _ in range(200):
+            if engine.queued:
+                break
+            await asyncio.sleep(0.01)
+        assert engine.queued is True
+
+        await engine.stop()
+        for _ in range(200):
+            if not engine.running:
+                break
+            await asyncio.sleep(0.01)
+
+        assert engine.running is False
+        assert any("排队中" in line for line in logs)
+        assert any("随机发言已停止" in line for line in logs)
+    finally:
+        holder.release_all()
+        aq.reset()
 
 
 def test_format_wait():

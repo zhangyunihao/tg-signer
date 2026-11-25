@@ -30,13 +30,13 @@ from tg_signer.webui.activity import (
 from tg_signer.webui.common import (
     add_dialog_close_button,
     attach_select_all,
-    copy_text_to_clipboard,
     format_duration,
     list_field_summary,
     load_account_parallel_limit,
     mobile_card_fields,
     with_select_all,
 )
+from tg_signer.webui.components import copy_log_lines
 from tg_signer.webui.data import (
     apply_account_order,
     load_disabled_accounts,
@@ -383,6 +383,11 @@ class RandomChatEngine:
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    @property
+    def queued(self) -> bool:
+        """排队等待账号中（尚未开始本轮发言），可直接停止并删除任务。"""
+        return self.running and bool(self._queue_text)
 
     def _set_queue_text(self, text: str, log: Callable[[str], None]) -> None:
         """记录排队状态；同一轮只提示一次，避免刷屏。"""
@@ -1065,10 +1070,15 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             return _ended_status(tasks.get(name))
         return engine.progress_text() or "运行中"
 
-    def remove_task(name: str) -> None:
-        if task_running(name):
-            ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
-            return
+    async def remove_task(name: str) -> None:
+        engine = get_engine(name)
+        if engine is not None and engine.running:
+            if not engine.queued:
+                ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
+                return
+            # 排队中的任务还没有开始发言（无在途发送），停止等待后直接删除，
+            # 不必先手动点「停止」再删
+            await engine.stop()
         tasks.pop(name, None)
         deleted_names.add(str(name))
         _GLOBAL_ENGINES.pop(engine_key(name), None)
@@ -1448,10 +1458,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 if isinstance(row, dict) and row.get("name"):
                     duplicate_task(str(row["name"]))
 
-            def on_delete_event(e) -> None:
+            async def on_delete_event(e) -> None:
                 row = e.args
                 if isinstance(row, dict) and row.get("name"):
-                    remove_task(str(row["name"]))
+                    await remove_task(str(row["name"]))
 
             table.on("startTask", on_start_event)
             table.on("stopTask", on_stop_event)
@@ -1523,7 +1533,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             ).props("flat dense color=primary")
                             ui.button(
                                 "删除",
-                                on_click=lambda nn=n: remove_task(nn),
+                                on_click=lambda nn=n: asyncio.create_task(
+                                    remove_task(nn)
+                                ),
                             ).props("flat dense color=negative")
                 if len(rows) > 5:
                     if mobile_state["show_all"]:
@@ -1613,11 +1625,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         send_log.clear()
 
     def copy_log() -> None:
-        if not log_buf:
-            ui.notify("暂无可复制的日志", type="warning")
-            return
-        copy_text_to_clipboard("\n".join(log_buf))
-        ui.notify(f"已复制 {len(log_buf)} 行日志", type="positive")
+        copy_log_lines(log_buf)
 
     fullscreen_on = False
 

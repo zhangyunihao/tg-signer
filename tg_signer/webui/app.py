@@ -31,6 +31,7 @@ from tg_signer.webui.combo import (
     hydrate_combo_progress,
 )
 from tg_signer.webui.common import (
+    COPY_LOG_MAX_LINES,
     add_dialog_close_button,
     build_debug_report,
     copy_text_to_clipboard,
@@ -42,6 +43,7 @@ from tg_signer.webui.components import (
     LOG_AREA_CLASS,
     LOG_AREA_STYLE,
     classify_log_line,
+    copy_log_lines,
 )
 from tg_signer.webui.data import (
     DEFAULT_LOG_FILE,
@@ -181,7 +183,7 @@ def log_block(card: Optional[ui.card] = None) -> Callable[[], None]:
             try:
                 state.log_limit = int(limit_input.value or state.log_limit)
             except ValueError:
-                state.log_limit = 200
+                state.log_limit = COPY_LOG_MAX_LINES
             state.set_log_path(log_path_input.value or str(DEFAULT_LOG_FILE))
 
             level = level_toggle.value or "all"
@@ -234,12 +236,8 @@ def log_block(card: Optional[ui.card] = None) -> Callable[[], None]:
             refresh_status(f"文件: {path} | 显示最新 {len(lines)} 行{suffix}")
 
         def copy_logs() -> None:
-            """把当前显示的全部日志行复制到剪贴板（含安全上下文降级方案）。"""
-            if not current_lines:
-                ui.notify("暂无可复制的日志", type="warning")
-                return
-            copy_text_to_clipboard("\n".join(current_lines))
-            ui.notify(f"已复制 {len(current_lines)} 行日志", type="positive")
+            """把当前显示的日志行复制到剪贴板（最多 500 行，含降级方案）。"""
+            copy_log_lines(current_lines)
 
         def copy_debug_info() -> None:
             """复制调试信息：环境头 + 当前日志文件与显示行 + 任务历史。
@@ -250,7 +248,12 @@ def log_block(card: Optional[ui.card] = None) -> Callable[[], None]:
                 ("当前日志文件", str(log_path_input.value or state.log_path))
             ]
             if current_lines:
-                sections.append(("当前显示日志行", "\n".join(current_lines)))
+                sections.append(
+                    (
+                        "当前显示日志行",
+                        "\n".join(current_lines[-COPY_LOG_MAX_LINES:]),
+                    )
+                )
             hist = load_task_history()
             if hist:
                 sections.append(("任务历史（最近10条）", pretty_json(hist[-10:])))

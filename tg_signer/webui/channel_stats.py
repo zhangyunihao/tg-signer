@@ -23,7 +23,6 @@ from tg_signer.utils import atomic_write_json
 from tg_signer.webui import file_snapshot, task_service
 from tg_signer.webui.common import (
     attach_select_all,
-    copy_text_to_clipboard,
     format_duration,
     load_account_parallel_limit,
     state,
@@ -32,6 +31,7 @@ from tg_signer.webui.common import (
 from tg_signer.webui.components import (
     LOG_AREA_CLASS,
     LogFullscreen,
+    copy_log_lines,
     exit_fullscreen_button,
 )
 from tg_signer.webui.data import invalidate_user_infos
@@ -142,7 +142,7 @@ def append_stats_log(workdir, message: str) -> None:
         logger.debug("写入频道统计执行日志失败", exc_info=True)
 
 
-def load_stats_log(workdir, limit: int = 300) -> List[str]:
+def load_stats_log(workdir, limit: int = 500) -> List[str]:
     """读取统计执行日志的最近若干行（文件不存在时返回空列表）。"""
     try:
         text = _stats_log_path(workdir).read_text(encoding="utf-8", errors="ignore")
@@ -665,11 +665,7 @@ def channel_stats_block(workdir) -> None:
     )
 
     def copy_log() -> None:
-        if not log_lines:
-            ui.notify("暂无可复制的日志", type="warning")
-            return
-        copy_text_to_clipboard("\n".join(log_lines))
-        ui.notify(f"已复制 {len(log_lines)} 行日志", type="positive")
+        copy_log_lines(log_lines)
 
     def toggle_fullscreen() -> None:
         """切换日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
@@ -687,7 +683,7 @@ def channel_stats_block(workdir) -> None:
     # shrink-0：弹窗卡片是 flex 列且有 max-height，日志区作为滚动容器
     # 会被压缩到 0 高度（表现为「更新日志」整块不显示），禁止收缩以保证显示
     log_area = (
-        ui.log(max_lines=300)
+        ui.log(max_lines=500)
         .classes(f"{LOG_AREA_CLASS} shrink-0")
         .style("height: 160px")
     )
