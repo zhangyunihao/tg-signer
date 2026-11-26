@@ -34,12 +34,7 @@ from tg_signer.webui.common import (
     mobile_card_result,
     with_select_all,
 )
-from tg_signer.webui.components import (
-    LOG_AREA_CLASS,
-    LogFullscreen,
-    copy_log_lines,
-    exit_fullscreen_button,
-)
+from tg_signer.webui.components import LogPanel, copy_log_lines
 from tg_signer.webui.health import reload_page
 from tg_signer.webui.random_chat import (
     build_account_options,
@@ -78,9 +73,9 @@ _ACTIVE_STOPS: Dict[str, Callable[[], None]] = {}
 # 模块级页面日志缓冲：按 workdir 存储页面级退频道日志，
 # 页面刷新后从这里回放历史日志，运行中任务也能继续往这里追加。
 _LEAVE_GLOBAL_LOGS: Dict[str, List[str]] = {}
-# 模块级活跃 log_area 引用：按 workdir 存储当前页面的 ui.log 对象，
-# 让后台运行的任务能把日志推送到最新页面。
-_LEAVE_ACTIVE_LOG_AREA: Dict[str, "ui.log"] = {}
+# 模块级活跃日志面板引用：按 workdir 存储当前页面的 LogPanel，
+# 让后台运行的任务能把日志推送到最新页面（同时维护空态）。
+_LEAVE_ACTIVE_LOG_AREA: Dict[str, "LogPanel"] = {}
 
 
 def stop_all_leave_tasks(workdir) -> int:
@@ -681,9 +676,9 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         log_lines.append(line)
         if len(log_lines) > 1000:
             del log_lines[:-1000]
-        # 推送到当前活跃页面的 log_area（如果存在）；
+        # 推送到当前活跃页面的日志面板（如果存在）；
         # 后台运行的任务在页面刷新后，会通过 _LEAVE_ACTIVE_LOG_AREA
-        # 找到新页面的 ui.log 对象继续推送。
+        # 找到新页面的 LogPanel 继续推送。
         active_area = _LEAVE_ACTIVE_LOG_AREA.get(wd_key)
         if active_area is not None:
             try:
@@ -1661,33 +1656,29 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             ui.button("取消", on_click=settings_dialog.close).props("flat")
             ui.button("保存", on_click=_save_settings).props("color=primary")
 
+    def clear_log() -> None:
+        log_lines.clear()
+
     def copy_log() -> None:
         copy_log_lines(log_lines)
 
-    def toggle_fullscreen() -> None:
-        """切换运行日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
-        fullscreen.toggle()
-
-    with ui.row().classes("w-full items-center justify-between mt-2"):
-        ui.label("运行日志").classes("font-semibold")
-        with ui.row().classes("gap-1 items-center"):
-            ui.button(icon="content_copy", on_click=copy_log).props(
-                "flat round dense"
-            ).tooltip("一键复制日志")
-            ui.button(icon="fullscreen", on_click=toggle_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
-    log_area = ui.log(max_lines=1000).classes(LOG_AREA_CLASS).style("height: 320px")
-    # 注册当前活跃 log_area：后台运行的任务通过它推送到最新页面
-    _LEAVE_ACTIVE_LOG_AREA[wd_key] = log_area
+    log_panel = LogPanel(
+        "运行日志",
+        max_lines=1000,
+        height=320,
+        empty_text="暂无运行日志，任务开始运行后会显示在这里",
+        title_classes="font-semibold",
+        row_classes="w-full items-center justify-between mt-2",
+        on_copy=copy_log,
+        on_clear=clear_log,
+    )
+    # 注册当前活跃日志区：后台运行的任务通过它推送到最新页面
+    _LEAVE_ACTIVE_LOG_AREA[wd_key] = log_panel
     for line in log_lines:
         try:
-            log_area.push(line)
+            log_panel.push(line)
         except Exception:
             logger.debug("回放历史日志到界面日志区失败", exc_info=True)
-    # 退出全屏悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
-    exit_full_btn = exit_fullscreen_button(toggle_fullscreen)
-    fullscreen = LogFullscreen(log_area, exit_full_btn)
 
     def refresh() -> None:
         render_list()

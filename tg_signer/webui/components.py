@@ -8,7 +8,9 @@
 - ``classify_log_line``：按日志级别返回文字颜色（原先在 app.py 与
   task_panel.py 各复制了一份）
 - ``apply_log_fullscreen`` / ``LogFullscreen``：统一的页面内嵌全屏切换
-- ``log_toolbar`` / ``copy_log_lines``：统一的日志标题行（复制 + 全屏）与复制提示
+- ``LogPanel``：统一日志面板（标题栏按钮 + 日志区 + 空态 + 全屏），
+  各页面只是数据来源与渲染模式不同
+- ``copy_log_lines``：统一的复制提示
 - ``progress_summary``：统一的进度行（标题 + 百分比 + 进度条）
 - ``stop_with_feedback``：统一的「停止中…」等待反馈
 """
@@ -16,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+from html import escape
 from typing import Callable, Optional, Sequence
 
 from nicegui import ui
@@ -102,24 +105,186 @@ def copy_log_lines(lines: Sequence[str]) -> None:
     ui.notify(f"已复制 {len(lines)} 行日志", type="positive")
 
 
-def log_toolbar(
-    title: str,
-    *,
-    on_copy: Callable[[], None],
-    on_fullscreen: Callable[[], None],
-    title_classes: str = "font-semibold text-sm",
-    row_classes: str = "w-full items-center justify-between mt-2",
-) -> None:
-    """统一日志标题行：标题 + 复制/全屏按钮，各页面日志区外观一致。"""
-    with ui.row().classes(row_classes):
-        ui.label(title).classes(title_classes)
-        with ui.row().classes("gap-1 items-center"):
-            ui.button(icon="content_copy", on_click=on_copy).props(
-                "flat round dense"
-            ).tooltip("一键复制日志")
-            ui.button(icon="fullscreen", on_click=on_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
+class LogPanel:
+    """统一日志面板：标题栏（复制/清空/全屏）+ 日志区 + 空态 + 全屏切换。
+
+    各页面只有数据来源与渲染方式不同，按需选择模式：
+
+    - ``mode="log"``：``ui.log`` 追加模式，调用 :meth:`push` 推送新行
+    - ``mode="pre"``：单个 ``<pre>`` 整段就地更新，调用 :meth:`set_lines`
+    - ``mode="lines"``：滚动容器 + 内层列，调用方自行追加带样式的行
+
+    空态统一使用 ``.tgs-log-empty``；点击清空时先执行页面的 ``on_clear``
+    （清理内存缓冲/落盘日志），再重置日志区为空态。
+    """
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        mode: str = "log",
+        max_lines: int = 1000,
+        height: Optional[int] = 320,
+        empty_text: str = "暂无日志输出",
+        empty_min_height: int = 120,
+        title_classes: str = "font-semibold text-sm",
+        row_classes: str = "w-full items-center justify-between mt-1",
+        box_classes: str = "",
+        box_style: str = "",
+        extra_buttons: Optional[Callable[[], None]] = None,
+        copy: bool = True,
+        on_copy: Optional[Callable[[], None]] = None,
+        on_clear: Optional[Callable[[], None]] = None,
+        fullscreen: bool = True,
+    ) -> None:
+        if mode not in ("log", "pre", "lines"):
+            raise ValueError(f"未知日志面板模式: {mode}")
+        self.mode = mode
+        self.max_lines = max_lines
+        self.empty_text = empty_text
+        self.lines: list[str] = []
+        self._pre_body = ""
+        self._has_content = False
+        self._visibility_applied = False
+        style = "; ".join(
+            part
+            for part in (
+                f"height: {height}px" if height else "",
+                box_style,
+            )
+            if part
+        )
+        classes = f"{LOG_AREA_CLASS} {box_classes}".strip()
+
+        with ui.row().classes(row_classes):
+            self.title_label = ui.label(title).classes(title_classes)
+            with ui.row().classes("gap-1 items-center"):
+                if extra_buttons is not None:
+                    extra_buttons()
+                if copy:
+                    ui.button(
+                        icon="content_copy",
+                        on_click=on_copy or (lambda: copy_log_lines(self.lines)),
+                    ).props("flat round dense").tooltip("一键复制日志")
+                if on_clear is not None:
+                    ui.button(
+                        icon="delete_outline",
+                        on_click=lambda: self._clear(on_clear),
+                    ).props("flat round dense").tooltip("清空日志")
+                self._fullscreen_btn = (
+                    ui.button(icon="fullscreen")
+                    .props("flat round dense")
+                    .tooltip("全屏显示")
+                    if fullscreen
+                    else None
+                )
+
+        self.empty = None
+        if mode == "log":
+            self.body = ui.log(max_lines=max_lines).classes(classes)
+            if style:
+                self.body.style(style)
+        elif mode == "pre":
+            self.body = ui.column().classes(f"{classes} gap-0 p-2 font-mono text-sm")
+            self.body.style(
+                "white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto;"
+                + (f" {style}" if style else "")
+            )
+            with self.body:
+                self._pre = (
+                    ui.html(self._empty_html()).classes("w-full").style("margin: 0")
+                )
+        else:
+            self.scroll = ui.scroll_area().classes(classes)
+            if style:
+                self.scroll.style(style)
+            with self.scroll:
+                self.body = (
+                    ui.column()
+                    .classes("w-full gap-0 p-3 font-mono text-sm")
+                    .style("white-space: pre;")
+                )
+
+        if mode != "pre":
+            # 空态与日志区互斥：无日志时不留一个大空框
+            self.empty = (
+                ui.column()
+                .classes("w-full items-center justify-center gap-1 tgs-log-empty")
+                .style(f"min-height: {empty_min_height}px")
+            )
+            with self.empty:
+                ui.icon("article").classes("text-2xl text-gray-400")
+                ui.label(empty_text).classes("text-sm text-gray-500")
+
+        self.fullscreen = None
+        if fullscreen:
+            target = self.scroll if mode == "lines" else self.body
+            self._exit_btn = exit_fullscreen_button(self.toggle_fullscreen)
+            self.fullscreen = LogFullscreen(target, self._exit_btn)
+            self._fullscreen_btn.on_click(self.toggle_fullscreen)
+
+        self.set_has_content(self._has_content)
+
+    def _empty_html(self) -> str:
+        return (
+            '<div class="tgs-log-empty" style="padding:1rem">'
+            f"{escape(self.empty_text)}</div>"
+        )
+
+    def set_has_content(self, has_content: bool) -> None:
+        """切换日志区与空态的显隐（lines 模式控制外层滚动容器）。"""
+        has_content = bool(has_content)
+        changed = has_content != self._has_content or not self._visibility_applied
+        self._has_content = has_content
+        if self.empty is None or not changed:
+            return
+        self._visibility_applied = True
+        target = self.scroll if self.mode == "lines" else self.body
+        target.set_visibility(has_content)
+        self.empty.set_visibility(not has_content)
+
+    def push(self, line: str) -> None:
+        """追加一行（log 模式），同步复制缓存并自动退出空态。"""
+        self.body.push(line)
+        self.lines.append(str(line))
+        if len(self.lines) > self.max_lines:
+            del self.lines[: len(self.lines) - self.max_lines]
+        if not self._has_content:
+            self.set_has_content(True)
+
+    def set_lines(self, lines: Sequence[str]) -> None:
+        """整段替换日志内容（pre 模式）；内容未变化时不触发 DOM 更新。"""
+        rows = [str(x) for x in lines][-self.max_lines :]
+        body = "\n".join(escape(line) for line in rows)
+        self.lines = rows
+        if body == self._pre_body:
+            return
+        self._pre_body = body
+        self._pre.set_content(f"<pre>{body}</pre>" if body else self._empty_html())
+        self._pre.update()
+
+    def clear_display(self) -> None:
+        """清空日志区并回到空态（不触碰页面的数据源）。"""
+        if self.mode == "pre":
+            self.set_lines([])
+            return
+        self.body.clear()
+        self.lines.clear()
+        self.body.update()
+        self.set_has_content(False)
+
+    def _clear(self, callback: Callable[[], None]) -> None:
+        callback()
+        self.clear_display()
+
+    def set_title(self, text: str) -> None:
+        self.title_label.set_text(text)
+        self.title_label.update()
+
+    def toggle_fullscreen(self) -> None:
+        """切换日志区全屏态（右上角退出按钮由 LogFullscreen 维护）。"""
+        if self.fullscreen is not None:
+            self.fullscreen.toggle()
 
 
 def progress_summary(

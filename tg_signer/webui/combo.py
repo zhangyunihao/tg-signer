@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta
-from html import escape
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -49,12 +48,9 @@ from tg_signer.webui.common import (
     with_select_all,
 )
 from tg_signer.webui.components import (
-    LOG_AREA_CLASS,
     LOG_AREA_STYLE,
-    LogFullscreen,
+    LogPanel,
     copy_log_lines,
-    exit_fullscreen_button,
-    log_toolbar,
     progress_summary,
     stop_with_feedback,
 )
@@ -325,6 +321,20 @@ class _SharedRunner:
         return TaskRunnerBlock.output_lines
 
     @staticmethod
+    def clear_output_lines(prefix: str) -> None:
+        """清空共享输出缓冲中指定前缀的行（进度页只清本任务的日志）。"""
+        from tg_signer.webui.task_panel import TaskRunnerBlock
+
+        buf = TaskRunnerBlock.output_lines
+        kept = [line for line in buf if not line.startswith(prefix)]
+        if len(kept) == len(buf):
+            return
+        buf.clear()
+        buf.extend(kept)
+        # 缓冲被重排，主控台日志区的行序号映射失效：通知各页面全量重绘
+        TaskRunnerBlock._clear_seq += 1
+
+    @staticmethod
     def drain_output() -> None:
         """收集服务进程内各运行任务的输出（与主控台是否打开无关）。"""
         from tg_signer.webui.task_panel import TaskRunnerBlock
@@ -564,6 +574,14 @@ def combo_retry_log_lines(
     """该记录失败项重试产生的日志（最近的 limit 行）。"""
     with _retry_lock:
         return list(_retry_logs.get(record_id) or [])[-limit:]
+
+
+def clear_combo_retry_logs(record_id: str) -> None:
+    """清空该记录的重试日志缓存（进度页「清空日志」使用）。"""
+    if not record_id:
+        return
+    with _retry_lock:
+        _retry_logs.pop(record_id, None)
 
 
 def _combo_run_active(record_id: str) -> bool:
@@ -4505,55 +4523,57 @@ def _build_progress_page(record_id: str) -> None:
 
     # 运行日志区常驻页面：轮询只就地更新文本，不随进度卡片重建，
     # 这样移动端阅读日志时滚动条不会被重置回顶部。
-    log_state: dict = {"lines": [], "body": None}
+    snap_cache: dict = {"logs": None}
 
     def copy_log() -> None:
         """复制日志：运行中最多取 COMBO_COPY_LOG_LINES 行，结束后用已加载的快照日志。"""
         run = view.runner.runs.get(record_id)
         if run is None:
-            copy_log_lines(log_state["lines"])
+            copy_log_lines(log_panel.lines)
             return
         name = str((run.get("record") or {}).get("task_name") or "")
         copy_log_lines(view._combo_log_lines(name, COMBO_COPY_LOG_LINES))
 
-    log_toolbar(
+    def clear_log() -> None:
+        """清空本任务的运行日志：运行中清共享缓冲，结束后清快照与重试日志缓存。"""
+        run = view.runner.runs.get(record_id)
+        name = str((run.get("record") or {}).get("task_name") or "") if run else ""
+        if not name:
+            name = str((record or {}).get("task_name") or "")
+        if name:
+            view.clear_output_lines(f"[{name}:")
+        clear_combo_retry_logs(record_id)
+        store = load_combo_progress(view.workdir) or {}
+        snap = store.get(record_id)
+        if isinstance(snap, dict) and snap.get("logs"):
+            snap["logs"] = []
+            save_combo_progress(store, view.workdir)
+        snap_cache["logs"] = []
+        ui.notify("已清空运行日志", type="positive")
+
+    # pre-wrap：保留日志缩进但允许长行折行，避免移动端横向溢出
+    log_panel = LogPanel(
         "运行日志",
-        on_copy=copy_log,
-        on_fullscreen=lambda: fullscreen.toggle(),
+        mode="pre",
+        max_lines=COMBO_PROGRESS_LOG_LINES,
+        height=None,
+        box_classes="tgs-combo-logbox",
+        box_style=LOG_AREA_STYLE,
         title_classes="text-xs font-semibold text-gray-600",
         row_classes="w-full items-center justify-between mt-1",
+        on_copy=copy_log,
+        on_clear=clear_log,
     )
-    # pre-wrap：保留日志缩进但允许长行折行，避免移动端横向溢出
-    log_box = (
-        ui.column()
-        .classes(f"{LOG_AREA_CLASS} gap-0 p-2 font-mono text-sm tgs-combo-logbox")
-        .style(
-            f"white-space: pre-wrap; overflow-wrap: anywhere; "
-            f"{LOG_AREA_STYLE}; overflow-y: auto;"
-        )
-    )
-    with log_box:
-        # 整段日志用一个 <pre> 渲染，元素数始终为 1
-        log_pre = (
-            ui.html(
-                '<div class="tgs-log-empty" style="padding:1rem">暂无日志输出</div>'
-            )
-            .classes("w-full")
-            .style("margin: 0")
-        )
-    # 退出全屏悬浮按钮：默认隐藏，全屏时 fixed 显示在视口右上角
-    log_exit = exit_fullscreen_button(lambda: fullscreen.toggle())
-    fullscreen = LogFullscreen(log_box, log_exit)
 
     def snapshot_log_lines() -> list[str]:
         """已结束任务的快照日志；只读一次快照文件，重试日志另行拼接。"""
-        cached = log_state.get("snap_logs")
+        cached = snap_cache.get("logs")
         if cached is None:
             snap = (load_combo_progress(view.workdir) or {}).get(record_id) or {}
             cached = [str(x) for x in (snap.get("logs") or [])][
                 -COMBO_PROGRESS_LOG_LINES:
             ]
-            log_state["snap_logs"] = cached
+            snap_cache["logs"] = cached
         return cached
 
     def update_log() -> None:
@@ -4571,18 +4591,7 @@ def _build_progress_page(record_id: str) -> None:
             lines = (snapshot_log_lines() + combo_retry_log_lines(record_id))[
                 -COMBO_PROGRESS_LOG_LINES:
             ]
-        body = "\n".join(escape(line) for line in lines)
-        log_state["lines"] = lines
-        if body == log_state["body"]:
-            return
-        log_state["body"] = body
-        if body:
-            log_pre.set_content(f"<pre>{body}</pre>")
-        else:
-            log_pre.set_content(
-                '<div class="tgs-log-empty" style="padding:1rem">暂无日志输出</div>'
-            )
-        log_pre.update()
+        log_panel.set_lines(lines)
 
     async def stop_task() -> None:
         outcome, stopped = await view._stop_shared(record_id)

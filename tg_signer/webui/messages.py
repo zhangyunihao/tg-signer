@@ -40,7 +40,7 @@ from tg_signer.webui.activity import (
     should_poll,
 )
 from tg_signer.webui.common import add_dialog_close_button, state
-from tg_signer.webui.components import LOG_AREA_CLASS
+from tg_signer.webui.components import LogPanel
 from tg_signer.webui.giveaway import (
     channel_title_map,
     extract_win_prize,
@@ -643,9 +643,7 @@ def _build_center_page() -> None:
         retrying["on"] = True
         retry_all_btn.set_text("重发中…")
         # 清空日志区并打开弹窗：只显示本轮输出（落盘文件保留历史，可回看）
-        retry_all_log_view.clear()
-        retry_all_log_view.set_visibility(True)
-        retry_all_log_empty.set_visibility(False)
+        retry_all_log_panel.clear_display()
         retry_all_log_dialog.open()  # tgs-io-allow: NiceGUI 弹窗 open()，非文件 IO
         try:
 
@@ -653,7 +651,7 @@ def _build_center_page() -> None:
                 retry_all_btn.set_text(f"重发中 {idx}/{total}")
 
             def _on_log(line: str) -> None:
-                retry_all_log_view.push(line)
+                retry_all_log_panel.push(line)
 
             ok_count, failures = await retry_all_speak_alerts(
                 state.workdir, alerts=alerts, on_progress=_on_progress, on_log=_on_log
@@ -879,29 +877,26 @@ def _build_center_page() -> None:
         ui.card().classes("w-full max-w-2xl"),
     ):
         add_dialog_close_button(retry_log_dialog)
-        retry_log_title = ui.label("重试日志").classes("text-lg font-semibold")
-        retry_log_view = (
-            ui.log(max_lines=500).classes(LOG_AREA_CLASS).style("height: 320px")
+        retry_log_panel = LogPanel(
+            "重试日志",
+            max_lines=500,
+            height=320,
+            empty_text="暂无重试日志",
+            title_classes="text-lg font-semibold",
+            row_classes="w-full items-center justify-between",
+            fullscreen=False,
         )
-        retry_log_empty = (
-            ui.label("暂无重试日志")
-            .classes("w-full text-sm tgs-log-empty")
-            .style("padding: 1rem")
-        )
-        retry_log_empty.set_visibility(False)
 
     def open_retry_log(alert: dict) -> None:
         """弹窗展示该提醒的历次重试日志（无日志时提示空）。"""
         lines = load_speak_retry_logs(state.workdir).get(speak_retry_log_key(alert), [])
-        retry_log_title.set_text(
+        retry_log_panel.set_title(
             f"重试日志 · 账号 {alert.get('account') or ''}"
             f"「{alert.get('group') or ''}」"
         )
-        retry_log_view.clear()
-        retry_log_view.set_visibility(bool(lines))
-        retry_log_empty.set_visibility(not lines)
+        retry_log_panel.clear_display()
         for line in lines:
-            retry_log_view.push(line)
+            retry_log_panel.push(line)
         retry_log_dialog.open()
 
     # 批量重发日志弹窗：重发过程中点顶部「重发中 x/y」打开，
@@ -913,25 +908,22 @@ def _build_center_page() -> None:
         ui.card().classes("w-full max-w-2xl"),
     ):
         add_dialog_close_button(retry_all_log_dialog)
-        ui.label("重发口令日志").classes("text-lg font-semibold")
-        retry_all_log_view = (
-            ui.log(max_lines=1000).classes(LOG_AREA_CLASS).style("height: 360px")
+        retry_all_log_panel = LogPanel(
+            "重发口令日志",
+            max_lines=1000,
+            height=360,
+            empty_text="暂无重发日志",
+            title_classes="text-lg font-semibold",
+            row_classes="w-full items-center justify-between",
+            fullscreen=False,
         )
-        retry_all_log_empty = (
-            ui.label("暂无重发日志")
-            .classes("w-full text-sm tgs-log-empty")
-            .style("padding: 1rem")
-        )
-        retry_all_log_empty.set_visibility(False)
 
     def open_retry_all_log() -> None:
         """弹窗展示批量重发日志（正在重发时打开可看到实时追加的进度）。"""
         lines = load_speak_batch_log(state.workdir)
-        retry_all_log_view.clear()
-        retry_all_log_view.set_visibility(bool(lines))
-        retry_all_log_empty.set_visibility(not lines)
+        retry_all_log_panel.clear_display()
         for line in lines:
-            retry_all_log_view.push(line)
+            retry_all_log_panel.push(line)
         retry_all_log_dialog.open()  # tgs-io-allow: NiceGUI 对话框 open()，非文件 IO
 
     # 待发口令弹窗：点击「重发口令」先列出全部待发口令并支持勾选，

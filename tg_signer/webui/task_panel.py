@@ -57,11 +57,11 @@ from tg_signer.webui.common import (
     with_select_all,
 )
 from tg_signer.webui.components import (
-    LOG_AREA_CLASS,
     LOG_AREA_STYLE,
     STOPPING_STATUS,
-    LogFullscreen,
+    LogPanel,
     classify_log_line,
+    copy_log_lines,
     stop_with_feedback,
 )
 from tg_signer.webui.data import (
@@ -647,27 +647,22 @@ class TaskRunnerBlock:
         self.history_table.on("duplicateTask", self._on_duplicate_event)
         self.history_table.on("detailTask", self._on_detail_event)
 
-        with ui.row().classes("w-full items-center justify-between"):
-            ui.label("实时输出").classes("text-md font-semibold")
-            ui.button(icon="fullscreen", on_click=self._toggle_log_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
-
-        self.log_area = ui.scroll_area().classes(f"{LOG_AREA_CLASS} sign-log-area")
-        self.log_area.style(LOG_AREA_STYLE)
-        with self.log_area:
-            self.log_list = (
-                ui.column()
-                .classes("w-full gap-0 p-3 font-mono text-sm")
-                .style("white-space: pre;")
-            )
-        # 退出全屏悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
-        self._log_exit_btn = (
-            ui.button(icon="close", on_click=self._toggle_log_fullscreen)
-            .props("flat round dense unelevated")
-            .classes("tgs-log-exit-full")
+        self.log_panel = LogPanel(
+            "实时输出",
+            mode="lines",
+            height=None,
+            box_classes="sign-log-area",
+            box_style=LOG_AREA_STYLE,
+            empty_text="暂无实时输出，任务开始运行后会显示在这里",
+            title_classes="text-md font-semibold",
+            row_classes="w-full items-center justify-between",
+            on_copy=lambda: copy_log_lines(
+                TaskRunnerBlock.last_lines(COPY_LOG_MAX_LINES)
+            ),
+            on_clear=self.clear_log,
         )
-        self._log_fullscreen = LogFullscreen(self.log_area, self._log_exit_btn)
+        self.log_area = self.log_panel.scroll
+        self.log_list = self.log_panel.body
         # 增量渲染状态：记录 DOM 中已渲染的 label 与行序号/清空代次
         self._rendered_labels: deque[ui.label] = deque()
         self._last_render_seq: Optional[int] = None
@@ -2819,6 +2814,7 @@ class TaskRunnerBlock:
             while len(self._rendered_labels) > TaskRunnerBlock.MAX_RENDER_LINES:
                 self._rendered_labels.popleft().delete()
             self.log_list.update()
+        self.log_panel.set_has_content(bool(self._rendered_labels))
 
     @classmethod
     def _release_finished_account_leases(cls, run: dict) -> None:
@@ -3053,11 +3049,8 @@ class TaskRunnerBlock:
         self.log_list.clear()
         self._rendered_labels.clear()
         self._last_render_seq = None
+        self._last_clear_seq = TaskRunnerBlock._clear_seq
         self.log_list.update()
-
-    def _toggle_log_fullscreen(self) -> None:
-        """切换实时输出全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
-        self._log_fullscreen.toggle()
 
     def _load_task_history_tail(self, limit: int) -> str:
         """取任务历史尾部记录（Store 模式下为内存快照，不读文件）。"""

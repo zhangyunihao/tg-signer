@@ -696,6 +696,31 @@ def test_drain_output_collects_logs_without_dashboard_polling():
         TaskRunnerBlock._line_seq = saved_seq
 
 
+def test_clear_output_lines_only_removes_matching_task():
+    """进度页「清空日志」只清本任务的共享缓冲行，其他任务日志保留。"""
+    saved_lines = list(TaskRunnerBlock.output_lines)
+    saved_seq = TaskRunnerBlock._line_seq
+    saved_clear_seq = TaskRunnerBlock._clear_seq
+    try:
+        TaskRunnerBlock.output_lines.clear()
+        TaskRunnerBlock.output_lines.extend(
+            ["[组合A:alice] 开始", "[组合B:bob] 开始", "[组合A:alice] 结束"]
+        )
+
+        from tg_signer.webui.combo import _SharedRunner
+
+        _SharedRunner.clear_output_lines("[组合A:")
+
+        assert list(TaskRunnerBlock.output_lines) == ["[组合B:bob] 开始"]
+        # 缓冲被重排：代次递增，主控台日志区会全量重绘
+        assert TaskRunnerBlock._clear_seq == saved_clear_seq + 1
+    finally:
+        TaskRunnerBlock.output_lines.clear()
+        TaskRunnerBlock.output_lines.extend(saved_lines)
+        TaskRunnerBlock._line_seq = saved_seq
+        TaskRunnerBlock._clear_seq = saved_clear_seq
+
+
 def test_pending_accounts_launch_without_browser_session(monkeypatch):
     """服务端补位：没有任何浏览器会话时（ui.notify 抛 RuntimeError）仍要拉起账号。
 

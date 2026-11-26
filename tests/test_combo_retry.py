@@ -399,6 +399,18 @@ def test_retry_logs_are_kept_per_record_after_job_ends():
     assert combo.combo_retry_log_lines("missing") == []
 
 
+def test_clear_retry_logs_only_clears_target_record():
+    combo._append_retry_log("rid-clear", "[任务:alice] 重试开始")
+    combo._append_retry_log("rid-keep", "[任务:bob] 重试开始")
+
+    combo.clear_combo_retry_logs("rid-clear")
+
+    assert combo.combo_retry_log_lines("rid-clear") == []
+    assert combo.combo_retry_log_lines("rid-keep") == ["[任务:bob] 重试开始"]
+    # 空记录 id 与已不存在的记录都不报错
+    combo.clear_combo_retry_logs("")
+
+
 def test_retry_logs_truncate_and_evict_oldest_record():
     rid = "rid-truncate"
     for i in range(combo._RETRY_LOG_LINES + 10):

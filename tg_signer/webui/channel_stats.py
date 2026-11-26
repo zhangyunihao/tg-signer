@@ -28,12 +28,7 @@ from tg_signer.webui.common import (
     state,
     with_select_all,
 )
-from tg_signer.webui.components import (
-    LOG_AREA_CLASS,
-    LogFullscreen,
-    copy_log_lines,
-    exit_fullscreen_button,
-)
+from tg_signer.webui.components import LogPanel, copy_log_lines
 from tg_signer.webui.data import invalidate_user_infos
 from tg_signer.webui.random_chat import build_account_options, list_session_names
 from tg_signer.webui.theme import MOBILE_DESIGN_CSS
@@ -140,6 +135,14 @@ def append_stats_log(workdir, message: str) -> None:
             fp.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
     except Exception:
         logger.debug("写入频道统计执行日志失败", exc_info=True)
+
+
+def clear_stats_log(workdir) -> None:
+    """清空统计执行日志文件（日志区「清空日志」使用）。"""
+    try:
+        _stats_log_path(workdir).unlink(missing_ok=True)
+    except OSError:
+        logger.debug("清空频道统计执行日志失败", exc_info=True)
 
 
 def load_stats_log(workdir, limit: int = 500) -> List[str]:
@@ -422,7 +425,7 @@ def channel_stats_block(workdir) -> None:
         line = f"{datetime.now():%H:%M:%S} {message}"
         log_lines.append(line)
         try:
-            log_area.push(line)
+            log_panel.push(line)
         except Exception:
             logger.debug("推送频道统计日志失败", exc_info=True)
         # 同步落盘：弹窗重开、页面刷新后仍能看到上次执行日志
@@ -664,39 +667,33 @@ def channel_stats_block(workdir) -> None:
         file_snapshot.subscribe("channel_stats", _apply_snapshot)
     )
 
+    def clear_log() -> None:
+        log_lines.clear()
+        clear_stats_log(workdir)
+
     def copy_log() -> None:
         copy_log_lines(log_lines)
 
-    def toggle_fullscreen() -> None:
-        """切换日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
-        fullscreen.toggle()
-
-    with ui.row().classes("w-full items-center justify-between mt-2"):
-        ui.label("更新日志").classes("font-semibold text-sm")
-        with ui.row().classes("gap-1 items-center"):
-            ui.button(icon="content_copy", on_click=copy_log).props(
-                "flat round dense"
-            ).tooltip("一键复制日志")
-            ui.button(icon="fullscreen", on_click=toggle_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
     # shrink-0：弹窗卡片是 flex 列且有 max-height，日志区作为滚动容器
     # 会被压缩到 0 高度（表现为「更新日志」整块不显示），禁止收缩以保证显示
-    log_area = (
-        ui.log(max_lines=500)
-        .classes(f"{LOG_AREA_CLASS} shrink-0")
-        .style("height: 160px")
+    log_panel = LogPanel(
+        "更新日志",
+        max_lines=500,
+        height=160,
+        empty_text="暂无更新日志，点「更新统计」开始扫描",
+        title_classes="font-semibold text-sm",
+        row_classes="w-full items-center justify-between mt-2",
+        box_classes="shrink-0",
+        on_copy=copy_log,
+        on_clear=clear_log,
     )
     # 回放上次执行日志：否则重新打开弹窗日志区总是空白
     for line in load_stats_log(workdir):
         try:
-            log_area.push(line)
+            log_panel.push(line)
             log_lines.append(line)
         except Exception:
             logger.debug("回放频道统计执行日志失败", exc_info=True)
-    # 退出全屏悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
-    exit_full_btn = exit_fullscreen_button(toggle_fullscreen)
-    fullscreen = LogFullscreen(log_area, exit_full_btn)
 
 
 # 频道统计独立页面：与主控台同源的浅色渐变背景 + 白色卡片风格

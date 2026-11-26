@@ -56,12 +56,7 @@ from tg_signer.webui.common import (
     read_file_tail,
     with_select_all,
 )
-from tg_signer.webui.components import (
-    LOG_AREA_CLASS,
-    LogFullscreen,
-    copy_log_lines,
-    exit_fullscreen_button,
-)
+from tg_signer.webui.components import LogPanel, copy_log_lines
 from tg_signer.webui.data import load_user_infos
 from tg_signer.webui.giveaway_process import GiveawayTaskRunner
 from tg_signer.webui.random_chat import (
@@ -2793,9 +2788,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
 
     def clear_log() -> None:
         log_buf.clear()
-        _seen["n"] = len(log_buf)
-        send_log.clear()
-        _sync_log_empty()
+        _seen["n"] = 0
 
     def copy_log() -> None:
         copy_log_lines(log_buf)
@@ -2837,56 +2830,30 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             type="positive",
         )
 
-    def toggle_fullscreen() -> None:
-        """切换共用日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
-        fullscreen.toggle()
+    def debug_log_button() -> None:
+        ui.button("复制调试信息", icon="bug_report", on_click=copy_debug_log).props(
+            "flat dense"
+        ).tooltip("复制环境信息+任务配置+任务历史+日志文件，粘贴到电脑排查复现")
 
-    with ui.row().classes("w-full items-center justify-between"):
-        ui.label("共用日志（所有任务）").classes("font-semibold")
-        with ui.row().classes("gap-1 items-center"):
-            ui.button("复制调试信息", icon="bug_report", on_click=copy_debug_log).props(
-                "flat dense"
-            ).tooltip("复制环境信息+任务配置+任务历史+日志文件，粘贴到电脑排查复现")
-            ui.button(icon="content_copy", on_click=copy_log).props(
-                "flat round dense"
-            ).tooltip("复制运行日志")
-            ui.button(icon="delete_outline", on_click=clear_log).props(
-                "flat round dense"
-            ).tooltip("清空日志")
-            ui.button(icon="fullscreen", on_click=toggle_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
-    send_log = ui.log(max_lines=1000).classes(LOG_AREA_CLASS).style("height: 320px")
-    # 无日志时不再留一个 370px 高的空框：换成统一空态（图标 + 一句话），
-    # 高度自适应到约 120px；有日志后切回日志区
-    log_empty = (
-        ui.column()
-        .classes("w-full items-center justify-center gap-1 tgs-log-empty")
-        .style("min-height: 120px")
+    log_panel = LogPanel(
+        "共用日志（所有任务）",
+        max_lines=1000,
+        height=320,
+        empty_text="暂无共用日志，任务开始运行后会显示在这里",
+        title_classes="font-semibold",
+        row_classes="w-full items-center justify-between",
+        extra_buttons=debug_log_button,
+        on_copy=copy_log,
+        on_clear=clear_log,
     )
-    with log_empty:
-        ui.icon("article").classes("text-2xl text-gray-400")
-        ui.label("暂无共用日志，任务开始运行后会显示在这里").classes(
-            "text-sm text-gray-500"
-        )
     log_buf = _GLOBAL_LOGS.setdefault(wd_key, [])
     _seen = {"n": len(log_buf)}
 
-    def _sync_log_empty() -> None:
-        has_log = bool(log_buf)
-        send_log.set_visibility(has_log)
-        log_empty.set_visibility(not has_log)
-
-    _sync_log_empty()
     for line in log_buf:
         try:
-            send_log.push(line)
+            log_panel.push(line)
         except Exception:
             logger.debug("回放历史日志到界面日志区失败", exc_info=True)
-
-    # 退出全屏的悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
-    exit_full_btn = exit_fullscreen_button(toggle_fullscreen)
-    fullscreen = LogFullscreen(send_log, exit_full_btn)
 
     client = ui.context.client
 
@@ -2941,10 +2908,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 with client:
                     for line in new_lines:
                         try:
-                            send_log.push(line)
+                            log_panel.push(line)
                         except Exception:
                             logger.debug("推送新日志到界面日志区失败", exc_info=True)
-                    _sync_log_empty()
             except Exception:
                 failures += 1
                 logger.exception("抽奖面板轮询刷新失败（连续 %s 次）", failures)

@@ -36,7 +36,7 @@ from tg_signer.webui.common import (
     mobile_card_fields,
     with_select_all,
 )
-from tg_signer.webui.components import copy_log_lines
+from tg_signer.webui.components import LogPanel, copy_log_lines
 from tg_signer.webui.data import (
     apply_account_order,
     load_disabled_accounts,
@@ -1621,52 +1621,27 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
     def clear_log() -> None:
         log_buf.clear()
-        _seen["n"] = len(log_buf)
-        send_log.clear()
+        _seen["n"] = 0
 
     def copy_log() -> None:
         copy_log_lines(log_buf)
 
-    fullscreen_on = False
-
-    def toggle_fullscreen() -> None:
-        """切换共用日志全屏态：日志区 fixed 铺满视口，右上角显示退出按钮。"""
-        nonlocal fullscreen_on
-        fullscreen_on = not fullscreen_on
-        if fullscreen_on:
-            send_log.classes(add="tgs-page-log-fullscreen")
-            exit_full_btn.classes(add="tgs-log-exit-visible")
-        else:
-            send_log.classes(remove="tgs-page-log-fullscreen")
-            exit_full_btn.classes(remove="tgs-log-exit-visible")
-        send_log.update()
-        exit_full_btn.update()
-
-    with ui.row().classes("w-full items-center justify-between"):
-        ui.label("共用日志（所有任务）").classes("font-semibold")
-        with ui.row().classes("gap-1 items-center"):
-            ui.button(icon="content_copy", on_click=copy_log).props(
-                "flat round dense"
-            ).tooltip("一键复制日志")
-            ui.button(icon="delete_outline", on_click=clear_log).props(
-                "flat round dense"
-            ).tooltip("清空日志")
-            ui.button(icon="fullscreen", on_click=toggle_fullscreen).props(
-                "flat round dense"
-            ).tooltip("全屏显示")
-    send_log = ui.log(max_lines=1000).classes("w-full h-40")
+    log_panel = LogPanel(
+        "共用日志（所有任务）",
+        max_lines=1000,
+        height=160,
+        empty_text="暂无共用日志，任务开始运行后会显示在这里",
+        title_classes="font-semibold",
+        row_classes="w-full items-center justify-between",
+        on_copy=copy_log,
+        on_clear=clear_log,
+    )
     log_buf = _GLOBAL_LOGS.setdefault(wd_key, [])
     _seen = {"n": len(log_buf)}
-    # 退出全屏悬浮按钮：仅全屏时 fixed 显示在视口右上角，平时不占布局
-    exit_full_btn = (
-        ui.button(icon="close", on_click=toggle_fullscreen)
-        .props("flat round dense unelevated")
-        .classes("tgs-log-exit-full")
-    )
 
     for line in log_buf:
         try:
-            send_log.push(line)
+            log_panel.push(line)
         except Exception:
             logger.debug("回放历史日志到界面日志区失败", exc_info=True)
 
@@ -1721,7 +1696,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 with client:
                     for line in new_lines:
                         try:
-                            send_log.push(line)
+                            log_panel.push(line)
                         except Exception:
                             logger.debug("推送新日志到界面日志区失败", exc_info=True)
             except Exception:
