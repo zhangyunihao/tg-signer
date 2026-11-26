@@ -33,6 +33,7 @@ from tg_signer.webui.combo import (
     giveaway_progress_text,
     load_composite_tasks,
     normalize_auto_retry_times,
+    parse_chat_error_reason,
     parse_giveaway_chat_marker,
     schedule_auto_retry,
 )
@@ -1299,6 +1300,8 @@ class TaskRunnerBlock:
                 "next_run": None,
                 # 当前抽奖子任务里已成功的频道（用于失败结束时推算剩余频道）
                 "chat_ok": [],
+                # 紧邻 [频道失败] 标记之前的错误行，归到该频道上供进度页查看
+                "chat_error": "",
             }
             try:
                 # 该账号分配到错峰延迟时，通过独立 env 下发给子进程
@@ -1493,6 +1496,7 @@ class TaskRunnerBlock:
                 stats["sub_joined"] = 0
                 stats["sub_rounds"] = 0
                 stats["chat_ok"] = []
+                stats["chat_error"] = ""
                 total_chats = sub_chat_totals.get(label)
                 if total_chats:
                     row = detail_rows[-1]
@@ -1530,6 +1534,7 @@ class TaskRunnerBlock:
                             row["chat_done"] = int(row.get("chat_total") or 0)
                             row["failed_chats"] = []
                             row["unfinished_chats"] = []
+                            row["chat_errors"] = {}
                         else:
                             all_chats = (
                                 sub_chats_by_label.get(str(row.get("chat") or "")) or []
@@ -1551,6 +1556,13 @@ class TaskRunnerBlock:
                                     if c not in ok_chats
                                 ]
                             row["chat_done"] = len(ok_chats)
+                            # 只保留仍失败频道的错误原因（失败的频道已成功则丢弃）
+                            failed_now = set(row.get("failed_chats") or [])
+                            row["chat_errors"] = {
+                                str(k): str(v)
+                                for k, v in (row.get("chat_errors") or {}).items()
+                                if k in failed_now and v
+                            }
                         row["note"] = giveaway_progress_text(
                             row,
                             stats.get("sub_joined", 0),
@@ -1667,6 +1679,7 @@ class TaskRunnerBlock:
                         row["chat_total"] = total
                         failed = row.setdefault("failed_chats", [])
                         unfinished = row.setdefault("unfinished_chats", [])
+                        chat_errors = row.setdefault("chat_errors", {})
                         if chat_status == "完成":
                             ok_list = stats.setdefault("chat_ok", [])
                             if chat_label not in ok_list:
@@ -1675,6 +1688,7 @@ class TaskRunnerBlock:
                                 failed.remove(chat_label)
                             if chat_label in unfinished:
                                 unfinished.remove(chat_label)
+                            chat_errors.pop(chat_label, None)
                             row["chat_done"] = len(ok_list)
                         elif chat_status == "未完成":
                             # 网络中断没扫到：单独记录，不算失败（失败列表只
@@ -1683,8 +1697,15 @@ class TaskRunnerBlock:
                                 unfinished.append(chat_label)
                             if chat_label in failed:
                                 failed.remove(chat_label)
-                        elif chat_label not in failed:
-                            failed.append(chat_label)
+                            chat_errors.pop(chat_label, None)
+                        else:
+                            if chat_label not in failed:
+                                failed.append(chat_label)
+                            # 失败原因来自紧邻标记之前的「扫描 X 失败: ...」行
+                            reason = str(stats.get("chat_error") or "").strip()
+                            if reason:
+                                chat_errors[chat_label] = reason
+                        stats["chat_error"] = ""
                         _set_note(
                             giveaway_progress_text(
                                 row,
@@ -1711,6 +1732,10 @@ class TaskRunnerBlock:
                                 stats["sub_rounds"],
                             )
                         )
+                    else:
+                        reason = parse_chat_error_reason(stripped)
+                        if reason:
+                            stats["chat_error"] = reason
             q.put(prefix + line.rstrip("\r\n"))
 
     def _launch_join(

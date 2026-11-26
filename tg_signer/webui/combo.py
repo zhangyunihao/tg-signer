@@ -419,6 +419,25 @@ def parse_giveaway_chat_marker(line: str):
     return match.group(1), int(match.group(2)), int(match.group(3)), label
 
 
+# 频道扫描失败原因：抽奖子进程在打「[频道失败]」标记之前会先输出一行
+# 「扫描 X 失败: 原因」或「网络连续超时，暂停置顶扫描 X」，据此把原因
+# 归到紧随其后的失败频道上，供进度页点击红格查看
+_CHAT_SCAN_FAIL_RE = re.compile(r"扫描 \S+ 失败[:：]\s*(.+)$")
+_CHAT_PINNED_PAUSE = "网络连续超时，暂停置顶扫描"
+_CHAT_ERROR_MAX = 200
+
+
+def parse_chat_error_reason(line: str) -> str:
+    """从抽奖频道扫描日志中提取失败原因；非错误行返回空串。"""
+    text = str(line or "").strip()
+    if _CHAT_PINNED_PAUSE in text:
+        return "网络连续超时，置顶扫描未完成"
+    match = _CHAT_SCAN_FAIL_RE.search(text)
+    if not match:
+        return ""
+    return match.group(1).strip()[:_CHAT_ERROR_MAX]
+
+
 def giveaway_progress_text(row: dict, joined: int = 0, rounds: int = 0) -> str:
     """明细备注：频道级数字进度 + 参与数/扫描轮数（有哪个展示哪个）。"""
     parts: list[str] = []
@@ -502,11 +521,13 @@ class RetryUpdate(tuple):
         chat_done: int | None = None,
         chat_total: int | None = None,
         failed_chats: list[str] | None = None,
+        chat_errors: dict[str, str] | None = None,
     ):
         obj = super().__new__(cls, (status, note))
         obj.chat_done = chat_done
         obj.chat_total = chat_total
         obj.failed_chats = failed_chats
+        obj.chat_errors = chat_errors
         return obj
 
 
@@ -613,6 +634,7 @@ def combo_apply_retry_results(
         meta_failed = getattr(update, "failed_chats", None)
         meta_done = getattr(update, "chat_done", None)
         meta_total = getattr(update, "chat_total", None)
+        meta_errors = getattr(update, "chat_errors", None)
         for row in details or []:
             if (
                 str(row.get("chat") or "") == label
@@ -627,6 +649,9 @@ def combo_apply_retry_results(
                     row["chat_done"] = meta_done
                 if meta_failed is not None:
                     row["failed_chats"] = list(meta_failed)
+                if meta_errors is not None:
+                    # 重试后失败原因以本轮为准，避免点击红格仍显示上一轮的错误
+                    row["chat_errors"] = dict(meta_errors)
                 changed += 1
                 break
     return changed
@@ -1047,6 +1072,8 @@ def _run_account_retry(
             "ok": [],
             "failed": [],
             "unfinished": [],
+            # 失败频道 → 本轮错误原因（来自紧邻 [频道失败] 之前的日志行）
+            "errors": {},
             "done": base_done,
             "base_done": base_done,
             "total": max(total, len(chats)),
@@ -1055,10 +1082,12 @@ def _run_account_retry(
     # 每个失败项各自的频道进度：重试结果只保留真正失败的频道供下一轮收窄
     progress = {key: _channel_state(built) for key, built in items}
 
-    def _channel_note(state: dict | None, base: str) -> tuple[str, list[str] | None]:
-        """把频道进度拼到备注末尾，返回 (备注, 失败频道列表)。"""
+    def _channel_note(
+        state: dict | None, base: str
+    ) -> tuple[str, list[str] | None, dict[str, str] | None]:
+        """把频道进度拼到备注末尾，返回 (备注, 失败频道列表, 失败原因)。"""
         if state is None:
-            return base, None
+            return base, None, None
         failed = [
             c for c in state["all"] if c not in state["ok"]
         ]  # 未完整扫描的频道也算失败
@@ -1071,20 +1100,26 @@ def _run_account_retry(
                 "failed_chats": failed,
             }
         )
-        return (f"{base}（{text}）" if text else base), failed
+        errors = {
+            str(k): str(v)
+            for k, v in (state.get("errors") or {}).items()
+            if k in failed and v
+        }
+        return (f"{base}（{text}）" if text else base), failed, errors
 
     def _failure_update(key: tuple[str, str], base: str):
         """失败结果：抽奖子任务附带已扫描频道与剩余失败频道。"""
         state = progress.get(key)
         if state is None:
             return ("失败", base)
-        note, failed = _channel_note(state, base)
+        note, failed, errors = _channel_note(state, base)
         return RetryUpdate(
             "失败",
             note,
             chat_done=state["done"],
             chat_total=state["total"],
             failed_chats=failed,
+            chat_errors=errors,
         )
 
     payload = {"subs": spec_subs}
@@ -1132,6 +1167,8 @@ def _run_account_retry(
     pos = 0
     current_key: tuple[str, str] | None = None
     reasons: list[str] = []
+    # 紧邻 [频道失败] 标记之前的错误行，归到该频道上
+    pending_chat_error = {"text": ""}
     try:
         for line in proc.stdout:
             if heartbeat is not None:
@@ -1145,6 +1182,7 @@ def _run_account_retry(
                 current_key = items[pos][0] if pos < len(items) else None
                 pos += 1
                 reasons = []
+                pending_chat_error["text"] = ""
                 # 只有真正轮到这一项执行时才切到「重试中」，其余保持「排队重试中」
                 if current_key is not None:
                     _set_retry_unit_state(record_id, current_key, COMBO_RETRY_RUNNING)
@@ -1174,6 +1212,7 @@ def _run_account_retry(
                             chat_done=state["done"],
                             chat_total=state["total"],
                             failed_chats=[],
+                            chat_errors={},
                         )
                     elif state is not None:
                         state["done"] = min(
@@ -1183,13 +1222,16 @@ def _run_account_retry(
                         reason = combo_failure_reason(reasons) or (
                             f"退出码 {tail}" if tail else "进程退出码非 0"
                         )
-                        note, failed = _channel_note(state, f"重试失败：{reason}")
+                        note, failed, errors = _channel_note(
+                            state, f"重试失败：{reason}"
+                        )
                         updates[key] = RetryUpdate(
                             "失败",
                             note,
                             chat_done=state["done"],
                             chat_total=state["total"],
                             failed_chats=failed,
+                            chat_errors=errors,
                         )
                     elif code_ok:
                         updates[key] = ("成功", "重试成功")
@@ -1216,14 +1258,26 @@ def _run_account_retry(
                         if chat_label in unfinished:
                             unfinished.remove(chat_label)
                         state["done"] = state["base_done"] + len(state["ok"])
+                        state.setdefault("errors", {}).pop(chat_label, None)
                     elif chat_status == "未完成":
                         # 网络中断没扫到：不算失败（重试仍会重跑该频道）
                         if chat_label not in unfinished:
                             unfinished.append(chat_label)
                         if chat_label in state["failed"]:
                             state["failed"].remove(chat_label)
-                    elif chat_label not in state["failed"]:
-                        state["failed"].append(chat_label)
+                        state.setdefault("errors", {}).pop(chat_label, None)
+                    else:
+                        if chat_label not in state["failed"]:
+                            state["failed"].append(chat_label)
+                        if pending_chat_error["text"]:
+                            state.setdefault("errors", {})[chat_label] = (
+                                pending_chat_error["text"]
+                            )
+                    pending_chat_error["text"] = ""
+                else:
+                    reason = parse_chat_error_reason(stripped)
+                    if reason:
+                        pending_chat_error["text"] = reason
                 reasons.append(line.strip())
         proc.wait()
     except Exception as exc:
@@ -2153,11 +2207,15 @@ class ComboTaskBlock:
         "中断": "‖",
         "排队中": "…",
     }
+    # 红格点击弹窗的注入点：仅进度页构建时赋值，其他场景保持 None（格子不可点）
+    _unit_error_opener: Callable | None = None
 
     def __init__(self, runner, workdir: Path | str | None = None) -> None:
         self.runner = runner  # TaskRunnerBlock 实例：复用 _launch/_stop_run/账号发现
         self.workdir = workdir
         self._editing_name: str | None = None  # 非 None 表示正在编辑该组合
+        # 进度矩阵红格点击后的详情弹窗：由进度页构建时注入（无进度页时为 None）
+        self._unit_error_opener: Callable | None = None
         # 连点保护：保存/启动只处理第一次点击，弹窗重新打开时复位
         self._combo_saving = False
         self._new_task_starting = False
@@ -3137,7 +3195,29 @@ class ComboTaskBlock:
                                 self.UNIT_STATUS_GLYPH.get(unit_status, "")
                             ).classes(f"tgs-prog-cell bg-{cell_color}{dark}")
                         cell.tooltip(f"#{idx + 1} · {label}：{unit_status}")
+                        # 失败/未完成（含重试中）的格子可点击：查看具体失败频道与原因
+                        opener = self._unit_error_opener
+                        if opener is not None and unit_status in (
+                            "失败",
+                            "未完成",
+                            COMBO_RETRY_RUNNING,
+                            COMBO_RETRY_QUEUED,
+                        ):
+                            cell.classes("tgs-prog-cell-click")
+                            cell.tooltip(
+                                f"#{idx + 1} · {label}：{unit_status}（点击查看失败频道）"
+                            )
+                            cell.on(
+                                "click",
+                                lambda _=None,
+                                a=acc,
+                                st=unit_status,
+                                lb=label,
+                                op=opener: op(a, st, lb, run),
+                            )
             legend = "▶ 进行中　⟳ 重试中　⏱ 排队重试"
+            if self._unit_error_opener is not None:
+                legend += "　点击红/橙格查看失败频道"
             if any(set(accounts) - members for members in expected):
                 legend = "「–」= 未参与对应子任务　" + legend
             ui.label(legend).classes("text-[10px] text-gray-400")
@@ -3536,6 +3616,8 @@ class ComboTaskBlock:
                     str(d.get("account") or ""),
                     str(d.get("status") or ""),
                     str(d.get("note") or ""),
+                    # 失败原因变化也要落盘，否则点击红格看到的还是旧原因
+                    str(sorted((d.get("chat_errors") or {}).items())),
                 )
                 for d in snap.get("details") or []
             ),
@@ -4257,6 +4339,17 @@ _PROGRESS_PAGE_STYLE = """
     }
     .tgs-prog-cell-dark { color: #4b5563; }
     .tgs-prog-cell .tgs-prog-cell-icon { font-size: 15px; }
+    /* 失败/未完成格可点击查看原因：扩大点击热区到接近 44px，又不改变栅格布局 */
+    .tgs-prog-cell-click {
+        cursor: pointer;
+        position: relative;
+    }
+    .tgs-prog-cell-click::after {
+        content: '';
+        position: absolute;
+        inset: -4px;
+    }
+    .tgs-prog-cell-click:active { opacity: 0.75; }
     .tgs-prog-cell-na {
         background: transparent;
         border: 1px dashed #e5e7eb;
@@ -4720,6 +4813,72 @@ def _build_progress_page(record_id: str) -> None:
             leave_refs["count"] = ui.label("").classes("text-xs text-gray-500 ml-auto")
         leave_refs["body"] = ui.column().classes("w-full gap-1")
     view._leave_detail_opener = open_leave_detail
+
+    # 进度矩阵红格/橙格点击：展示该账号在该子任务下具体失败的频道与错误原因
+    unit_refs: dict = {}
+
+    def open_unit_errors(account: str, status: str, label: str, run: dict) -> None:
+        rows = [
+            d
+            for d in run.get("details") or []
+            if str(d.get("chat") or "") == label
+            and str(d.get("account") or "") == account
+        ]
+        row = (
+            next(
+                (d for d in rows if str(d.get("status") or "") == status),
+                rows[-1] if rows else {},
+            )
+            or {}
+        )
+        unit_refs["title"].text = f"执行详情：{account}"
+        unit_refs["sub"].text = f"{label} · {status}"
+        unit_refs["body"].clear()
+        unfinished = [str(c) for c in (row.get("unfinished_chats") or [])]
+        failed = [
+            str(c) for c in (row.get("failed_chats") or []) if c not in unfinished
+        ]
+        errors = row.get("chat_errors") or {}
+        with unit_refs["body"]:
+            note = str(row.get("note") or "")
+            if note:
+                ui.label(note).classes("text-xs text-gray-600")
+            if not failed and not unfinished:
+                ui.label(
+                    "未记录具体失败频道（可能是子任务整体失败、超时或进程被结束），"
+                    "可展开下方运行日志查看原因。"
+                ).classes("text-xs text-gray-500")
+            for chat in failed:
+                with ui.column().classes("w-full gap-0 py-1 border-b"):
+                    ui.label(chat).classes("text-xs font-medium text-gray-800").style(
+                        "overflow-wrap:anywhere;"
+                    )
+                    ui.label(
+                        str(errors.get(chat) or "未记录错误原因（进程超时或异常退出）")
+                    ).classes("text-[11px] text-red-600").style(
+                        "overflow-wrap:anywhere;"
+                    )
+            for chat in unfinished:
+                with ui.column().classes("w-full gap-0 py-1 border-b"):
+                    ui.label(chat).classes("text-xs font-medium text-gray-800").style(
+                        "overflow-wrap:anywhere;"
+                    )
+                    ui.label("网络中断，未扫描完成（重试会补扫该频道）").classes(
+                        "text-[11px] text-orange-600"
+                    ).style("overflow-wrap:anywhere;")
+        unit_error_dialog.open()
+
+    with (
+        ui.dialog().props(
+            "transition-show=fade transition-hide=fade"
+        ) as unit_error_dialog,
+        ui.card().classes("w-[560px] max-w-[96vw] max-h-[88vh] overflow-auto"),
+    ):
+        add_dialog_close_button(unit_error_dialog)
+        unit_refs["title"] = ui.label("执行详情").classes("text-lg font-semibold")
+        unit_refs["sub"] = ui.label("").classes("text-xs text-gray-500")
+        unit_refs["body"] = ui.column().classes("w-full gap-1")
+    view._unit_error_opener = open_unit_errors
 
     last_sig: dict[str, tuple | None] = {"value": None}
 

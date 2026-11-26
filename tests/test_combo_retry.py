@@ -112,6 +112,67 @@ def test_apply_retry_results_updates_channel_progress():
     assert details[0]["failed_chats"] == []
 
 
+def test_parse_chat_error_reason():
+    """频道扫描失败原因从紧邻 [频道失败] 之前的错误行提取。"""
+    assert (
+        combo.parse_chat_error_reason(
+            "[11:54:48] [INFO] [#235 旭贵11] 扫描 -1002000638616 失败: "
+            "网络请求 get_chat_history 超时（30 秒，网络异常）"
+        )
+        == "网络请求 get_chat_history 超时（30 秒，网络异常）"
+    )
+    assert (
+        combo.parse_chat_error_reason(
+            "[11:55:26] [INFO] [#226 alice] 网络连续超时，暂停置顶扫描 @chan"
+        )
+        == "网络连续超时，置顶扫描未完成"
+    )
+    # 正常日志/完成标记不应被当成失败原因
+    assert combo.parse_chat_error_reason("[INFO] [频道失败] [2/3] @chan") == ""
+    assert combo.parse_chat_error_reason("扫描完成：本次参与 0 个，失败 3 个") == ""
+    assert combo.parse_chat_error_reason("[INFO] 已在 @chan 中，跳过加入") == ""
+
+
+def test_apply_retry_results_updates_chat_errors():
+    """重试结果带回频道错误原因时覆盖旧原因，成功后清空。"""
+    details = [_detail(LABEL_A, "alice", "失败", "频道 1/3（失败 2）")]
+    details[0].update(
+        {
+            "chat_total": 3,
+            "chat_done": 1,
+            "failed_chats": ["@b", "@c"],
+            "chat_errors": {"@b": "旧原因", "@c": "旧原因"},
+        }
+    )
+    updates = {
+        (LABEL_A, "alice"): combo.RetryUpdate(
+            "失败",
+            "重试失败（频道 2/3（失败 1））",
+            chat_done=2,
+            chat_total=3,
+            failed_chats=["@c"],
+            chat_errors={"@c": "网络请求 get_chat 超时（30 秒，网络异常）"},
+        )
+    }
+    assert combo.combo_apply_retry_results(details, updates) == 1
+    assert details[0]["chat_errors"] == {
+        "@c": "网络请求 get_chat 超时（30 秒，网络异常）"
+    }
+
+    done = {
+        (LABEL_A, "alice"): combo.RetryUpdate(
+            "成功",
+            "重试成功（频道 3/3）",
+            chat_done=3,
+            chat_total=3,
+            failed_chats=[],
+            chat_errors={},
+        )
+    }
+    assert combo.combo_apply_retry_results(details, done) == 1
+    assert details[0]["chat_errors"] == {}
+
+
 def test_giveaway_retry_only_runs_failed_chats(tmp_path, monkeypatch):
     """抽奖子任务重试：按明细里的失败频道收窄 chats，不重扫已成功频道。"""
     subs = [{"type": "自动抽奖 (giveaway run)", "task": "5"}]
