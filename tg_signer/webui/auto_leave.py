@@ -628,6 +628,46 @@ def _kw_hit(task: Dict, title: str) -> bool:
     return any(kw in str(title or "") for kw in (task.get("keywords") or []))
 
 
+# 明细弹窗支持的对话类型：扫描结果里的 type 取自 Telethon 的 chat.type
+CHAT_TYPE_LABELS = {
+    "CHANNEL": "频道",
+    "GROUP": "群组",
+    "SUPERGROUP": "超级群组",
+}
+
+
+def chat_type_label(chat_type: str) -> str:
+    """对话类型的展示名，未知类型原样返回。"""
+    text = str(chat_type or "")
+    return CHAT_TYPE_LABELS.get(text, text or "—")
+
+
+def filter_detail_rows(
+    rows: List[Dict],
+    text: str = "",
+    account: str = "",
+    chat_type: str = "",
+) -> List[Dict]:
+    """明细弹窗的筛选：关键字模糊匹配频道名或账号名，并可限定账号与对话类型。
+
+    关键字按空格分词，所有词都命中（不区分大小写）才保留，便于「关键词 + 账号」
+    这类组合筛选；任一筛选项为空表示该项不过滤。
+    """
+    tokens = [tok for tok in str(text or "").lower().split() if tok]
+    result: List[Dict] = []
+    for row in rows:
+        if account and str(row.get("account") or "") != account:
+            continue
+        if chat_type and str(row.get("type") or "") != chat_type:
+            continue
+        if tokens:
+            haystack = f"{row.get('title') or ''} {row.get('account') or ''}".lower()
+            if not all(tok in haystack for tok in tokens):
+                continue
+        result.append(row)
+    return result
+
+
 def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], None]:
     """构建「批量退频道」标签页内容，返回刷新函数以纳入全局刷新。"""
     session_dir = Path(default_session_dir or ".")
@@ -667,7 +707,17 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
     # 运行中后台协程也能继续往这里追加。
     log_lines = _LEAVE_GLOBAL_LOGS.setdefault(wd_key, [])
     # 页面级持久弹窗的引用与状态（弹窗不在事件槽位里动态创建）
-    detail_refs: Dict = {"task_id": None, "body": None, "count": None}
+    detail_refs: Dict = {
+        "task_id": None,
+        "body": None,
+        "topbar": None,
+        "count": None,
+        # 明细弹窗的筛选条件与对应控件（搜索框/账号/类型）
+        "filters": {"text": "", "account": "", "type": ""},
+        "search": None,
+        "account_sel": None,
+        "type_sel": None,
+    }
     delete_state: Dict = {"task_id": None}
     cards_limit = {"n": 5}
 
@@ -974,7 +1024,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         tasks.remove(task)
         task_states.pop(task["id"], None)
         if detail_refs.get("task_id") == task["id"]:
-            detail_refs.update({"task_id": None, "body": None, "count": None})
+            detail_refs.update({"task_id": None, "body": None})
         save_leave_tasks(workdir, tasks)
         log(f"已删除任务 #{seq}")
         render_list()
@@ -1078,6 +1128,32 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
 
     # ---- 任务明细弹窗：展示命中/待确认频道，可勾选手动退出 ----
 
+    def _current_detail_task() -> str | None:
+        task_id = detail_refs.get("task_id")
+        return str(task_id) if task_id else None
+
+    def _filtered_rows(task_id: str) -> List[Dict]:
+        sts = task_states.get(task_id) or {}
+        filters = detail_refs.get("filters") or {}
+        return filter_detail_rows(
+            sts.get("rows") or [],
+            str(filters.get("text") or ""),
+            str(filters.get("account") or ""),
+            str(filters.get("type") or ""),
+        )
+
+    def _sync_detail_count(task_id: str, visible: int | None = None) -> None:
+        sts = task_states.get(task_id)
+        cnt = detail_refs.get("count")
+        if not sts or cnt is None:
+            return
+        total = len(sts["rows"])
+        shown = len(_filtered_rows(task_id)) if visible is None else visible
+        text = f"已选 {len(sts['selected'])}/{total}"
+        if shown != total:
+            text += f"　筛选后 {shown}"
+        cnt.text = text
+
     def _detail_on_toggle(e, key: str, task_id: str) -> None:
         sts = task_states.get(task_id)
         if not sts:
@@ -1086,19 +1162,90 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             sts["selected"].add(key)
         else:
             sts["selected"].discard(key)
-        cnt = detail_refs.get("count")
-        if cnt is not None:
-            cnt.text = f"已选 {len(sts['selected'])}/{len(sts['rows'])}"
+        _sync_detail_count(task_id)
 
     def _detail_select(task_id: str, all_on: bool) -> None:
         sts = task_states.get(task_id)
         if not sts:
             return
         if all_on:
-            sts["selected"].update(r["key"] for r in sts["rows"])
+            # 只选中当前筛选结果；未筛选时等同于全选
+            sts["selected"].update(r["key"] for r in _filtered_rows(task_id))
         else:
+            # 全不选始终清空全部勾选，避免筛选状态下隐藏项被误退出
             sts["selected"].clear()
         render_detail_rows(task_id)
+
+    def _detail_deselect_visible(task_id: str) -> None:
+        """滤掉匹配：把当前筛选结果从勾选中剔除，其余勾选保持不变。"""
+        sts = task_states.get(task_id)
+        if not sts:
+            return
+        visible = _filtered_rows(task_id)
+        if not visible:
+            ui.notify("当前筛选没有匹配项", type="info")
+            return
+        sts["selected"].difference_update(r["key"] for r in visible)
+        render_detail_rows(task_id)
+
+    def _on_detail_filter_change() -> None:
+        task_id = _current_detail_task()
+        if not task_id:
+            return
+        search = detail_refs.get("search")
+        account_sel = detail_refs.get("account_sel")
+        type_sel = detail_refs.get("type_sel")
+        detail_refs["filters"] = {
+            "text": str(getattr(search, "value", "") or ""),
+            "account": str(getattr(account_sel, "value", "") or ""),
+            "type": str(getattr(type_sel, "value", "") or ""),
+        }
+        detail_refs["shown"] = 0
+        render_detail_rows(task_id)
+
+    def _reset_detail_filters(task_id: str) -> None:
+        """打开弹窗时按任务重建筛选项并清空条件。"""
+        sts = task_states.get(task_id) or {}
+        rows = sts.get("rows") or []
+        detail_refs["filters"] = {"text": "", "account": "", "type": ""}
+        search = detail_refs.get("search")
+        if search is not None:
+            search.value = ""
+            search.update()
+        account_sel = detail_refs.get("account_sel")
+        if account_sel is not None:
+            accounts = sorted(
+                {str(r.get("account") or "") for r in rows if r.get("account")}
+            )
+            account_sel.options = {"": "全部账号", **{a: a for a in accounts}}
+            account_sel.value = ""
+            account_sel.update()
+        type_sel = detail_refs.get("type_sel")
+        if type_sel is not None:
+            types = {str(r.get("type") or "") for r in rows if r.get("type")}
+            options = {"": "全部类型"}
+            ordered_types = [t for t in CHAT_TYPE_LABELS if t in types]
+            ordered_types += sorted(types - set(ordered_types))
+            for chat_type in ordered_types:
+                options[chat_type] = chat_type_label(chat_type)
+            type_sel.options = options
+            type_sel.value = ""
+            type_sel.update()
+
+    def _select_current(all_on: bool) -> None:
+        task_id = _current_detail_task()
+        if task_id:
+            _detail_select(task_id, all_on)
+
+    def _deselect_visible_current() -> None:
+        task_id = _current_detail_task()
+        if task_id:
+            _detail_deselect_visible(task_id)
+
+    async def _leave_current() -> None:
+        task_id = _current_detail_task()
+        if task_id:
+            await leave_selected(task_id)
 
     # 明细分组懒加载：每批渲染的分组数，条目过多时分批渲染避免卡顿
     DETAIL_CHUNK = 30
@@ -1128,7 +1275,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                         "overflow-wrap: anywhere;"
                     )
                     ui.label(
-                        f"{head['type']}　{len(group)} 个账号"
+                        f"{chat_type_label(head['type'])}　{len(group)} 个账号"
                         + (
                             ""
                             if len(group) == 1
@@ -1154,9 +1301,10 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             return
         st = task_states.get(task_id) or {"rows": [], "selected": set()}
         rows = st["rows"]
+        visible_rows = _filtered_rows(task_id)
         # 按频道聚合（chat_id 跨账号相同），组间按未更新天数由大到小排序
         groups: Dict = {}
-        for row in rows:
+        for row in visible_rows:
             groups.setdefault(row.get("chat_id", row["key"]), []).append(row)
         ordered = sorted(
             groups.values(),
@@ -1174,26 +1322,26 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         else:
             body.clear()
             start = 0
-            with body:
-                if not rows:
-                    detail_refs["shown"] = 0
+            # 顶部操作条与筛选条件常驻，长列表滚动时始终吸顶
+            topbar = detail_refs.get("topbar")
+            if topbar is not None:
+                topbar.set_visibility(bool(rows))
+            if not rows:
+                detail_refs["shown"] = 0
+                with body:
                     ui.label("暂无待确认的频道").classes(
                         "text-sm text-gray-400 tgs-empty"
                     )
-                    return
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    ui.button(
-                        "全选", on_click=lambda t=task_id: _detail_select(t, True)
-                    ).props("flat dense")
-                    ui.button(
-                        "全不选", on_click=lambda t=task_id: _detail_select(t, False)
-                    ).props("flat dense")
-                    ui.button(
-                        "退出所选", on_click=lambda t=task_id: leave_selected(t)
-                    ).props("outline dense color=negative")
-                    detail_refs["count"] = ui.label(
-                        f"已选 {len(st['selected'])}/{len(rows)}"
-                    ).classes("text-xs text-gray-500 ml-auto")
+                return
+            if not visible_rows:
+                detail_refs["shown"] = 0
+                _sync_detail_count(task_id, visible=0)
+                with body:
+                    ui.label("没有匹配的频道，试试调整搜索词或筛选条件").classes(
+                        "text-sm text-gray-400 tgs-empty"
+                    )
+                return
+            _sync_detail_count(task_id, visible=len(visible_rows))
             # 非追加渲染保留已展开的批次数，避免勾选分组后列表折叠回第一页
         if append:
             end = start + DETAIL_CHUNK
@@ -1226,6 +1374,8 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         detail_refs["task_id"] = task_id
         detail_refs["body"] = detail_body
         detail_refs["shown"] = 0  # 每次打开弹窗重置懒加载，从第一批开始渲染
+        # 每次打开都按当前任务重建账号/类型筛选项，并清空上次的搜索条件
+        _reset_detail_filters(task_id)
         detail_title.text = f"任务明细 — #{_seq_of(task['id'])}"
         render_detail_rows(task_id)
         detail_dialog.open()
@@ -1576,11 +1726,15 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
 
     with (
         ui.dialog().props("transition-show=fade transition-hide=fade") as detail_dialog,
-        ui.card().classes("w-[560px] max-w-[96vw] max-h-[88vh] overflow-auto"),
+        ui.card().classes(
+            "w-[560px] max-w-[96vw] max-h-[88vh] overflow-auto tgs-detail-card"
+        ),
     ):
         add_dialog_close_button(detail_dialog)
-        detail_title = ui.label("任务明细").classes("text-lg font-semibold")
-        ui.label("默认勾选未命中项；点「退出所选」立即执行。").classes(
+        detail_title = ui.label("任务明细").classes(
+            "text-lg font-semibold tgs-detail-title"
+        )
+        ui.label("默认勾选未命中项；可模糊搜索/筛选后点「退出所选」立即执行。").classes(
             "text-xs text-gray-500"
         )
         with ui.expansion("退出规则", icon="help_outline").classes("w-full"):
@@ -1588,6 +1742,54 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
                 "命中保护关键字的保持不勾；退出无需二次确认，不可撤销。"
                 "明细已持久化，任务完成后重新打开仍可见。自己是创建者的对话不会被退出。"
             ).classes("text-xs text-gray-500")
+        # 筛选与操作条常驻弹窗顶部：模糊搜索 + 账号/类型筛选 + 批量勾选
+        detail_topbar = ui.column().classes("w-full gap-2 tgs-detail-topbar")
+        detail_refs["topbar"] = detail_topbar
+        with detail_topbar:
+            with ui.row().classes(
+                "w-full items-center gap-2 flex-wrap tgs-detail-filters"
+            ):
+                detail_search = (
+                    ui.input(placeholder="模糊搜索频道名 / 账号名")
+                    .props("dense clearable debounce=250")
+                    .classes("flex-1 min-w-[150px]")
+                )
+                detail_account_sel = (
+                    ui.select({"": "全部账号"}, value="")
+                    .props("dense options-dense")
+                    .classes("w-[120px] shrink-0")
+                )
+                detail_type_sel = (
+                    ui.select({"": "全部类型"}, value="")
+                    .props("dense options-dense")
+                    .classes("w-[120px] shrink-0")
+                )
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                ui.button("全选", on_click=lambda: _select_current(True)).props(
+                    "flat dense"
+                )
+                ui.button("全不选", on_click=lambda: _select_current(False)).props(
+                    "flat dense"
+                )
+                ui.button("滤掉匹配", on_click=_deselect_visible_current).props(
+                    "flat dense"
+                ).tooltip("把当前筛选结果从已勾选中剔除，其余勾选保持不变")
+                ui.button("退出所选", on_click=_leave_current).props(
+                    "outline dense color=negative"
+                )
+                detail_refs["count"] = ui.label("").classes(
+                    "text-xs text-gray-500 ml-auto"
+                )
+        detail_refs.update(
+            {
+                "search": detail_search,
+                "account_sel": detail_account_sel,
+                "type_sel": detail_type_sel,
+            }
+        )
+        detail_search.on_value_change(lambda _e: _on_detail_filter_change())
+        detail_account_sel.on_value_change(lambda _e: _on_detail_filter_change())
+        detail_type_sel.on_value_change(lambda _e: _on_detail_filter_change())
         detail_body = ui.column().classes("w-full gap-2")
 
     with (

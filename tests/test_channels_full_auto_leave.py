@@ -382,6 +382,77 @@ def test_scan_stale_chats_floodwait_records_account_limit(tmp_path, monkeypatch)
     assert entry["until"] > time.time()
 
 
+_DETAIL_ROWS = [
+    {
+        "key": "alice:1",
+        "account": "alice",
+        "chat_id": 1,
+        "title": "福利抽奖频道",
+        "type": "CHANNEL",
+        "age_days": 30.0,
+    },
+    {
+        "key": "alice:2",
+        "account": "alice",
+        "chat_id": 2,
+        "title": "技术交流群",
+        "type": "SUPERGROUP",
+        "age_days": 12.0,
+    },
+    {
+        "key": "bob:1",
+        "account": "bob",
+        "chat_id": 1,
+        "title": "福利抽奖频道",
+        "type": "CHANNEL",
+        "age_days": 30.0,
+    },
+]
+
+
+def test_filter_detail_rows_fuzzy_text_matches_title_and_account():
+    """模糊搜索：分词后全部命中频道名或账号名才保留，且不区分大小写。"""
+    assert [r["key"] for r in auto_leave.filter_detail_rows(_DETAIL_ROWS, "抽奖")] == [
+        "alice:1",
+        "bob:1",
+    ]
+    assert [r["key"] for r in auto_leave.filter_detail_rows(_DETAIL_ROWS, "bob")] == [
+        "bob:1"
+    ]
+    # 多个关键词需要同时命中（标题 + 账号）
+    assert [
+        r["key"] for r in auto_leave.filter_detail_rows(_DETAIL_ROWS, "福利 alice")
+    ] == ["alice:1"]
+    assert auto_leave.filter_detail_rows(_DETAIL_ROWS, "不存在的关键词") == []
+    # 空关键字表示不过滤
+    assert len(auto_leave.filter_detail_rows(_DETAIL_ROWS, "   ")) == 3
+
+
+def test_filter_detail_rows_account_and_type_filters():
+    """账号/类型筛选可与关键字叠加，任一为空表示该项不过滤。"""
+    assert [
+        r["key"] for r in auto_leave.filter_detail_rows(_DETAIL_ROWS, account="bob")
+    ] == ["bob:1"]
+    assert [
+        r["key"]
+        for r in auto_leave.filter_detail_rows(_DETAIL_ROWS, chat_type="SUPERGROUP")
+    ] == ["alice:2"]
+    assert [
+        r["key"]
+        for r in auto_leave.filter_detail_rows(
+            _DETAIL_ROWS, text="频道", account="alice", chat_type="CHANNEL"
+        )
+    ] == ["alice:1"]
+
+
+def test_chat_type_label_maps_known_types():
+    assert auto_leave.chat_type_label("CHANNEL") == "频道"
+    assert auto_leave.chat_type_label("GROUP") == "群组"
+    assert auto_leave.chat_type_label("SUPERGROUP") == "超级群组"
+    assert auto_leave.chat_type_label("") == "—"
+    assert auto_leave.chat_type_label("CHAT") == "CHAT"
+
+
 def test_message_sort_key_orders_by_time_without_strptime():
     """消息时间（%m-%d %H:%M:%S）排序：手工解析，不触发 Python 3.14 的弃用警告。"""
     keys = [

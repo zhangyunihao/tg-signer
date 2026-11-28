@@ -1544,6 +1544,19 @@ def build_ui(auth_code: str = None) -> None:
                 max-height: none !important;
                 overflow: visible !important;
             }
+            /* 退频道任务明细弹窗：卡片顶部内边距改由标题承担，吸顶操作条
+               才能贴住弹窗顶边；否则滚动时卡片内边距区域会透出已滚过的频道行。
+               操作条下方才是滚动列表，标题与「退出所选」始终停在弹窗顶部 */
+            .q-dialog .q-card.tgs-detail-card { padding-top: 0 !important; }
+            .tgs-detail-title { padding-top: 1.5rem; }
+            .tgs-detail-topbar {
+                position: sticky;
+                top: 0;
+                z-index: 6;
+                padding: 4px 0;
+                background: #ffffff;
+                border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+            }
             /* 内含 tab 面板的弹窗（如签到配置管理）：卡片 flex 列布局并让
                tab 面板占据剩余高度，内部 .q-panel.scroll 才能在限高内滚动。
                否则面板高度会被内容撑开（数千 px），外层卡片滚不动 */
@@ -1792,6 +1805,16 @@ def build_ui(auth_code: str = None) -> None:
                    padding-bottom 交给底栏统一处理（含手势条安全区），
                    底栏位于文档流末尾，滚到底时不会压住最后一行内容 */
                 .q-dialog .q-card.tgs-dialog-card { padding-bottom: 0; }
+                /* 明细弹窗标题承担卡片顶部留白（卡片本身 padding-top 已归零） */
+                .tgs-detail-title { padding-top: 1.125rem; }
+                /* 明细弹窗筛选行：搜索框独占一行，账号/类型下拉等分第二行 */
+                .tgs-detail-filters > * {
+                    flex: 1 1 0 !important;
+                    min-width: 0 !important;
+                }
+                .tgs-detail-filters > :first-child {
+                    flex: 1 1 100% !important;
+                }
                 .tgs-dialog-footer {
                     position: sticky;
                     bottom: 0;
