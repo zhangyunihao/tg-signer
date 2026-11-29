@@ -4506,6 +4506,15 @@ def test_win_regex_matches_real_bot_samples():
     )
     assert WIN_MESSAGE_RE.search(xicha)
     assert WIN_PERSONAL_RE.search(xicha)
+    # @choujiangs_bot：中奖人写在「恭喜」与「中奖了」之间，中间隔着群名
+    choujiangs = (
+        "🎉 恭喜！你在「天河 晶晶 @jingjingls1」中奖了\n\n"
+        "🎁 奖品：2p 优惠价 300\n\n"
+        "🍀 抽奖码：848A-91AE-3123-4FE8\n\n"
+        "运营方会联系你发放，留意私聊。"
+    )
+    assert WIN_MESSAGE_RE.search(choujiangs)
+    assert WIN_PERSONAL_RE.search(choujiangs)
     # 参与清单/规则说明类消息不误报
     assert not WIN_MESSAGE_RE.search("恭喜您获得参与资格")
     assert not WIN_MESSAGE_RE.search("🎫 加入-某频道 ❌\n└  🔑 发送口令﹝出击宝宝﹞")

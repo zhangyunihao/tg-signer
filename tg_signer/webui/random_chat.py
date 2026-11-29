@@ -413,13 +413,6 @@ class RandomChatEngine:
         """整轮持有全部账号：任一账号被其它任务占用则排队等待。"""
         lease = self._lease_session()
         for account in accounts:
-            if lease.reject_overlap:
-                # 开启「账号被占用时直接报错」：任一账号被占即取消本轮，不排队
-                holder = lease.blocked_by(account)
-                if holder is not None:
-                    log(f"账号 {account} 正被 {holder} 占用，已取消本轮（未排队）")
-                    lease.release_all()
-                    return False
             ok = await lease.wait(
                 account,
                 should_stop=lambda: self._stop.is_set(),
@@ -475,7 +468,6 @@ class RandomChatEngine:
         recent_key: Optional[str] = None,
         max_concurrent_accounts: int = 0,
         max_queue_entries: int = 0,
-        reject_account_overlap: bool = False,
     ) -> bool:
         if self.running:
             log("任务已在运行中")
@@ -504,7 +496,6 @@ class RandomChatEngine:
             str(recent_key or "随机发言"),
             task_service.TaskService.TASK_RANDOM_CHAT,
             queue_cap=max(0, int(max_queue_entries)),
-            reject_overlap=bool(reject_account_overlap),
         )
         self._queue_text = ""
         self._task = asyncio.create_task(
@@ -1115,23 +1106,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
     async def start_task(name: str, set_status: Callable[[bool], None]) -> None:
         cfg = tasks[name]
-        # 全局设置「账号被占用时直接报错」：账号与运行中任务重叠则拒绝启动
-        try:
-            task_service.TaskService.ensure_available(workdir, cfg["accounts"])
-        except task_service.AccountBusyError as exc:
-            ui.notify(str(exc), type="warning")
-            return
-        for other, ocfg in tasks.items():
-            if (
-                other != name
-                and task_running(other)
-                and set(cfg["accounts"]) & set(ocfg["accounts"])
-            ):
-                ui.notify(
-                    f"账号已被运行中的任务 #{other} 占用（同一账号不能并行发消息），请先停止该任务",
-                    type="warning",
-                )
-                return
+        # 账号被其它任务占用时不报错：由引擎登记等待条目，状态显示「排队中」
 
         def _on_finish(_n: str = name) -> None:
             # 运行结束/停止：按启动时间计算执行时长并持久化，
@@ -1170,7 +1145,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             recent_key=str(name),
             max_concurrent_accounts=load_account_parallel_limit(workdir),
             max_queue_entries=task_service.TaskService.queue_cap(workdir),
-            reject_account_overlap=task_service.TaskService.reject_on_overlap(workdir),
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"

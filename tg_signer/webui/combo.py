@@ -4848,6 +4848,13 @@ def _build_progress_page(record_id: str) -> None:
             str(c) for c in (row.get("failed_chats") or []) if c not in unfinished
         ]
         errors = row.get("chat_errors") or {}
+        # 明细里记录的频道可能是纯数字 ID，用 latest_chats 缓存补上频道名
+        titles = channel_title_map(get_workdir(view.workdir))
+
+        def chat_text(chat: str) -> str:
+            title = str(titles.get(chat) or "").strip()
+            return f"{title} ({chat})" if title else chat
+
         with unit_refs["body"]:
             note = str(row.get("note") or "")
             if note:
@@ -4859,9 +4866,9 @@ def _build_progress_page(record_id: str) -> None:
                 ).classes("text-xs text-gray-500")
             for chat in failed:
                 with ui.column().classes("w-full gap-0 py-1 border-b"):
-                    ui.label(chat).classes("text-xs font-medium text-gray-800").style(
-                        "overflow-wrap:anywhere;"
-                    )
+                    ui.label(chat_text(chat)).classes(
+                        "text-xs font-medium text-gray-800"
+                    ).style("overflow-wrap:anywhere;")
                     ui.label(
                         str(errors.get(chat) or "未记录错误原因（进程超时或异常退出）")
                     ).classes("text-[11px] text-red-600").style(
@@ -4869,9 +4876,9 @@ def _build_progress_page(record_id: str) -> None:
                     )
             for chat in unfinished:
                 with ui.column().classes("w-full gap-0 py-1 border-b"):
-                    ui.label(chat).classes("text-xs font-medium text-gray-800").style(
-                        "overflow-wrap:anywhere;"
-                    )
+                    ui.label(chat_text(chat)).classes(
+                        "text-xs font-medium text-gray-800"
+                    ).style("overflow-wrap:anywhere;")
                     ui.label("网络中断，未扫描完成（重试会补扫该频道）").classes(
                         "text-[11px] text-orange-600"
                     ).style("overflow-wrap:anywhere;")
