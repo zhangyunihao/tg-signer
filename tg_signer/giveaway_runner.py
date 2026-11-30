@@ -150,6 +150,12 @@ def unfinished_net_exit_code(engine: GiveawayEngine) -> int:
     return 0
 
 
+def _chat_label_with_name(chat: str, names: Dict[str, str]) -> str:
+    """失败频道展示串：有缓存名称时补成「id（名称）」，便于直接定位频道。"""
+    name = str(names.get(str(chat)) or "").strip()
+    return f"{chat}（{name}）" if name and name != str(chat) else str(chat)
+
+
 def _attach_settings_store(workdir: str):
     """读全局设置前临时接入 WebUI Store；无库或打开失败返回 None。
 
@@ -185,7 +191,11 @@ async def run_giveaway(spec: dict) -> int:
     if not accounts:
         print("缺少账号", flush=True)
         return 2
-    from tg_signer.webui.data import chat_username_map, load_two_way_accounts
+    from tg_signer.webui.data import (
+        chat_name_map,
+        chat_username_map,
+        load_two_way_accounts,
+    )
     from tg_signer.webui.giveaway import (
         load_giveaway_expired_stop_streak,
         load_giveaway_global_qps,
@@ -287,9 +297,12 @@ async def run_giveaway(spec: dict) -> int:
         emit({"kind": "event", "event": ev})
 
     kwargs["on_event"] = _on_event
+    # 频道多以数字 id 配置：名称映射只用于失败日志/收尾汇总，把失败对象打印成人能看懂的名字
+    chat_names = chat_name_map(workdir)
     started = await engine.start(
         two_way_accounts=two_way_accounts,
         chat_usernames=chat_username_map(workdir),
+        chat_names=chat_names,
         **kwargs,
     )
     if not started:
@@ -310,7 +323,9 @@ async def run_giveaway(spec: dict) -> int:
         )
     elif engine.chat_failures:
         detail = "、".join(
-            f"{acc}（{len(chats)} 个频道）"
+            f"{acc}（{len(chats)} 个频道："
+            + "、".join(_chat_label_with_name(c, chat_names) for c in chats)
+            + "）"
             for acc, chats in engine.chat_failures.items()
         )
         print(

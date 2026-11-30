@@ -165,6 +165,19 @@ JOIN_FLOOD_BUFFER = 10
 RESOLVE_PACE_RANGE = (1.0, 2.0)
 
 
+# —— 整批限流（共享出口/批量风控）联合冷却 ——
+# 多账号并行扫描同一批导航频道时，往往在几分钟内一个接一个被 Telegram
+# 罚 FLOOD_WAIT（日志表现：6 个账号同时「解析目标」限流 30~60 分钟）。
+# 这是共享出口/整批行为触发的风控，而不是单账号偶发：继续让其余账号
+# 扫描加入只会继续撞墙，且 Telegram 会把等待时间越罚越长。
+# 判定：CLUSTER_FLOOD_WINDOW 秒内有 >= CLUSTER_FLOOD_ACCOUNT_LIMIT 个
+# 账号被限流（记录跨进程落盘），则全局暂停加入与目标解析 CLUSTER_FLOOD_COOLDOWN 秒。
+CLUSTER_FLOOD_ACCOUNT_LIMIT = 3
+CLUSTER_FLOOD_WINDOW = 600
+CLUSTER_FLOOD_COOLDOWN = 300.0
+CLUSTER_FLOOD_CHECK_INTERVAL = 30.0
+
+
 # 多账号向同一个群发送口令的最小间隔（秒，区间内随机）：各账号相互独立、
 # 并行扫描时会同时命中同一条抽奖，几秒内扎堆发言容易被当成刷屏/机器人
 PASSWORD_SEND_GAP_RANGE = (20.0, 45.0)
@@ -860,10 +873,16 @@ class GiveawayEngine:
         # 账号级解析限流退避 {account: 恢复时刻（monotonic 秒）}：解析加入
         # 目标被 420 FLOOD_WAIT 命中后，暂停期内不再逐个目标发起解析
         self._resolve_flood_until: Dict[str, float] = {}
+        # 整批限流全局冷却：多账号短时间内相继被限流时暂停加入与解析
+        self._cluster_cooldown_until: float = 0.0
+        self._cluster_check_at: float = float("-inf")
         # 聊天类型缓存 {str(chat): 是否群组}：群组只扫置顶，频道才全量扫描
         self._chat_types: Dict[str, bool] = {}
         # 监控对象 chat_id -> @username 映射（来自用户缓存）：数字 id 无法加入时兜底
         self.chat_usernames: Dict[str, str] = {}
+        # 监控对象 chat_id -> 展示名（来自用户缓存/识别结果）：频道多以数字 id
+        # 配置，日志里只有 id 无法定位是哪个频道，失败时用它补上可读名称
+        self.chat_names: Dict[str, str] = {}
         # 加入目标的类型缓存 {"account|target_lower": 类型名}：过滤个人用户与失效目标。
         # 只缓存「确认失效」的结果；网络超时/限流等临时失败不写缓存，避免一次
         # 抖动把有效频道在整个任务里判死；按账号隔离，因为私有频道对已加入账
@@ -996,6 +1015,7 @@ class GiveawayEngine:
         post_skip_keywords: Optional[Iterable[str]] = None,
         two_way_accounts: Optional[Iterable[str]] = None,
         chat_usernames: Optional[Dict[str, str]] = None,
+        chat_names: Optional[Dict[str, str]] = None,
         state: Optional[GiveawayState] = None,
         on_event: Optional[Callable[[dict], None]] = None,
         on_finish: Optional[Callable[[], None]] = None,
@@ -1113,6 +1133,8 @@ class GiveawayEngine:
         self._net_resume_waited.clear()
         self._net_resume_rounds.clear()
         self._resolve_flood_until.clear()
+        self._cluster_cooldown_until = 0.0
+        self._cluster_check_at = float("-inf")
         self.scan_text = ""
         self._stopping = False
         self._flood_counts.clear()
@@ -1143,6 +1165,12 @@ class GiveawayEngine:
         self._restore_account_limits()
         # 监控对象 chat_id -> @username：数字 id 无法直接加入时兜底
         self.chat_usernames = self._normalize_chat_usernames(chat_usernames)
+        # 监控对象 chat_id -> 名称：仅用于日志展示，让失败频道能直接看出是哪个
+        self.chat_names = {
+            str(k).strip(): str(v).strip()
+            for k, v in (chat_names or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self._stop = asyncio.Event()
         self._task = asyncio.create_task(self._run(accounts, bool(auto_scan)))
         if on_finish is not None:
@@ -1559,11 +1587,30 @@ class GiveawayEngine:
         label = self._chat_label(idx, chat)
         tag = CHAT_DONE_TAG if ok else CHAT_FAILED_TAG
         self.log(f"[{account}] {tag} [{idx}/{total}] {label}")
+        if not ok:
+            # 频道多以数字 id 配置，单看 id 无法定位是哪个频道；补一行可读名称，
+            # 名称来自本地会话缓存或本轮识别结果，取不到时明确标注
+            name = self._chat_name(chat)
+            detail = (
+                f"{name}（{label}）"
+                if name and name != label
+                else f"{label}（本地缓存与识别均无名称，数字 id 无法反查）"
+            )
+            self.log(f"[{account}] 失败频道定位 [{idx}/{total}] {detail}")
         if not ok and self.source_type == "channel":
             # 只有频道/群组巡检需要频道级重试；机器人/中奖扫描保持原语义
             failed = self.chat_failures.setdefault(account, [])
             if label not in failed:
                 failed.append(label)
+
+    def _chat_name(self, chat: Any) -> str:
+        """监控对象的人类可读名称：优先本地缓存标题，其次缓存 @username。"""
+        key = str(chat)
+        name = str(self.chat_names.get(key) or "").strip()
+        if name:
+            return name
+        uname = str(self.chat_usernames.get(key) or "").strip()
+        return f"@{uname}" if uname else ""
 
     def _chat_label(self, idx: int, chat: Any) -> str:
         """取频道/群组的展示名（优先任务里配置的原始标签）。"""
@@ -1713,10 +1760,13 @@ class GiveawayEngine:
         is_group = type_name in ("GROUP", "SUPERGROUP")
         first_detect = str(chat) not in self._chat_types
         self._chat_types[str(chat)] = is_group
+        title = getattr(chat_info, "title", "") or ""
+        if title:
+            # 记下识别到的频道/群组名称：后续该对象扫描失败时日志可直接给出名称
+            self.chat_names.setdefault(str(chat), str(title))
         if first_detect:
             kind = "群组（仅扫置顶）" if is_group else "频道（仅历史，忽略置顶）"
-            title = getattr(chat_info, "title", "") or str(chat)
-            self.log(f"[{account}] 识别 {chat} 类型：{kind}「{title}」")
+            self.log(f"[{account}] 识别 {chat} 类型：{kind}「{title or str(chat)}」")
         return is_group, chat_info
 
     async def _scan_pinned(
@@ -2519,6 +2569,11 @@ class GiveawayEngine:
         key = f"{account}|{target.lower()}" if account else target.lower()
         if key in self._join_target_types:
             return self._join_target_types[key], False
+        await self._maybe_cluster_cooldown()
+        if self._cluster_cooling():
+            # 整批风控冷却期间不再发起任何解析请求（解析限流是本轮最主要的
+            # 罚点），按临时失败跳过，冷却结束后下一轮扫描自动重试
+            return None, True
         if account and self._resolve_suspended(account):
             # 账号处于解析限流/强制限流期间不再逐个目标发起解析，
             # 直接按临时失败跳过
@@ -2648,6 +2703,102 @@ class GiveawayEngine:
                 for acc, parts in labels.items()
             )
             self.log(f"沿用账号页未到期的限流状态：{detail}，到期前跳过对应操作")
+
+    def _cluster_cooling(self) -> bool:
+        """整批限流全局冷却是否生效（到期自动解除）。"""
+        until = self._cluster_cooldown_until
+        if until <= 0.0:
+            return False
+        if time.monotonic() >= until:
+            self._cluster_cooldown_until = 0.0
+            return False
+        return True
+
+    @staticmethod
+    def _fmt_resume(seconds: float) -> str:
+        """把「还要等多少秒」格式化成可读的恢复时刻（HH:MM）。"""
+        return f"{(datetime.now() + timedelta(seconds=max(0.0, seconds))):%H:%M}"
+
+    async def _maybe_cluster_cooldown(self) -> None:
+        """多账号短时间内相继被限流时判定为整批风控，全局冷却加入/解析。
+
+        限流记录落盘在 account_limits（跨进程共享），同一 workdir 下并行
+        运行的其它账号任务会在下次检查时同步冷却，不会一个接一个撞墙。
+        """
+        if self._state is None:
+            return
+        now = time.monotonic()
+        if now - self._cluster_check_at < CLUSTER_FLOOD_CHECK_INTERVAL:
+            return
+        self._cluster_check_at = now
+        try:
+            accounts = await asyncio.to_thread(
+                self._state.recent_flood_accounts, CLUSTER_FLOOD_WINDOW
+            )
+        except Exception:
+            logger.debug("读取近期限流账号失败", exc_info=True)
+            return
+        if len(accounts) < CLUSTER_FLOOD_ACCOUNT_LIMIT:
+            return
+        if now < self._cluster_cooldown_until:
+            return
+        self._cluster_cooldown_until = now + CLUSTER_FLOOD_COOLDOWN
+        self.log(
+            f"最近 {CLUSTER_FLOOD_WINDOW // 60} 分钟内有 {len(accounts)} 个账号被 "
+            f"Telegram 限流（{'、'.join(sorted(accounts))}），判定为整批/共享出口"
+            f"风控：暂停自动加入与目标解析至 "
+            f"{self._fmt_resume(CLUSTER_FLOOD_COOLDOWN)}，到期自动恢复"
+        )
+
+    def _join_block_reason(self, account: str) -> str:
+        """当前阻断自动加入的具体原因（空串＝未被阻断，用于日志如实说明）。"""
+        now = time.monotonic()
+        if self._cluster_cooling():
+            return (
+                "整批限流全局冷却中"
+                f"（{self._fmt_resume(self._cluster_cooldown_until - now)} 恢复）"
+            )
+        if account in self._peer_flood_accounts:
+            return "PEER_FLOOD 强制限流（建议停用 24 小时以上）"
+        if self._resolve_suspended(account):
+            until = self._resolve_flood_until.get(account)
+            left = (until - now) if until is not None else 0.0
+            return f"解析目标被限流暂停中（{self._fmt_resume(left)} 恢复）"
+        until = self._join_suspended.get(account)
+        if until is not None and now < until:
+            return f"本账号加入被限流暂停中（{self._fmt_resume(until - now)} 恢复）"
+        # 滚动配额只在任务显式配置上限时才计算（默认 0=不限制，避免每次读库）
+        if self.join_hourly_cap > 0 or self.join_daily_cap > 0:
+            events = self._account_join_events(account)
+            wall = time.time()
+            hourly = sum(1 for t in events if t > wall - 3600)
+            daily = sum(1 for t in events if t > wall - 86400)
+            if self.join_hourly_cap > 0 and hourly >= self.join_hourly_cap:
+                return f"最近 1 小时加入已达上限（{hourly}/{self.join_hourly_cap}）"
+            if self.join_daily_cap > 0 and daily >= self.join_daily_cap:
+                return f"最近 24 小时加入已达上限（{daily}/{self.join_daily_cap}）"
+        return ""
+
+    def _join_capability_block(
+        self, account: str, bot_username: str, source_message: Any
+    ) -> str:
+        """参与前预判：账号完全无法加入时，跳过明确要求先加入的抽奖。
+
+        解析目标/加入被限流或处于整批冷却期间，这类抽奖必然走成
+        「发 start → bot 回加入清单 → 自动加入未完成」，白烧一次 start
+        并继续放大风控；直接跳过，恢复后下一轮扫描自动重试。
+        """
+        if source_message is None:
+            return ""
+        reason = self._join_block_reason(account)
+        if not reason:
+            return ""
+        targets = [
+            t
+            for t in extract_channel_targets(source_message)
+            if str(t).lower().lstrip("@") != bot_username.lower()
+        ]
+        return reason if targets else ""
 
     def _chat_title(self, message: Any) -> str:
         chat = getattr(message, "chat", None)
@@ -3180,6 +3331,9 @@ class GiveawayEngine:
         """
         if account in self._peer_flood_accounts:
             return False
+        await self._maybe_cluster_cooldown()
+        if self._cluster_cooling():
+            return False
         if self._invite_blocked(account, target):
             return False
         until = self._join_suspended.get(account)
@@ -3583,6 +3737,17 @@ class GiveawayEngine:
         source_message: Any = None,
     ) -> None:
         if not self._can_participate_link(account, username, param):
+            return
+        # 加入能力整体不可用（解析限流/加入限流/整批冷却/配额已满）时，
+        # 明确要求先加入的抽奖必然失败：不发 start，免得换回一条注定打不开
+        # 的加入清单并继续放大风控；恢复后下一轮扫描自动重试
+        blocked_reason = self._join_capability_block(account, username, source_message)
+        if blocked_reason:
+            self._log_once(
+                f"join_capability|{account}|{channel}|{blocked_reason.split('（')[0]}",
+                f"[{account}] {blocked_reason}，暂停参与需要加入频道的抽奖"
+                "（恢复后下一轮扫描自动重试）",
+            )
             return
         is_bot = await self._is_bot(account, client, username)
         if is_bot is None:
@@ -5142,27 +5307,17 @@ class GiveawayEngine:
         if had_join_targets and blocked:
             # 加入被暂停时重发 start/点按钮都不会生效（bot 仍判定未加入），
             # 还会白白消耗一次 start 并触发重复按钮跳过；直接按未完成返回，
-            # 由上层归还名额且不记「已参与」，等恢复后重试
-            paused = self._join_flood_paused(account)
+            # 由上层归还名额且不记「已参与」，等恢复后重试。
+            # 原因必须如实说明：解析限流/整批冷却/配额都会被归到同一分支，
+            # 只报「网络异常或已达加入配额」会让用户误判为网络问题
+            reason = self._join_block_reason(account) or (
+                "自动加入未完成（网络异常或已达加入配额）"
+            )
             self.log(
-                f"[{account}] @{username} 需要加入频道才能参与，但"
-                + (
-                    "本账号自动加入已暂停（限流），本次跳过，稍后重试"
-                    if paused
-                    else "自动加入未完成（网络异常或已达加入配额），本次跳过，稍后重试"
-                )
+                f"[{account}] @{username} 需要加入频道才能参与，但{reason}，"
+                "本次跳过，稍后重试"
             )
-            return (
-                False,
-                did_join,
-                had_join_targets,
-                candidates,
-                (
-                    "本账号自动加入已暂停（限流）"
-                    if paused
-                    else "自动加入未完成（网络异常或已达加入配额）"
-                ),
-            )
+            return (False, did_join, had_join_targets, candidates, reason)
         if did_join:
             # 加入后稍等，再拉一轮消息（bot 可能更新了按钮/提示）
             await asyncio.sleep(3)

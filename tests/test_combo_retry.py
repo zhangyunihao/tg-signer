@@ -1424,3 +1424,249 @@ def test_retry_history_records_success_count_per_round(tmp_path, monkeypatch):
     # 历史同步进进度快照，任务结束后重开进度页仍可展示
     snap = (combo.load_combo_progress(tmp_path) or {}).get(rid) or {}
     assert len((snap.get("record") or {}).get("retry_history") or []) == 2
+
+
+# ---- 停止后重试：未开始的单元一并补跑 ----
+
+
+def _stopped_run(record, *, accounts=("alice",), labels=(LABEL_A, LABEL_B)):
+    """已停止任务的进度视图：进程记录了账号要跑的子任务，明细只到执行过的那步。"""
+    return {
+        "record": record,
+        "details": record["details"],
+        "procs": [{"account": acc, "sub_labels": list(labels)} for acc in accounts],
+        "pending": [],
+        "waiting": [],
+        "sub_account_sets": {label: list(accounts) for label in labels},
+    }
+
+
+def test_retryable_units_include_unstarted_only_after_run_finishes():
+    details = [_detail(LABEL_A, "alice", "失败")]
+    stopped = _stopped_run({"id": "rid", "status": "已停止", "details": details})
+    # 停止后：失败项 + 没轮到的「未开始」单元都要能重试
+    assert combo.combo_retryable_units(stopped, SUBS) == [
+        (LABEL_A, "alice"),
+        (LABEL_B, "alice"),
+    ]
+    # 运行中：未开始只是还没轮到，不能提前提交重试
+    running = {**stopped, "record": {"id": "rid", "status": "运行中"}}
+    assert combo.combo_retryable_units(running, SUBS) == [(LABEL_A, "alice")]
+
+
+def test_apply_retry_results_appends_row_for_unstarted_unit():
+    details = [_detail(LABEL_A, "alice", "成功")]
+    updates = {(LABEL_B, "alice"): ("成功", "重试成功")}
+    assert combo.combo_apply_retry_results(details, updates) == 1
+    assert details[-1] == {
+        "chat": LABEL_B,
+        "account": "alice",
+        "status": "成功",
+        "note": "重试成功",
+    }
+    # 已有成功行的单元不追加也不覆盖
+    assert (
+        combo.combo_apply_retry_results(details, {(LABEL_A, "alice"): ("失败", "x")})
+        == 0
+    )
+    assert len(details) == 2
+
+
+def test_progress_matrix_lists_never_started_accounts(tmp_path):
+    """停止时还没启动的账号也出现在进度矩阵里，并计入「未开始」。"""
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    run = {
+        "record": {"id": "rid-never", "status": "已停止"},
+        "details": [_detail(LABEL_A, "alice", "成功")],
+        "procs": [{"account": "alice", "sub_labels": [LABEL_A, LABEL_B]}],
+        "pending": [],
+        "waiting": [],
+        "sub_account_sets": {LABEL_A: ["alice", "bob"], LABEL_B: ["alice", "bob"]},
+        "combo_subs": [dict(s) for s in SUBS],
+    }
+    entries = view._account_progress(run, SUBS)
+    assert [e["account"] for e in entries] == ["alice", "bob"]
+    assert next(e for e in entries if e["account"] == "bob")["status"] == "未开始"
+    summary = view._progress_summary(run, SUBS)
+    assert summary["counts"]["未开始"] == 3
+    assert combo.combo_retryable_units(run, SUBS) == [
+        (LABEL_A, "bob"),
+        (LABEL_B, "alice"),
+        (LABEL_B, "bob"),
+    ]
+
+
+def test_finalize_snapshot_keeps_planned_accounts(tmp_path, monkeypatch):
+    """停止收尾后快照保留参与账号映射，重开进度页仍能看到/重试未开始单元。"""
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    rid = "rid-finalize"
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "快照",
+        "status": "已停止",
+        "details": [_detail(LABEL_A, "alice", "中断")],
+    }
+    view._live_names[rid] = "快照"
+    monkeypatch.setattr(view, "_combo_history_records", lambda: [record])
+    combo.save_combo_progress(
+        {
+            rid: {
+                "id": rid,
+                "record": dict(record),
+                "details": [dict(d) for d in record["details"]],
+                "procs": [{"account": "alice", "sub_labels": [LABEL_A, LABEL_B]}],
+                "sub_account_sets": {
+                    LABEL_A: ["alice", "bob"],
+                    LABEL_B: ["alice", "bob"],
+                },
+                "combo_subs": [dict(s) for s in SUBS],
+                "pending": ["bob"],
+                "waiting": [],
+                "logs": [],
+            }
+        },
+        tmp_path,
+    )
+    view._finalize_snapshot(rid)
+
+    snap = (combo.load_combo_progress(tmp_path) or {}).get(rid) or {}
+    assert snap["sub_account_sets"] == {
+        LABEL_A: ["alice", "bob"],
+        LABEL_B: ["alice", "bob"],
+    }
+    # 停止后不再显示「排队中」，bob 的单元以「未开始」展示
+    assert not snap.get("pending") and not snap.get("waiting")
+
+
+def test_snapshot_view_turns_queued_accounts_into_unstarted(tmp_path):
+    """停止后的快照视图不再保留排队态：排队账号的单元按「未开始」可重试。"""
+    view = combo.ComboTaskBlock.headless(tmp_path)
+    rid = "rid-view"
+    details = [_detail(LABEL_A, "alice", "中断")]
+    combo.save_combo_progress(
+        {
+            rid: {
+                "id": rid,
+                "record": {"id": rid, "status": "已停止"},
+                "details": [dict(d) for d in details],
+                "procs": [{"account": "alice", "sub_labels": [LABEL_A, LABEL_B]}],
+                "sub_account_sets": {
+                    LABEL_A: ["alice", "bob"],
+                    LABEL_B: ["alice", "bob"],
+                },
+                "combo_subs": [dict(s) for s in SUBS],
+                "pending": ["bob"],
+                "waiting": [],
+                "logs": [],
+            }
+        },
+        tmp_path,
+    )
+    run = view._snapshot_run_view({"id": rid, "status": "已停止", "details": details})
+    assert run is not None
+    assert run["pending"] == [] and run["waiting"] == []
+    assert run["record"]["status"] == "已停止"
+    assert combo.combo_retryable_units(run, SUBS) == [
+        (LABEL_A, "alice"),
+        (LABEL_A, "bob"),
+        (LABEL_B, "alice"),
+        (LABEL_B, "bob"),
+    ]
+
+
+def test_stopped_task_retry_all_includes_unstarted_units(tmp_path, monkeypatch):
+    """停止后点「重试全部」：失败项和未开始单元一起排队并写回明细。"""
+    rid = "rid-unstarted"
+    subs = [
+        {"type": "签到 (run-once)", "task": "A"},
+        {"type": "签到 (run-once)", "task": "B"},
+    ]
+    label_a, label_b = "签到 (run-once) · A", "签到 (run-once) · B"
+    details = [_detail(label_a, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "停止后补跑",
+        "accounts": "alice",
+        "status": "已停止",
+        "details": [dict(d) for d in details],
+    }
+    view = _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    captured: list[tuple[str, str]] = []
+
+    def fake_batch(_record_id, _task_name, groups):
+        keys = [key for items in groups.values() for key, _ in items]
+        captured.extend(keys)
+        return dict.fromkeys(keys, ("成功", "重试成功"))
+
+    monkeypatch.setattr(combo, "_run_retry_batch", fake_batch)
+
+    run = _stopped_run(record, labels=(label_a, label_b))
+    units = combo.combo_retryable_units(run, subs)
+    assert units == [(label_a, "alice"), (label_b, "alice")]
+    assert combo.request_combo_retry(view, run, subs, units) == 2
+    _wait_retry_idle(rid)
+
+    rec = _current_record(rid)
+    rows = {(d["chat"], d["account"]): d["status"] for d in rec["details"]}
+    assert rows[(label_a, "alice")] == "成功"
+    # 未开始单元重试后补出明细行，进度矩阵不再停在灰色
+    assert rows[(label_b, "alice")] == "成功"
+    assert rec["status"] == "已完成"
+
+
+def test_partial_retry_keeps_stopped_status_when_unstarted_remain(
+    tmp_path, monkeypatch
+):
+    """只重试失败项时，仍有未开始单元就不应把记录收尾成已完成。"""
+    rid = "rid-partial"
+    subs = [
+        {"type": "签到 (run-once)", "task": "A"},
+        {"type": "签到 (run-once)", "task": "B"},
+    ]
+    label_a, label_b = "签到 (run-once) · A", "签到 (run-once) · B"
+    details = [_detail(label_a, "alice", "失败", "首次失败")]
+    record = {
+        "id": rid,
+        "task_type": "组合任务",
+        "task_name": "部分重试",
+        "accounts": "alice",
+        "status": "已停止",
+        "details": [dict(d) for d in details],
+    }
+    _make_retry_workspace(tmp_path, monkeypatch, subs, details, record)
+    # 进度快照保留参与账号映射，收尾判断才看得到剩下的未开始单元
+    combo.save_combo_progress(
+        {
+            rid: {
+                "id": rid,
+                "record": dict(record),
+                "details": [dict(d) for d in details],
+                "procs": [{"account": "alice", "sub_labels": [label_a, label_b]}],
+                "sub_account_sets": {label_a: ["alice"], label_b: ["alice"]},
+                "combo_subs": [dict(s) for s in subs],
+                "logs": [],
+            }
+        },
+        tmp_path,
+    )
+    monkeypatch.setattr(
+        combo,
+        "_run_retry_batch",
+        lambda _rid, _name, groups: dict.fromkeys(
+            [key for items in groups.values() for key, _ in items],
+            ("成功", "重试成功"),
+        ),
+    )
+    view = SimpleNamespace(workdir=tmp_path)
+    run = _stopped_run(record, labels=(label_a, label_b))
+    failed = combo.combo_failed_units(record["details"], subs)
+    assert failed == [(label_a, "alice")]
+    assert combo.request_combo_retry(view, run, subs, failed) == 1
+    _wait_retry_idle(rid)
+
+    rec = _current_record(rid)
+    assert rec["details"][0]["status"] == "成功"
+    # label_b 仍是未开始，记录保持已停止，等待继续重试
+    assert rec["status"] == "已停止"

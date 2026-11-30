@@ -278,6 +278,31 @@ def chat_username_map(workdir: Optional[Path | str] = None) -> Dict[str, str]:
     return mapping
 
 
+def chat_name_map(workdir: Optional[Path | str] = None) -> Dict[str, str]:
+    """返回 {chat_id: 展示名}（来自用户最近会话缓存，含频道/群组/机器人）。
+
+    监控对象多以数字 chat_id 配置，日志里只有 id 无法定位是哪个频道；
+    供自动抽奖引擎在扫描失败时补出可读名称（仅用于展示）。
+    """
+    mapping: Dict[str, str] = {}
+    for info in load_user_infos(workdir) or []:
+        for chat in info.latest_chats or []:
+            cid = chat.get("id")
+            if cid is None:
+                continue
+            name = (
+                chat.get("title")
+                or " ".join(
+                    str(x) for x in (chat.get("first_name"), chat.get("last_name")) if x
+                )
+                or chat.get("username")
+            )
+            if not name:
+                continue
+            mapping.setdefault(str(cid), str(name).strip())
+    return mapping
+
+
 def load_disabled_accounts(workdir: Optional[Path | str] = None) -> set:
     """读取被停用的账户名集合（内存快照，Store 模式零 IO）。"""
     return state_cache.load_disabled_accounts(get_workdir(workdir))

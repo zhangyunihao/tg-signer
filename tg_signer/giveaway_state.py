@@ -498,6 +498,30 @@ class GiveawayState:
                 (str(account), str(kind), float(until), note, time.time()),
             )
 
+    def recent_flood_accounts(self, window: float) -> List[str]:
+        """最近 window 秒内新写入/更新的抽奖相关限流账号。
+
+        同一 workdir 下每个账号各自跑一个进程，内存里看不到别的账号被限流；
+        把「最近谁刚撞上限流」落到共享库后，各进程才能识别出「整批账号同时
+        被罚」这种共享出口风控，而不是一个接一个继续撞墙。签到/扫频道等
+        其它任务的限流不算在内（note 不匹配），避免误伤抽奖任务。
+        """
+        cutoff = time.time() - max(0.0, float(window))
+        conn = self._db()
+        with self._lock:
+            rows = conn.execute(
+                "SELECT DISTINCT account FROM account_limits"
+                " WHERE updated_ts >= ? AND until > ? AND ("
+                " kind = 'peer_flood'"
+                " OR (kind = 'flood_wait'"
+                "     AND (note LIKE '解析目标%' OR note LIKE 'Transport flood%'))"
+                " OR (kind = 'join_flood'"
+                "     AND (note LIKE '加入%' OR note LIKE '邀请链接%'))"
+                " )",
+                (cutoff, time.time()),
+            ).fetchall()
+        return [str(row["account"]) for row in rows]
+
     def active_account_limits(self) -> Dict[str, List[Dict[str, object]]]:
         """读取未到期的账号限流，返回 {account: [{kind, until, note}]}。
 

@@ -2038,7 +2038,7 @@ def test_click_confirm_join_paused_reports_incomplete(tmp_path, monkeypatch):
     assert client.started == []
     assert client.callback_clicks == []
     assert client.joined_targets == []
-    assert any("自动加入已暂停" in line for line in logs)
+    assert any("本账号加入被限流暂停中" in line for line in logs)
 
 
 class _JoinRequiredReplyClient(_CallbackClient):
@@ -6461,6 +6461,75 @@ def test_engine_restores_persisted_account_limits(tmp_path):
     assert client.resolve_calls == 0
 
 
+def test_cluster_flood_engages_global_cooldown_across_accounts(tmp_path):
+    """短时间内多个账号相继被限流时判定为整批风控，全局暂停加入与目标解析。"""
+    import asyncio
+
+    engine, state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+    # 模拟同 workdir 下其它账号进程刚落盘的解析限流
+    for account in ("acc1", "acc2", "acc3"):
+        state.set_account_limit(account, "flood_wait", time.time() + 600, "解析目标 X")
+
+    assert asyncio.run(engine._join_ready("acc")) is False
+    assert engine._cluster_cooling() is True
+    assert any("判定为整批/共享出口风控" in line for line in logs)
+    # 冷却期间不再发出解析请求（解析限流是本轮最主要的罚点）
+    client = JoinClient()
+    assert asyncio.run(engine._resolve_join_target_type(client, "ChanA", "acc")) == (
+        None,
+        True,
+    )
+    assert "整批限流全局冷却中" in engine._join_block_reason("acc")
+
+
+def test_cluster_flood_ignores_unrelated_account_limit(tmp_path):
+    """签到/扫频道等其它任务的限流不计入整批判定，避免误伤抽奖任务。"""
+    import asyncio
+
+    engine, state = _engine(tmp_path)
+    engine.log = lambda _line: None
+    for account in ("acc1", "acc2", "acc3"):
+        state.set_account_limit(account, "flood_wait", time.time() + 600, "扫描对话")
+
+    assert asyncio.run(engine._join_ready("acc")) is True
+    assert engine._cluster_cooling() is False
+
+
+def test_join_block_reason_reports_resolve_flood(tmp_path):
+    """阻断加入的原因要如实说明解析限流，而不是笼统报「网络异常或配额」。"""
+    import time as _time
+
+    engine, _state = _engine(tmp_path)
+    assert engine._join_block_reason("acc") == ""
+    engine._resolve_flood_until["acc"] = _time.monotonic() + 600
+    assert "解析目标被限流暂停中" in engine._join_block_reason("acc")
+
+
+def test_participate_skips_join_required_post_when_join_unavailable(tmp_path):
+    """加入能力不可用时，明确要求先加入的抽奖不再发 start（避免白烧请求）。"""
+    import asyncio
+    import time as _time
+
+    engine, _state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+    engine._resolve_flood_until["acc"] = _time.monotonic() + 600
+    client = JoinClient()
+    msg = _msg(text="🎫 加入-某频道 @SomeChannel 后参与")
+    asyncio.run(
+        engine._participate("acc", client, "LotteryBot", "p1", "某频道", "标题", msg)
+    )
+    assert client.joined == []
+    assert any("暂停参与需要加入频道的抽奖" in line for line in logs)
+    # 没有加入要求的抽奖不受影响（仍按原流程参与）
+    assert (
+        engine._join_capability_block("acc", "LotteryBot", _msg(text="🎁 直接抽奖"))
+        == ""
+    )
+
+
 def test_resolve_join_target_type_uses_resolve_pace(tmp_path):
     """加入目标类型解析也要走账号级节流，避免多账号同时解析同一批目标。"""
     import asyncio
@@ -6667,3 +6736,24 @@ def test_chat_result_marker_records_failed_channels(tmp_path):
     assert any("[频道完成] [1/2] 名称A(111)" in line for line in logs)
     assert any("[频道失败] [2/2] @chan_b" in line for line in logs)
     assert engine.chat_failures == {"acc": ["@chan_b"]}
+
+
+def test_chat_result_failure_prints_channel_name(tmp_path):
+    """失败频道补打可读名称：监控对象配成数字 id 时也能直接看出是哪个频道。"""
+    engine, _state = _engine(tmp_path)
+    engine.chats = [-1001880035117, -1002000638616]
+    engine.chat_labels = [str(c) for c in engine.chats]
+    engine.chat_names = {str(engine.chats[0]): "上海道友福利"}
+    logs: list = []
+    engine.log = logs.append
+
+    engine._log_chat_result("acc", 1, 2, engine.chats[0], False)
+    engine._log_chat_result("acc", 2, 2, engine.chats[1], False)
+
+    assert any(
+        "失败频道定位 [1/2] 上海道友福利（-1001880035117）" in line for line in logs
+    )
+    assert any(
+        "失败频道定位 [2/2] -1002000638616（本地缓存与识别均无名称" in line
+        for line in logs
+    )

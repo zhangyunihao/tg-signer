@@ -638,14 +638,100 @@ def combo_failed_units(
     return units
 
 
+def combo_sub_expected_accounts(run: dict, label: str) -> list[str]:
+    """某子任务应参与的账号：进程 sub_labels 优先，快照映射补齐未启动账号。"""
+    accounts = [
+        str(p.get("account") or "")
+        for p in run.get("procs") or []
+        if label in (p.get("sub_labels") or [])
+    ]
+    mapped = (run.get("sub_account_sets") or {}).get(label)
+    if mapped is not None:
+        for acc in mapped:
+            name = str(acc or "")
+            if name and name not in accounts:
+                accounts.append(name)
+    elif not accounts:
+        accounts = [
+            str(d.get("account") or "")
+            for d in run.get("details") or []
+            if str(d.get("chat") or "") == label
+        ]
+    return list(dict.fromkeys(a for a in accounts if a))
+
+
+def combo_cell_status(run: dict, acc: str, label: str) -> str:
+    """某账号在某子任务上的状态：有明细按明细，否则区分「排队中」与「未开始」。"""
+    rows = [
+        d
+        for d in run.get("details") or []
+        if d.get("chat") == label and str(d.get("account") or "") == acc
+    ]
+    for st in ("进行中", "中断", "失败", "未完成", "成功"):
+        if any(d.get("status") == st for d in rows):
+            return st
+    if acc in (run.get("waiting") or []) or acc in (run.get("pending") or []):
+        return "排队中"
+    return "未开始"
+
+
+def combo_unstarted_units(run: dict, combo_subs: list[dict]) -> list[tuple[str, str]]:
+    """尚未开始（明细里没有执行记录）的「子任务标签 × 账号」。
+
+    手动停止后，没轮到的单元不会写明细，进度矩阵把它们显示为「未开始」；
+    这些同样属于还没跑的工作，重试时一并提交。
+    """
+    units: list[tuple[str, str]] = []
+    for sub in combo_subs or []:
+        if not sub:
+            continue
+        label = f"{sub.get('type')} · {sub.get('task')}"
+        for acc in combo_sub_expected_accounts(run, label):
+            if combo_cell_status(run, acc, label) == "未开始":
+                units.append((label, acc))
+    return units
+
+
+def combo_retryable_units(run: dict, combo_subs: list[dict]) -> list[tuple[str, str]]:
+    """可重试单元：失败/未完成/中断项，任务结束后还包括尚未开始的单元。
+
+    运行中的任务不纳入「未开始」：它们只是还没轮到，原任务会自己跑；
+    提前提交要等原任务结束，只会把同一批工作重复执行一遍。
+    """
+    details = run.get("details") or []
+    units = combo_failed_units(details, combo_subs)
+    record = run.get("record") or {}
+    if str(record.get("status") or "") == "运行中":
+        return units
+    seen = set(units)
+    for key in combo_unstarted_units({**run, "details": details}, combo_subs):
+        if key not in seen:
+            seen.add(key)
+            units.append(key)
+    return units
+
+
+def combo_unit_retryable(run: dict, status: str) -> bool:
+    """单元能否单独重试：失败/未完成/中断，以及已结束任务的「未开始」单元。"""
+    if status in RETRYABLE_UNIT_STATES:
+        return True
+    record = run.get("record") or {}
+    return status == "未开始" and str(record.get("status") or "") != "运行中"
+
+
 def combo_apply_retry_results(
     details: list[dict], updates: dict[tuple[str, str], tuple[str, str]]
 ) -> int:
     """把重试结果写回原明细：只改仍为「失败/未完成/中断」的匹配行，成功行不受影响。
 
+    停止后重试的「未开始」单元没有明细行，这里补一条，重试结果才能在进度矩阵
+    与子任务卡片里体现；已有成功/进行中等行时不追加、不覆盖。
+
     重试结果附带频道级进度时，同步更新 ``chat_done`` / ``chat_total`` 与
     失败频道列表，下一轮重试据此只重跑仍失败的频道。
     """
+    if not isinstance(details, list):
+        return 0
     changed = 0
     for (label, account), update in updates.items():
         status, note = update[0], update[1]
@@ -653,25 +739,35 @@ def combo_apply_retry_results(
         meta_done = getattr(update, "chat_done", None)
         meta_total = getattr(update, "chat_total", None)
         meta_errors = getattr(update, "chat_errors", None)
-        for row in details or []:
+        row = None
+        exists = False
+        for candidate in details:
             if (
-                str(row.get("chat") or "") == label
-                and str(row.get("account") or "") == account
-                and str(row.get("status") or "") in ("失败", "未完成", "中断")
+                str(candidate.get("chat") or "") != label
+                or str(candidate.get("account") or "") != account
             ):
-                row["status"] = status
-                row["note"] = note
-                if meta_total is not None:
-                    row["chat_total"] = meta_total
-                if meta_done is not None:
-                    row["chat_done"] = meta_done
-                if meta_failed is not None:
-                    row["failed_chats"] = list(meta_failed)
-                if meta_errors is not None:
-                    # 重试后失败原因以本轮为准，避免点击红格仍显示上一轮的错误
-                    row["chat_errors"] = dict(meta_errors)
-                changed += 1
+                continue
+            exists = True
+            if str(candidate.get("status") or "") in ("失败", "未完成", "中断"):
+                row = candidate
                 break
+        if row is None:
+            if exists:
+                continue
+            row = {"chat": label, "account": account}
+            details.append(row)
+        row["status"] = status
+        row["note"] = note
+        if meta_total is not None:
+            row["chat_total"] = meta_total
+        if meta_done is not None:
+            row["chat_done"] = meta_done
+        if meta_failed is not None:
+            row["failed_chats"] = list(meta_failed)
+        if meta_errors is not None:
+            # 重试后失败原因以本轮为准，避免点击红格仍显示上一轮的错误
+            row["chat_errors"] = dict(meta_errors)
+        changed += 1
     return changed
 
 
@@ -784,12 +880,12 @@ def combo_retry_unit_state(record_id: str, label: str, account: str) -> str:
 def combo_retry_unit_display(
     record_id: str, label: str, account: str, status: str
 ) -> str:
-    """单元展示状态：失败/未完成/中断项在重试队列里时返回「重试中/排队重试中」。
+    """单元展示状态：失败/未完成/中断/未开始项在重试队列里时返回「重试中」。
 
     进度矩阵、子任务卡片与账号行共用同一套判断，避免手动停止产生的
-    「中断」单元重试时仍显示成中断（看不到重试进度）。
+    「中断」或停止后补重试的「未开始」单元重试时仍显示原状态（看不到重试进度）。
     """
-    if record_id and status in RETRYABLE_UNIT_STATES:
+    if record_id and status in (*RETRYABLE_UNIT_STATES, "未开始"):
         return combo_retry_unit_state(record_id, label, account) or status
     return status
 
@@ -900,20 +996,40 @@ def _merge_retry_updates(
             )
             from tg_signer.webui.task_panel import TaskRunnerBlock
 
+            def _details_of(container: dict) -> list:
+                """取可写的明细列表；缺失时补一个空列表，保证新增行能落地。"""
+                details = container.get("details")
+                if not isinstance(details, list):
+                    details = []
+                    container["details"] = details
+                return details
+
+            store = load_combo_progress(state.workdir) or {}
+            snap = store.get(record_id)
             run = TaskRunnerBlock.runs.get(record_id)
             if run is not None:
-                combo_apply_retry_results(run.get("details") or [], updates)
+                combo_apply_retry_results(_details_of(run), updates)
             items = load_task_history()
             rec = next((r for r in items if str(r.get("id") or "") == record_id), None)
             if rec is not None:
-                combo_apply_retry_results(rec.get("details") or [], updates)
+                rec_details = _details_of(rec)
+                combo_apply_retry_results(rec_details, updates)
                 combo_refresh_result_progress(rec)
-                combo_refresh_record_status(rec)
+                # 仍有「未开始」单元时不能收尾为已完成：停止后只重试了一部分，
+                # 剩下的单元还等着用户继续重试
+                remaining = combo_unstarted_units(
+                    {
+                        "details": rec_details,
+                        "procs": (snap or {}).get("procs") or [],
+                        "sub_account_sets": (snap or {}).get("sub_account_sets") or {},
+                    },
+                    (snap or {}).get("combo_subs") or [],
+                )
+                if not remaining:
+                    combo_refresh_record_status(rec)
                 update_task_history(rec)
-            store = load_combo_progress(state.workdir) or {}
-            snap = store.get(record_id)
             if snap is not None:
-                combo_apply_retry_results(snap.get("details") or [], updates)
+                combo_apply_retry_results(_details_of(snap), updates)
                 snap_rec = snap.get("record") or {}
                 if rec is not None:
                     snap_rec["status"] = rec.get("status")
@@ -1629,10 +1745,12 @@ def request_combo_retry(
     client=None,
     auto_retries: int = 0,
 ) -> int:
-    """提交失败项重试，返回实际排入的失败项数量。
+    """提交重试，返回实际排入的数量。
 
-    只接受仍处于「失败」的项；原组合任务还在运行（或刚启动）时先排队，
-    待进程结束后自动执行，避免与运行中的任务并发写同一会话与状态。
+    接受仍失败/未完成/被中断的项；任务已结束（含手动停止）时还接受进度矩阵里
+    显示为「未开始」的单元，停止后没轮到的账号/子任务也能一并补跑。原组合任务
+    还在运行（或刚启动）时先排队，待进程结束后自动执行，避免与运行中的任务
+    并发写同一会话与状态。
 
     ``auto_retries`` > 0 表示由「失败自动重试」发起：本轮结束后若仍有失败项，
     在同一重试任务内自动再重试，直到用完该次数（首次提交算 1 次）。
@@ -1674,14 +1792,19 @@ def request_combo_retry(
         if _combo_run_active(record_id)
         else (rec.get("details") or run.get("details") or [])
     )
-    failed_keys = set(combo_failed_units(details or [], combo_subs))
+    allowed_keys = set(combo_failed_units(details or [], combo_subs))
+    # 任务已结束/已停止：未开始的单元也属于「还没跑的工作」，一并允许重试
+    if not _combo_run_active(record_id) and str(rec.get("status") or "") != "运行中":
+        allowed_keys.update(
+            combo_unstarted_units({**run, "details": details or []}, combo_subs)
+        )
     sub_by_label = {f"{s.get('type')} · {s.get('task')}": s for s in combo_subs if s}
     accepted: list[tuple[tuple[str, str], str, dict]] = []
     skipped: list[str] = []
     seen: set[tuple[str, str]] = set()
     for label, account in units:
         key = (label, account)
-        if key in seen or key not in failed_keys:
+        if key in seen or key not in allowed_keys:
             continue
         seen.add(key)
         sub = sub_by_label.get(label)
@@ -1782,7 +1905,7 @@ def request_combo_retry(
     if start_error:
         _safe_notify(
             client,
-            f"提交失败项重试失败：无法启动重试线程（{start_error}），"
+            f"提交重试失败：无法启动重试线程（{start_error}），"
             "已清理排队状态，请重新点击重试",
             "negative",
         )
@@ -1790,7 +1913,7 @@ def request_combo_retry(
     if duplicate_only:
         _safe_notify(
             client,
-            "这些失败项正在重试或排队中，请勿重复点击",
+            "这些项正在重试或排队中，请勿重复点击",
             "warning",
         )
         return 0
@@ -1799,7 +1922,7 @@ def request_combo_retry(
     if active:
         msg = f"已加入重试队列（{count} 项）；原组合任务仍在运行，结束后自动开始重试"
     else:
-        msg = f"已提交 {count} 项失败项重试"
+        msg = f"已提交 {count} 项重试"
     if skipped:
         msg += "；已跳过：" + "；".join(skipped[:2])
     _safe_notify(client, msg, "warning" if skipped else "positive")
@@ -1828,7 +1951,7 @@ def schedule_auto_retry(
 def _auto_retry_worker(
     record_id: str, combo_subs: list[dict], workdir: str, times: int
 ) -> None:
-    """自动重试后台线程：读取已收尾的记录，只重跑仍失败的单元。"""
+    """自动重试后台线程：读取已收尾的记录，重跑仍失败与尚未开始的单元。"""
     try:
         from tg_signer.webui.task_history import load_task_history
 
@@ -1839,12 +1962,23 @@ def _auto_retry_worker(
         if rec is None or str(rec.get("status") or "") != "失败":
             return
         details = rec.get("details") or []
-        units = combo_failed_units(details, combo_subs)
+        # 进度快照里有子任务的参与账号映射：任务失败前没轮到的账号/子任务
+        # 也一并自动补跑，与手动「重试全部」的口径保持一致
+        snap = (load_combo_progress(workdir) or {}).get(record_id) or {}
+        run = {
+            "record": rec,
+            "details": details,
+            "procs": snap.get("procs") or [],
+            "pending": snap.get("pending") or [],
+            "waiting": snap.get("waiting") or [],
+            "sub_account_sets": snap.get("sub_account_sets") or {},
+        }
+        units = combo_retryable_units(run, combo_subs)
         if not units:
             return
         request_combo_retry(
             SimpleNamespace(workdir=workdir),
-            {"record": rec, "details": details},
+            run,
             combo_subs,
             units,
             auto_retries=times,
@@ -2734,6 +2868,12 @@ class ComboTaskBlock:
                 mapped = mapped_sets.get(lb)
                 if mapped is None or acc in mapped:
                     _add(str(acc), lb)
+        # 快照里保留的参与账号映射：停止后从没启动过的账号也计入「未开始」
+        for lb, accs in mapped_sets.items():
+            if lb not in label_set:
+                continue
+            for acc in accs or []:
+                _add(str(acc or ""), lb)
         if not run.get("procs"):
             # 旧快照没有进程信息：按明细里出现过的账号兜底
             accounts = {
@@ -2820,6 +2960,18 @@ class ComboTaskBlock:
                 if mapped is None or acc in mapped:
                     planned.append(lb)
             acc_labels[acc] = planned
+        # 快照里保留了参与账号映射：停止后从没启动过的账号也要出现在矩阵里
+        for lb in labels:
+            for acc in mapped_sets.get(lb) or []:
+                name = str(acc or "")
+                if not name or name in accounts:
+                    continue
+                accounts.append(name)
+                acc_labels[name] = [
+                    other
+                    for other in labels
+                    if (mapped_sets.get(other) is None or name in mapped_sets[other])
+                ]
         waiting_set = set(run.get("waiting") or [])
         pending_set = set(run.get("pending") or [])
         entries = []
@@ -2976,11 +3128,18 @@ class ComboTaskBlock:
                     ui.badge(f"已参与抽奖 {joined_n} 个").props("color=orange outline")
                 if chat_text and "抽奖" in sub_types:
                     ui.badge(chat_text).props("color=teal outline")
-            # 失败项重试：只重跑仍失败的「子任务 × 账号」，不重跑已成功项
+            # 失败项重试：重跑仍失败/未开始的「子任务 × 账号」，已成功项不重跑
             record_id = str(rec.get("id") or "")
             failed_units = combo_failed_units(run.get("details") or [], combo_subs)
-            if record_id and failed_units:
+            retry_units = combo_retryable_units(run, combo_subs)
+            if record_id and retry_units:
                 active = combo_retry_active_count(record_id)
+                # 含「未开始」单元时改口径，避免按钮数字与失败徽章对不上
+                title = (
+                    "重试全部失败项"
+                    if len(retry_units) == len(failed_units)
+                    else "重试全部失败/未开始项"
+                )
                 with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
                     if active:
                         ui.button(f"重试进行中（{active} 项）").props(
@@ -2989,13 +3148,13 @@ class ComboTaskBlock:
                     else:
                         holder: dict = {}
                         retry_all_btn = ui.button(
-                            f"重试全部失败项（{len(failed_units)}）",
+                            f"{title}（{len(retry_units)}）",
                             on_click=lambda h=holder: self._retry_and_lock_button(
                                 h,
                                 run,
                                 combo_subs,
-                                failed_units,
-                                f"重试进行中（{len(failed_units)} 项）",
+                                retry_units,
+                                f"重试进行中（{len(retry_units)} 项）",
                             ),
                         ).props("flat dense color=primary")
                         # 点击回调执行时 holder 已就绪，用于立即禁用按钮
@@ -3025,48 +3184,13 @@ class ComboTaskBlock:
                     self._render_subtask_card(run, sub, i)
 
     def _acc_sub_status(self, run: dict, acc: str, label: str) -> str:
-        """某账号在某个子任务上的状态：只反映该单元自身。
-
-        有明细按明细；没有明细时区分「排队中」（账号在跨任务队列或本地
-        并发队列里等待）与「未开始」（尚未轮到，且不在任何队列）。
-        """
-        rows = [
-            d
-            for d in run["details"]
-            if d.get("chat") == label and str(d.get("account") or "") == acc
-        ]
-        for st in ("进行中", "中断", "失败", "未完成", "成功"):
-            if any(d.get("status") == st for d in rows):
-                return st
-        if acc in (run.get("waiting") or []) or acc in (run.get("pending") or []):
-            return "排队中"
-        return "未开始"
+        """某账号在某个子任务上的状态；判定逻辑见 ``combo_cell_status``。"""
+        return combo_cell_status(run, acc, label)
 
     @staticmethod
     def _sub_expected_accounts(run: dict, label: str) -> list[str]:
-        """某子任务的参与账号：优先进程的 sub_labels，旧数据回退明细里的账号。
-
-        新启动的组合任务会带 ``sub_account_sets``：把尚未启动（本地/跨任务
-        排队中）的账号也补进来，子任务卡片才能显示「排队中」而不是缺行。
-        """
-        accounts = [
-            str(p.get("account") or "")
-            for p in run.get("procs") or []
-            if label in (p.get("sub_labels") or [])
-        ]
-        mapped = (run.get("sub_account_sets") or {}).get(label)
-        if mapped is not None:
-            for acc in mapped:
-                name = str(acc or "")
-                if name and name not in accounts:
-                    accounts.append(name)
-        elif not accounts:
-            accounts = [
-                str(d.get("account") or "")
-                for d in run.get("details") or []
-                if str(d.get("chat") or "") == label
-            ]
-        return list(dict.fromkeys(a for a in accounts if a))
+        """某子任务的参与账号；判定逻辑见 ``combo_sub_expected_accounts``。"""
+        return combo_sub_expected_accounts(run, label)
 
     @staticmethod
     def _render_progress_total(summary: dict) -> None:
@@ -3305,8 +3429,8 @@ class ComboTaskBlock:
                         ),
                         "",
                     )
-                    # 失败/未完成/被中断的单元都能单独重试
-                    retryable = acc_status in RETRYABLE_UNIT_STATES
+                    # 失败/未完成/被中断，以及停止后没轮到的「未开始」单元都能单独重试
+                    retryable = combo_unit_retryable(run, acc_status)
                     row_class = "w-full items-center gap-1 tgs-prog-acc-row"
                     if retryable:
                         row_class += " flex-wrap"
@@ -3720,6 +3844,9 @@ class ComboTaskBlock:
                 ],
                 "procs": snap.get("procs") or [],
                 "combo_subs": snap.get("combo_subs") or [],
+                # 保留每个子任务的参与账号（含停止时还没启动的账号）：停止后
+                # 这些单元仍以「未开始」展示，并可一并重试
+                "sub_account_sets": snap.get("sub_account_sets") or {},
                 "start_ts": float(snap.get("start_ts") or time.time()),
                 "logs": snap.get("logs") or self._combo_log_lines(name),
             },
@@ -3747,8 +3874,14 @@ class ComboTaskBlock:
             "details": [dict(d) for d in details],
             "procs": procs,
             "combo_subs": snap.get("combo_subs") or [],
-            "pending": [str(a) for a in snap.get("pending") or []],
-            "waiting": [str(a) for a in snap.get("waiting") or []],
+            # 任务已结束/已停止：排队条目随停止一起取消，不再显示「排队中」，
+            # 这些账号的单元按「未开始」展示并可一并重试
+            "pending": []
+            if str(rec.get("status") or "") != "运行中"
+            else [str(a) for a in snap.get("pending") or []],
+            "waiting": []
+            if str(rec.get("status") or "") != "运行中"
+            else [str(a) for a in snap.get("waiting") or []],
             "sub_account_sets": snap.get("sub_account_sets") or {},
             "start_ts": float(snap.get("start_ts") or time.time()),
             "logs": snap.get("logs") or [],
