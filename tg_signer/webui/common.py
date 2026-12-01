@@ -198,9 +198,11 @@ def list_field_summary(value, limit: int = 3) -> tuple[str, str]:
 def mobile_card_fields(fields: list[tuple]) -> None:
     """移动端卡片字段网格：两列排布，标签定宽浅灰、内容深灰自动换行。
 
-    每项为 (标签, 内容, 是否整行, 是否单行省略, 点击展开的完整内容)；
+    每项为 (标签, 内容, 是否整行, 是否单行省略, 点击展开的完整内容, 实时改写标记)；
     内容按纯文本转义，None/空串显示为「—」。单行省略用于账号/监控对象
     等长列表：超出行宽以省略号收尾，悬停 title、点击弹层看完整内容。
+    第 6 项为运行中任务的记录 id 时，内容节点带 data-rundur，轮询可按 id
+    直接改写执行时长，避免整卡重渲染。
     """
     from html import escape
 
@@ -219,6 +221,9 @@ def mobile_card_fields(fields: list[tuple]) -> None:
                 f' data-full="{escape(long_text, quote=True)}"'
                 f' title="{escape(long_text, quote=True)}"'
             )
+        rundur = str(item[5] or "") if len(item) > 5 else ""
+        if rundur:
+            attrs += f' data-rundur="{escape(rundur, quote=True)}"'
         cells.append(
             f'<div class="{cls}">'
             f'<span class="tgs-field-k">{escape(str(label))}</span>'

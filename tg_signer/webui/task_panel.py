@@ -969,7 +969,14 @@ class TaskRunnerBlock:
                     mobile_card_fields(
                         [
                             ("类型", row.get("type")),
-                            ("执行时长", row.get("duration")),
+                            (
+                                "执行时长",
+                                row.get("duration"),
+                                False,
+                                False,
+                                None,
+                                str(row.get("id") or ""),
+                            ),
                             ("账号", acc_summary, True, True, acc_full),
                             ("执行时间", row.get("time"), True),
                         ]
@@ -2981,13 +2988,14 @@ class TaskRunnerBlock:
         for run_id, run in list(self.runs.items()):
             # 有账号在排队时先补位；排队期间不能判定整个任务完成
             self._start_pending_accounts(run)
-            if run.get("pending"):
-                continue
-            if all(i["proc"].poll() is not None for i in run["procs"]):
+            queued = bool(run.get("pending") or run.get("waiting"))
+            if all(i["proc"].poll() is not None for i in run["procs"]) and not queued:
                 if any(i["reader"].is_alive() for i in run["procs"]):
                     continue
                 finished_ids.append(run_id)
             else:
+                # 仍有账号在排队时也照常刷新进度：否则「同时扫描账号数」
+                # 小于账号数时，整个运行期间结果列一直是空的，看不到任何进度
                 parts = [f"已运行 {self._format_duration_ts(run['start_ts'])}"]
                 progress = self._format_progress(run)
                 if progress:
