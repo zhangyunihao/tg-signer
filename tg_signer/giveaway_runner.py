@@ -253,7 +253,14 @@ async def run_giveaway(spec: dict) -> int:
     # 连续已开奖止损条数：全局设置实时读取，覆盖任务创建/组合启动时的旧快照，
     # 避免「改了设置但老任务仍按 5 条停止」
     kwargs["expired_stop_streak"] = expired_stop_streak
-    # 全局调用节奏：右上角「设置」配置，覆盖任务级旧配置（跨账号共享）
+    # 全局调用节奏：右上角「设置」配置，覆盖任务级旧配置（跨账号共享）；
+    # 组合任务启动页可填写覆盖值（spec 的 global_qps），有值时优先使用
+    spec_qps = spec.get("global_qps")
+    if spec_qps is not None and spec_qps != "":
+        try:
+            global_qps = max(0.0, float(spec_qps))
+        except (TypeError, ValueError):
+            logger.warning("组合任务覆盖的 QPS 非法，沿用全局设置: %r", spec_qps)
     kwargs["global_qps"] = global_qps
     kwargs["max_concurrent_accounts"] = max_concurrent
     engine = GiveawayEngine()

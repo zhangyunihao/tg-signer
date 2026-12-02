@@ -105,13 +105,19 @@ ACCOUNT_STAGGER_SPREAD = 300
 
 
 def build_combo_sub_spec(
-    account: str, sub: dict, workdir, chats: list[str] | None = None
+    account: str,
+    sub: dict,
+    workdir,
+    chats: list[str] | None = None,
+    global_qps: float | None = None,
 ) -> Optional[dict]:
     """把组合任务的一个子任务配置构建为可执行的子任务 spec。
 
     返回 {"label", "args"}（CLI 型）或 {"label", "module", "spec"}（内置
     runner 型：自动抽奖/批量退频道），无法构建时返回 None。
     ``chats`` 非空时覆盖抽奖任务的监控对象（失败重试只跑失败的频道）。
+    ``global_qps`` 非空时覆盖抽奖子任务的全局调用上限（组合任务启动页填写），
+    None 表示沿用全局设置。
     """
     sub_type = str(sub.get("type") or "")
     task_name = str(sub.get("task") or "")
@@ -174,44 +180,46 @@ def build_combo_sub_spec(
         gcfg = store["tasks"].get(task_name)
         if not isinstance(gcfg, dict):
             return None
+        spec = {
+            "account": account,
+            "workdir": str(workdir),
+            "task": task_name,
+            "session_dir": str(gcfg.get("session_dir") or "."),
+            # 任务类型：channel=频道/群组，bot=百宝箱扫描，win=中奖扫描
+            "source_type": str(gcfg.get("source_type") or "channel"),
+            "bot_username": str(gcfg.get("bot_username") or ""),
+            "scan_limit": gcfg.get("scan_limit"),
+            # 仅作兼容透传：giveaway_runner 启动时会以全局设置为准
+            "expired_stop_streak": sub.get("expired_stop_streak")
+            or gcfg.get("expired_stop_streak"),
+            "chats": [str(c) for c in (chats if chats else (gcfg.get("chats") or []))],
+            "keywords": list(gcfg.get("keywords") or []),
+            "auto_scan": bool(gcfg.get("auto_scan", True)),
+            "auto_join": bool(gcfg.get("auto_join", True)),
+            "ignore_history": bool(gcfg.get("ignore_history", True)),
+            "max_joins": gcfg.get("max_joins"),
+            "delay_min": gcfg.get("delay_min") or 0,
+            "delay_max": gcfg.get("delay_max") or 0,
+            "confirm_wait": int(gcfg.get("confirm_wait") or 8),
+            "win_detect": bool(gcfg.get("win_detect", True)),
+            # 限流保护：加入/解析节奏与配额（任务级配置）
+            "join_pace_min": gcfg.get("join_pace_min"),
+            "join_pace_max": gcfg.get("join_pace_max"),
+            "join_hourly_cap": gcfg.get("join_hourly_cap"),
+            "join_daily_cap": gcfg.get("join_daily_cap"),
+            "join_flood_buffer": gcfg.get("join_flood_buffer"),
+            "resolve_pace_min": gcfg.get("resolve_pace_min"),
+            "resolve_pace_max": gcfg.get("resolve_pace_max"),
+            # 超时（分钟→秒，全局设置）：0=不限
+            "timeout": load_giveaway_timeout_min(workdir) * 60,
+        }
+        if global_qps is not None:
+            # 组合任务启动页填写的覆盖值：本次运行不再读取全局 QPS
+            spec["global_qps"] = float(global_qps)
         return {
             "label": label,
             "module": "tg_signer.giveaway_runner",
-            "spec": {
-                "account": account,
-                "workdir": str(workdir),
-                "task": task_name,
-                "session_dir": str(gcfg.get("session_dir") or "."),
-                # 任务类型：channel=频道/群组，bot=百宝箱扫描，win=中奖扫描
-                "source_type": str(gcfg.get("source_type") or "channel"),
-                "bot_username": str(gcfg.get("bot_username") or ""),
-                "scan_limit": gcfg.get("scan_limit"),
-                # 仅作兼容透传：giveaway_runner 启动时会以全局设置为准
-                "expired_stop_streak": sub.get("expired_stop_streak")
-                or gcfg.get("expired_stop_streak"),
-                "chats": [
-                    str(c) for c in (chats if chats else (gcfg.get("chats") or []))
-                ],
-                "keywords": list(gcfg.get("keywords") or []),
-                "auto_scan": bool(gcfg.get("auto_scan", True)),
-                "auto_join": bool(gcfg.get("auto_join", True)),
-                "ignore_history": bool(gcfg.get("ignore_history", True)),
-                "max_joins": gcfg.get("max_joins"),
-                "delay_min": gcfg.get("delay_min") or 0,
-                "delay_max": gcfg.get("delay_max") or 0,
-                "confirm_wait": int(gcfg.get("confirm_wait") or 8),
-                "win_detect": bool(gcfg.get("win_detect", True)),
-                # 限流保护：加入/解析节奏与配额（任务级配置）
-                "join_pace_min": gcfg.get("join_pace_min"),
-                "join_pace_max": gcfg.get("join_pace_max"),
-                "join_hourly_cap": gcfg.get("join_hourly_cap"),
-                "join_daily_cap": gcfg.get("join_daily_cap"),
-                "join_flood_buffer": gcfg.get("join_flood_buffer"),
-                "resolve_pace_min": gcfg.get("resolve_pace_min"),
-                "resolve_pace_max": gcfg.get("resolve_pace_max"),
-                # 超时（分钟→秒，全局设置）：0=不限
-                "timeout": load_giveaway_timeout_min(workdir) * 60,
-            },
+            "spec": spec,
         }
     if "run-once" in sub_type:
         args = ["-w", str(workdir), "-a", account, "run-once", task_name]
@@ -1115,6 +1123,8 @@ class TaskRunnerBlock:
         start_at: str | None = None,
         retry_interval_seconds: int | None = None,
         max_retries: int | None = None,
+        max_accounts: int | None = None,
+        global_qps: float | None = None,
     ) -> bool:
         """启动一个任务（每账号一个子进程）。auto=True 表示服务重启后的自动恢复。
 
@@ -1122,6 +1132,10 @@ class TaskRunnerBlock:
         None 表示全部执行；``start_at``（``YYYY-MM-DD HH:MM:SS``）非空时，
         子进程先等到该时间，再检测 TG 网络并按 ``retry_interval_seconds``
         间隔重试最多 ``max_retries`` 次。
+
+        ``max_accounts`` / ``global_qps`` 为组合任务启动页的可选覆盖：非
+        None 时本次运行按该值限制同时执行的账号数与抽奖子任务的全局 QPS，
+        否则沿用右上角「设置」里的全局值。
         """
         is_combo = "组合" in task_type
         combo_subs: list[dict] = []
@@ -1214,6 +1228,12 @@ class TaskRunnerBlock:
             record["auto_retry_times"] = normalize_auto_retry_times(
                 combo.get("auto_retry_times")
             )
+            # 启动页覆盖值随记录保存：失败项重试仍按同一限速执行，
+            # 进度页也能看出这次运行用的是覆盖值而非全局值
+            if max_accounts is not None:
+                record["max_accounts_override"] = int(max_accounts)
+            if global_qps is not None:
+                record["global_qps_override"] = float(global_qps)
         # 每个子任务的参与账号（含尚未启动、仍在排队的账号）：进度页据此
         # 把排队中的账号落到对应子任务卡片上，而不是缺行或落到灰色「等待」
         sub_account_maps: Dict[str, list[str]] = {}
@@ -1249,7 +1269,9 @@ class TaskRunnerBlock:
                 for sub, sub_accs in zip(combo_subs, sub_account_sets, strict=True):
                     if account not in sub_accs:
                         continue
-                    built = build_combo_sub_spec(account, sub, state.workdir)
+                    built = build_combo_sub_spec(
+                        account, sub, state.workdir, global_qps=global_qps
+                    )
                     if built:
                         if (
                             str(built.get("module") or "")
@@ -1371,8 +1393,12 @@ class TaskRunnerBlock:
                 "sub_chat_lists": sub_chats_by_label,
             }
 
-        # 全局设置「同时扫描账号数」：单任务内同时运行的账号上限
-        limit = load_account_parallel_limit(state.workdir)
+        # 全局设置「同时扫描账号数」：单任务内同时运行的账号上限；
+        # 组合任务启动页填了覆盖值时以覆盖值为准
+        if max_accounts is not None:
+            limit = max(0, int(max_accounts))
+        else:
+            limit = load_account_parallel_limit(state.workdir)
         lease = task_service.TaskService.session(
             record["id"], task_name, task_type, state.workdir
         )

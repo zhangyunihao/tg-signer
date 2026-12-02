@@ -491,6 +491,35 @@ def test_build_combo_sub_spec_giveaway_narrow_chats(tmp_path):
     assert spec["spec"]["chats"] == ["@other"]
 
 
+def test_build_combo_sub_spec_giveaway_qps_override(tmp_path):
+    """组合任务启动页填写的 QPS 覆盖值写进抽奖子任务 spec；留空不写。"""
+    store_path = tmp_path / "giveaway_tasks.json"
+    store_path.write_text(
+        json.dumps(
+            {
+                "seq": 2,
+                "tasks": {
+                    "5": {
+                        "accounts": ["alice"],
+                        "chats": ["-100123"],
+                        "session_dir": ".",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    sub = {"type": "自动抽奖 (giveaway run)", "task": "5"}
+    spec = build_combo_sub_spec("alice", sub, tmp_path, global_qps=12.5)
+    assert spec is not None
+    assert spec["spec"]["global_qps"] == 12.5
+    # 未覆盖：不带该键，giveaway_runner 按全局设置读取
+    spec = build_combo_sub_spec("alice", sub, tmp_path)
+    assert spec is not None
+    assert "global_qps" not in spec["spec"]
+
+
 def test_build_combo_sub_spec_giveaway_expired_stop_streak(tmp_path):
     """组合任务启动时的止损快照优先；旧运行缺字段时回退抽奖任务配置。"""
     store_path = tmp_path / "giveaway_tasks.json"
@@ -1067,6 +1096,8 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
     view.new_task_accounts = _Val([])
     view.new_task_retry_interval = _Val(30)
     view.new_task_retry_times = _Val(3)
+    view.new_task_max_accounts = _Val(None)
+    view.new_task_qps = _Val(None)
     view._render_history = lambda: None
     view.runner = type(
         "R",
@@ -1086,6 +1117,61 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
     view._new_task_starting = False
     asyncio.run(view._start_new_task())
     assert launched == ["tpl", "tpl"]
+
+
+def test_combo_start_forwards_concurrency_and_qps_overrides(tmp_path, monkeypatch):
+    """启动页填写的并发/QPS 覆盖值透传给 _launch；留空则传 None 沿用全局设置。"""
+    from tg_signer.webui import combo as combo_mod
+
+    view = combo_mod.ComboTaskBlock.headless(tmp_path)
+    monkeypatch.setattr(combo_mod.ui, "notify", lambda m, **k: None)
+
+    class _Btn:
+        disabled = False
+
+        def disable(self):
+            self.disabled = True
+
+        def enable(self):
+            self.disabled = False
+
+        def props(self, *args, **kwargs):
+            return self
+
+    class _Val:
+        def __init__(self, value):
+            self.value = value
+
+    calls: list[dict] = []
+    view.new_task_start_btn = _Btn()
+    view.new_task_dialog = type("D", (), {"close": lambda s: None})()
+    view.new_task_template = _Val("tpl")
+    view._new_task_checks = {}
+    view.new_task_start_time = _Val("")
+    view.new_task_accounts = _Val([])
+    view.new_task_retry_interval = _Val(30)
+    view.new_task_retry_times = _Val(3)
+    view._render_history = lambda: None
+    view.runner = type(
+        "R",
+        (),
+        {"_launch": staticmethod(lambda *a, **k: calls.append(k) or True)},
+    )()
+
+    view.new_task_max_accounts = _Val(6)
+    view.new_task_qps = _Val(12.5)
+    asyncio.run(view._start_new_task())
+    assert calls[-1]["max_accounts"] == 6
+    assert calls[-1]["global_qps"] == 12.5
+
+    # 清空输入：沿用全局设置
+    view._new_task_starting = False
+    view.new_task_start_btn.enable()
+    view.new_task_max_accounts = _Val(None)
+    view.new_task_qps = _Val("")
+    asyncio.run(view._start_new_task())
+    assert calls[-1]["max_accounts"] is None
+    assert calls[-1]["global_qps"] is None
 
 
 def test_combo_start_reenables_on_validation_failure(tmp_path, monkeypatch):
