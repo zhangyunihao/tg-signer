@@ -4515,6 +4515,13 @@ def test_win_regex_matches_real_bot_samples():
     )
     assert WIN_MESSAGE_RE.search(choujiangs)
     assert WIN_PERSONAL_RE.search(choujiangs)
+    # @lycj_bot：群名与 @用户名 较长，「您」到「中奖了」之间 31 字
+    lycj = (
+        "扣扣，恭喜您，参加抽奖活动上海闵行魔都小妈 @yangroyu 优惠券抽奖"
+        "中奖了，奖品为300元1P优惠券，请联系创建人领取奖品。"
+    )
+    assert WIN_MESSAGE_RE.search(lycj)
+    assert WIN_PERSONAL_RE.search(lycj)
     # 参与清单/规则说明类消息不误报
     assert not WIN_MESSAGE_RE.search("恭喜您获得参与资格")
     assert not WIN_MESSAGE_RE.search("🎫 加入-某频道 ❌\n└  🔑 发送口令﹝出击宝宝﹞")
