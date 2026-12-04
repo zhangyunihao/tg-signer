@@ -20,6 +20,7 @@ from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.giveaway_core import (
+    DEFAULT_FILTER_TEXTS,
     DEFAULT_GLOBAL_QPS,
     DEFAULT_MAX_CONCURRENT_ACCOUNTS,
     DEFAULT_SCAN_CAP,
@@ -33,7 +34,6 @@ from tg_signer.giveaway_core import (
     WIN_SWEEP_LIMIT,
 )
 from tg_signer.giveaway_parsing import DEFAULT_KEYWORDS
-from tg_signer.giveaway_state import GiveawayState
 from tg_signer.locks import file_lock
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import account_queue, state_cache
@@ -1140,6 +1140,33 @@ def load_post_skip_keywords(workdir) -> List[str]:
 def save_post_skip_keywords(workdir, keywords) -> None:
     """保存抽奖贴跳过关键字（支持逗号分隔字符串或列表），保留其他键。"""
     _update_win_settings(workdir, skip_keywords=_split_keywords(keywords))
+
+
+def _split_filter_texts(raw) -> List[str]:
+    """按行拆分过滤文本：整行保留（含逗号等标点），去空行去重。"""
+    if isinstance(raw, str):
+        parts = raw.splitlines()
+    else:
+        parts = list(raw or [])
+    cleaned: List[str] = []
+    for item in parts:
+        text = str(item).strip()
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned
+
+
+def load_post_filter_texts(workdir) -> List[str]:
+    """抽奖消息过滤文本（全局设置）：未配置时返回默认文案，显式清空则不过滤。"""
+    raw = state_cache.get_setting(workdir, "giveaway_filter_texts")
+    if raw is None:
+        return list(DEFAULT_FILTER_TEXTS)
+    return _split_filter_texts(raw)
+
+
+def save_post_filter_texts(workdir, texts) -> None:
+    """保存抽奖消息过滤文本（每行一条），保留其他键。"""
+    _update_win_settings(workdir, giveaway_filter_texts=_split_filter_texts(texts))
 
 
 # 抽奖任务超时默认值（分钟）：单独运行与组合子任务共用，0=不限
@@ -2730,46 +2757,38 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         "text-sm text-gray-500 tgs-tab-intro"
     )
 
-    # —— 清除所有已参与抽奖记录 ——
-    def open_clear_records_dlg() -> None:  # tgs-io-allow: 对话框打开时一次性读取
-        if any(task_running(n) for n in tasks):
-            ui.notify("有任务正在运行，请先停止再清除参与记录", type="warning")
-            return
-        # 参与记录由子进程写入，这里每次重新读盘，避免页面持有过期快照
-        total = GiveawayState(workdir).count()
-        clear_count_label.text = (
-            f"共 {total} 条已参与记录；清除后相同链接可再次参与，且不可恢复。"
-        )
-        clear_records_dlg.open()
+    # —— 按任务 ID 复制 ——
+    def open_copy_id_dlg() -> None:
+        copy_id_input.value = None
+        copy_id_dlg.open()
 
-    def do_clear_records() -> None:
-        total = GiveawayState(workdir).clear()
-        clear_records_dlg.close()
-        if total:
-            log_buf.append(
-                f"{datetime.now():%H:%M:%S} 已清除所有账号的 {total} 条已参与抽奖记录"
-            )
-            ui.notify(f"已清除 {total} 条已参与记录", type="positive")
-        else:
-            ui.notify("当前没有已参与记录", type="info")
+    def do_copy_by_id() -> None:
+        """按任务 ID 复制：把该任务的参数回填到「添加任务」弹窗，确认后生成新任务。"""
+        try:
+            name = str(int(copy_id_input.value))
+        except (TypeError, ValueError):
+            ui.notify("请输入数字任务 ID", type="warning")
+            return
+        if name not in tasks:
+            ui.notify(f"任务 #{name} 不存在", type="warning")
+            return
+        copy_id_dlg.close()
+        duplicate_task(name)
 
     with (
-        ui.dialog().props(
-            "transition-show=fade transition-hide=fade"
-        ) as clear_records_dlg,
+        ui.dialog().props("transition-show=fade transition-hide=fade") as copy_id_dlg,
         ui.card().classes("w-full max-w-md"),
     ):
-        add_dialog_close_button(clear_records_dlg)
-        ui.label("清除所有已参与抽奖记录").classes("text-lg font-semibold")
-        clear_count_label = ui.label("").classes("text-sm text-gray-700")
-        with ui.expansion("清除范围", icon="help_outline").classes("w-full"):
-            ui.label(
-                "覆盖所有账号。中奖消息去重记录与各账号 × bot 的回扫进度（水位线）"
-                "保留，已提醒过的旧中奖消息不会被重复推送。"
-            ).classes("text-xs text-gray-500")
+        add_dialog_close_button(copy_id_dlg)
+        ui.label("按任务 ID 复制").classes("text-lg font-semibold")
+        ui.label(
+            "输入任务列表「任务」列里的编号，复制其参数到「添加任务」弹窗，"
+            "确认后生成新任务。"
+        ).classes("text-xs text-gray-500")
+        copy_id_input = ui.number(label="任务 ID", min=1, format="%d").classes("w-full")
         with ui.row().classes("w-full justify-end"):
-            ui.button("取消", on_click=clear_records_dlg.close).props("flat")
-            ui.button("确认清除", color="negative", on_click=do_clear_records)
+            ui.button("取消", on_click=copy_id_dlg.close).props("flat")
+            ui.button("复制", color="primary", on_click=do_copy_by_id)
 
     # 顶部操作行与其它 tab 统一：主操作在左，次要操作在右，整行两端对齐
     with ui.row().classes(
@@ -2777,10 +2796,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
     ):
         ui.button("添加任务", icon="add", on_click=open_add_dialog)
         ui.button(
-            "清除参与记录",
-            icon="delete_sweep",
-            on_click=open_clear_records_dlg,
-        ).props("outline color=negative").tooltip("删除已参与记录，相同链接可再次参与")
+            "按 ID 复制",
+            icon="content_copy",
+            on_click=open_copy_id_dlg,
+        ).props("outline color=primary").tooltip("输入任务 ID，复制该任务的参数")
     task_list_container = ui.column().classes("w-full gap-2")
     mobile_state = {"limit": 5}
 

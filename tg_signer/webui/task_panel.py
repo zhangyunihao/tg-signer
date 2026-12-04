@@ -1557,8 +1557,23 @@ class TaskRunnerBlock:
                         row["status"] = "失败"
                     if row.get("chat_total"):
                         # 成功时全部频道完成；失败时把没扫完的频道都写进失败清单，
-                        # 失败重试按它收窄范围；网络原因没扫到的单独记为未完成
-                        if rc_ok:
+                        # 失败重试按它收窄范围；网络中断/加入被限流没扫到的单独
+                        # 记为未完成，不算失败也不影响成功计数
+                        ok_chats = stats.get("chat_ok") or []
+                        pending_unfinished = [
+                            c
+                            for c in (row.get("unfinished_chats") or [])
+                            if c not in ok_chats
+                        ]
+                        if rc_ok and pending_unfinished:
+                            # 子进程正常结束但有个别频道没扫到（如账号加入被限流、
+                            # 数字 id 无法解析）：不能宣布全部完成，也不算失败
+                            row["status"] = "未完成"
+                            row["chat_done"] = len(ok_chats)
+                            row["failed_chats"] = []
+                            row["unfinished_chats"] = pending_unfinished
+                            row["chat_errors"] = {}
+                        elif rc_ok:
                             row["chat_done"] = int(row.get("chat_total") or 0)
                             row["failed_chats"] = []
                             row["unfinished_chats"] = []
@@ -1567,10 +1582,12 @@ class TaskRunnerBlock:
                             all_chats = (
                                 sub_chats_by_label.get(str(row.get("chat") or "")) or []
                             )
-                            ok_chats = stats.get("chat_ok") or []
+                            unfinished_set = set(pending_unfinished)
                             if all_chats:
                                 row["failed_chats"] = [
-                                    c for c in all_chats if c not in ok_chats
+                                    c
+                                    for c in all_chats
+                                    if c not in ok_chats and c not in unfinished_set
                                 ]
                             if rc_unfinished and all_chats:
                                 # 网络中断没跑到的频道全部按未完成展示
@@ -1578,11 +1595,7 @@ class TaskRunnerBlock:
                                     c for c in all_chats if c not in ok_chats
                                 ]
                             else:
-                                row["unfinished_chats"] = [
-                                    c
-                                    for c in (row.get("unfinished_chats") or [])
-                                    if c not in ok_chats
-                                ]
+                                row["unfinished_chats"] = pending_unfinished
                             row["chat_done"] = len(ok_chats)
                             # 只保留仍失败频道的错误原因（失败的频道已成功则丢弃）
                             failed_now = set(row.get("failed_chats") or [])

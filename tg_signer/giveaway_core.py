@@ -200,6 +200,10 @@ SCAN_HARD_CAP = 1000
 # （关键词未命中时不会触发「连续已开奖」止损，靠该上限兜底）
 DEFAULT_SCAN_CAP = 500
 
+# 抽奖消息过滤文本默认值（全局设置可增删）：扫描到的消息正文包含任一
+# 文本即整条跳过——用于过滤节日推广等刷屏文案，按整段文本匹配（含标点）
+DEFAULT_FILTER_TEXTS = ("新春将至，猫鼠王国迎来一年一度的福运庆典。",)
+
 # 单频道扫描结果标记（组合任务解析后展示频道级数字进度，并用于失败重试
 # 只重跑失败的频道）。格式：[频道完成] [3/5] 频道名称
 CHAT_DONE_TAG = "[频道完成]"
@@ -906,6 +910,8 @@ class GiveawayEngine:
         self.win_extra_bots: Tuple[str, ...] = ()
         # 抽奖贴跳过关键字：扫描时帖子文本命中任一关键字即不参与（全局设置）
         self.post_skip_keywords: Tuple[str, ...] = ()
+        # 抽奖消息过滤文本：消息正文包含任一文本即整条跳过（全局设置）
+        self.post_filter_texts: Tuple[str, ...] = DEFAULT_FILTER_TEXTS
         # 已处理的中奖消息：{account|bot|msg_id}，进程内去重（跨重启靠状态文件）
         self._win_handled: set = set()
         # 中奖消息转发失败待重试的目标：[{account, bot, chat_id, mid, targets,
@@ -948,8 +954,9 @@ class GiveawayEngine:
         self.net_interrupted: Dict[str, str] = {}
         # 本轮扫描失败的频道：{account: [频道标签]}；组合任务据此只重试失败频道
         self.chat_failures: Dict[str, List[str]] = {}
-        # 网络中断导致未扫描的对象 {account: [频道名]}：不算失败、也不算完成，
-        # 组合任务展示为「未完成」并在补跑时只重跑这些对象
+        # 本轮没扫到的对象 {account: [频道名]}：网络中断、或账号加入被限流导致
+        # 数字 id 无法解析时的对象。不算失败、也不算完成，组合任务展示为
+        # 「未完成」并在补跑时只重跑这些对象
         self.chat_unfinished: Dict[str, List[str]] = {}
         self.scanning = False
         self.scan_text = ""
@@ -1013,6 +1020,7 @@ class GiveawayEngine:
         win_sweep_limit: Optional[int] = None,
         win_extra_bots: Optional[Iterable[str]] = None,
         post_skip_keywords: Optional[Iterable[str]] = None,
+        post_filter_texts: Optional[Iterable[str]] = None,
         two_way_accounts: Optional[Iterable[str]] = None,
         chat_usernames: Optional[Dict[str, str]] = None,
         chat_names: Optional[Dict[str, str]] = None,
@@ -1073,6 +1081,17 @@ class GiveawayEngine:
         # 抽奖贴跳过关键字：扫描到的帖子命中任一关键字即跳过、不参与（含置顶）
         self.post_skip_keywords = tuple(
             str(k).strip() for k in (post_skip_keywords or ()) if str(k).strip()
+        )
+        # 抽奖消息过滤文本：消息正文包含任一文本即整条跳过（含置顶）；
+        # 未传时沿用默认过滤文案，传空列表表示不过滤
+        self.post_filter_texts = tuple(
+            str(t).strip()
+            for t in (
+                post_filter_texts
+                if post_filter_texts is not None
+                else DEFAULT_FILTER_TEXTS
+            )
+            if str(t).strip()
         )
         self._win_handled.clear()
         self._win_fwd_retries.clear()
@@ -1543,6 +1562,8 @@ class GiveawayEngine:
                     self._mark_remaining_chats_unfinished(account, idx, chat_total)
                     return
             ok = True
+            skipped = False
+            join_blocked = False
             try:
                 if self.source_type == "bot":
                     # 机器人私聊：无需加入，也不走群组置顶逻辑，直接回扫历史消息
@@ -1550,8 +1571,12 @@ class GiveawayEngine:
                     self.scan_text = f"({done['n']}/{total})"
                     ok = await self._scan_chat_history(account, client, chat)
                 else:
-                    # 监控对象成员检查：账号未加入该频道/群组时自动尝试加入
-                    await self._ensure_monitor_membership(account, client, chat)
+                    # 监控对象成员检查：账号未加入该频道/群组时自动尝试加入。
+                    # 返回 True 表示本轮因限流/配额等原因没能加入：此时数字 id
+                    # 无法解析，扫描失败不算任务失败，稍后恢复再扫
+                    join_blocked = await self._ensure_monitor_membership(
+                        account, client, chat
+                    )
                     done["n"] += 1
                     self.scan_text = f"({done['n']}/{total})"
                     # 识别聊天类型：群组仍只扫置顶；频道忽略置顶（多为长期
@@ -1571,12 +1596,24 @@ class GiveawayEngine:
                         )
                     ):
                         # 群组只扫指定（置顶）消息；达到上限也不再扫历史
-                        ok = await self._scan_chat_history(account, client, chat)
+                        result = await self._scan_chat_history(
+                            account, client, chat, join_blocked=join_blocked
+                        )
+                        if result is None:
+                            skipped = True
+                        else:
+                            ok = result
             except Exception as exc:
-                ok = False
-                self.log(f"[{account}] 扫描 {chat} 失败: {exc}")
+                if join_blocked and self._is_unreachable_target_error(exc):
+                    skipped = True
+                else:
+                    ok = False
+                    self.log(f"[{account}] 扫描 {chat} 失败: {exc}")
             # 记录频道级结果：组合任务据此展示数字进度、重试只跑失败频道
-            self._log_chat_result(account, idx, chat_total, chat, ok)
+            if skipped:
+                self._log_chat_unfinished(account, idx, chat_total, chat)
+            else:
+                self._log_chat_result(account, idx, chat_total, chat, ok)
             if self._stop is not None and self._stop.is_set():
                 return
 
@@ -1649,13 +1686,20 @@ class GiveawayEngine:
         await asyncio.sleep(idx * 5)
         await self._with_account_slot(self._scan_one, account, client, done, total)
 
-    async def _scan_chat_history(self, account: str, client: Any, chat: Any) -> bool:
+    async def _scan_chat_history(
+        self,
+        account: str,
+        client: Any,
+        chat: Any,
+        join_blocked: bool = False,
+    ) -> Optional[bool]:
         """单频道回溯扫描历史消息：水位线去重 + 处理，命中停止条件即止。
 
         不重复参与（ignore_history=False）时按上次完整扫描水位线增量扫描，
         到达该水位线即停止；允许重复参与时仍每轮按上限回扫。
-        返回是否完整处理了该频道（网络暂停/扫描异常返回 False，供失败重试
-        精确只重跑失败的频道）。
+        返回 True/False 表示该频道是否完整处理（供失败重试精确定位）；
+        返回 None 表示账号加入被限流、目标又无法解析（数字 id 未加入），
+        本轮没扫到但不算失败，恢复后下一轮自动重扫。
         """
         expired_streak = 0
         scanned = 0
@@ -1718,6 +1762,14 @@ class GiveawayEngine:
                 if self.max_joins is not None and self.joined >= self.max_joins:
                     break
         except Exception as exc:
+            # 账号本轮加入被限流、目标是未加入的数字 id：无法解析访问凭据，
+            # 这不是频道本身的问题，也不算任务失败，标记未完成等恢复后再扫
+            if join_blocked and self._is_unreachable_target_error(exc):
+                self.log(
+                    f"[{account}] {chat} 本轮未加入且自动加入被限流，无法解析，"
+                    "跳过扫描（标记未完成，恢复后下一轮自动重扫）"
+                )
+                return None
             # 单个监控对象失败不判定整轮扫描失败：其余对象继续扫，
             # 只有账号级暂停后多次等待仍无法恢复才计入 net_interrupted
             self.log(f"[{account}] 扫描 {chat} 失败: {exc}")
@@ -2835,6 +2887,10 @@ class GiveawayEngine:
         text = _message_text(message) or ""
         if any(kw in text for kw in self.post_skip_keywords):
             self.log(f"[{account}] {tag} 命中跳过关键字，跳过")
+            return None
+        # 抽奖消息过滤文本（全局设置）：正文包含即整条跳过（置顶路径同样生效）
+        if any(ft in text for ft in self.post_filter_texts):
+            self.log(f"[{account}] {tag} 命中过滤文本，跳过")
             return None
         links = self._candidate_bot_links(message)
         if not links:
@@ -4744,31 +4800,35 @@ class GiveawayEngine:
 
     async def _ensure_monitor_membership(
         self, account: str, client: Any, chat: Any
-    ) -> None:
+    ) -> bool:
         """任务监控对象成员检查：账号未加入该频道/群组时自动尝试加入。
 
         每个账号 × 监控对象每次启动只尝试一次（_join_cache 去重，限流除外）；
         数字 chat_id 在账号未加入的情况下无法解析，优先用缓存的 @username
         兜底加入（公开频道/群组），两者都失败才记失败日志。
+        返回 True 表示本轮因限流/配额等原因没能加入：该对象随后无法解析，
+        扫描应按「未完成」处理而不是频道失败。
         """
         key = f"{account}|monitor|{str(chat).lower()}"
         if key in self._join_cache:
-            return
+            return False
         # 该账号自动加入被限流暂停中：不消耗本次尝试机会，恢复后重试
         if self._join_paused(account):
-            return
+            return True
         already = await self._is_member(client, chat)
         if already is True:
             self._join_cache.add(key)
             self._emit({"type": "join_resolved", "account": account, "chat": str(chat)})
-            return
+            return False
         # 数字 chat_id 无法解析时无法直接 join，优先尝试 @username（公开频道）
         uname = self.chat_usernames.get(str(chat))
         candidates: List[Any] = []
         if uname:
             candidates.append(f"@{uname}")
         candidates.append(chat)
-        await self._join_monitor_candidates(account, client, chat, key, candidates)
+        return await self._join_monitor_candidates(
+            account, client, chat, key, candidates
+        )
 
     async def _join_monitor_candidates(
         self,
@@ -4777,15 +4837,20 @@ class GiveawayEngine:
         chat: Any,
         key: str,
         candidates: List[Any],
-    ) -> None:
-        """逐个候选目标尝试加入监控对象；全部失败才记失败日志。"""
+    ) -> bool:
+        """逐个候选目标尝试加入监控对象；全部失败才记失败日志。
+
+        返回 True 表示加入被限流/配额闸门挡住（本轮没加入成功，稍后重试有效）。
+        """
         last_exc: Optional[Exception] = None
+        blocked = False
         for cand in candidates:
             # 与消息链接加入共用同一闸门：配额/限流期间整体暂停，恢复后重试
             if not await self._join_ready(account, cand):
+                blocked = True
                 if self._invite_blocked(account, cand):
                     continue  # 仅邀请链接被限，继续试下一个候选（如 @username）
-                return
+                return True
             self._note_join_attempt(account)
             try:
                 joined = await client.join_chat(cand)
@@ -4803,11 +4868,12 @@ class GiveawayEngine:
                         "kind": _join_kind(joined),
                     }
                 )
-                return
+                return False
             except Exception as exc:
                 last_exc = exc
                 if self._monitor_join_error_handled(account, chat, key, exc):
-                    return
+                    # 限流触发的暂停：本轮没加入，恢复后重试；其它终态不算
+                    return self._join_paused(account)
                 # 其他失败（如数字 id 无法解析）：还有候选目标则继续尝试
         # 全部候选失败：区分网络异常 vs 真实失败
         if last_exc is not None and self._is_network_timeout(last_exc):
@@ -4818,7 +4884,10 @@ class GiveawayEngine:
                 chat,
                 str(last_exc)[:120],
             )
-            return
+            return False
+        if last_exc is None and blocked:
+            # 所有候选都被加入闸门挡住（邀请链接限流等）：本轮根本没发出加入请求
+            return True
         self._join_cache.add(key)
         self.log(
             f"[{account}] 自动加入监控对象 {chat} 失败: {str(last_exc)[:120]}"
@@ -4832,6 +4901,7 @@ class GiveawayEngine:
                 "error": str(last_exc)[:120],
             }
         )
+        return False
 
     def _monitor_join_error_handled(
         self, account: str, chat: Any, key: str, exc: Exception

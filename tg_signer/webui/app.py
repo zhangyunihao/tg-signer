@@ -64,6 +64,7 @@ from tg_signer.webui.giveaway import (
     load_giveaway_scan_cap,
     load_giveaway_timeout_min,
     load_max_queue_entries,
+    load_post_filter_texts,
     load_post_skip_keywords,
     load_reject_account_overlap,
     load_win_extra_bots,
@@ -75,6 +76,7 @@ from tg_signer.webui.giveaway import (
     save_giveaway_scan_cap,
     save_giveaway_timeout_min,
     save_max_queue_entries,
+    save_post_filter_texts,
     save_post_skip_keywords,
     save_reject_account_overlap,
     save_win_extra_bots,
@@ -531,6 +533,7 @@ def _build_dashboard(container) -> None:
                 load_giveaway_expired_stop_streak, state.workdir
             )
             skip_keywords = await run.io_bound(load_post_skip_keywords, state.workdir)
+            filter_texts = await run.io_bound(load_post_filter_texts, state.workdir)
             global_qps = await run.io_bound(load_giveaway_global_qps, state.workdir)
             max_concurrent = await run.io_bound(
                 load_giveaway_max_concurrent, state.workdir
@@ -571,7 +574,7 @@ def _build_dashboard(container) -> None:
                     ).classes("w-full")
                 with ui.expansion(
                     "自动抽奖参数",
-                    caption="10 项 · 转发目标、回扫、限流与跳过规则",
+                    caption="11 项 · 转发目标、回扫、限流与跳过规则",
                     icon="casino",
                     value=False,
                 ).classes("w-full"):
@@ -706,6 +709,19 @@ def _build_dashboard(container) -> None:
                         value="，".join(skip_keywords),
                         placeholder="如：嫩妹币，仅限新用户",
                     ).classes("w-full")
+                    # 抽奖消息过滤文本（全局）：整段文本匹配，按行分隔
+                    ui.label("抽奖消息过滤文本").classes("text-lg font-semibold mt-2")
+                    ui.label(
+                        "消息正文包含任一文本即整条跳过（按行分隔，保留逗号等标点）。"
+                    ).classes("text-xs text-gray-500")
+                    filter_texts_input = (
+                        ui.textarea(
+                            label="过滤文本（每行一条）",
+                            value="\n".join(filter_texts),
+                        )
+                        .classes("w-full")
+                        .props("autogrow")
+                    )
 
                     # 参数细节统一收进折叠区：首屏只保留「做什么 + 关键限制」，
                     # 技术含义与风险说明仍可展开查看，不改变任何保存逻辑
@@ -733,7 +749,10 @@ def _build_dashboard(container) -> None:
                             "任务里的退频道子任务）都按此上限同时处理账号，超出的账号排队"
                             "等待空位；0=不限。\n"
                             "跳过关键字：扫描到的帖子包含任一字符串时直接跳过、不参与"
-                            "（逗号分隔，留空不过滤）。"
+                            "（逗号分隔，留空不过滤）。\n"
+                            "过滤文本：按整段文本匹配（每行一条，保留逗号等标点），"
+                            "扫描到的消息正文包含任一条即整条跳过、不参与；"
+                            "留空表示不过滤。"
                         ).classes("text-xs text-gray-500").style(
                             "white-space: pre-line"
                         )
@@ -792,6 +811,11 @@ def _build_dashboard(container) -> None:
                             save_post_skip_keywords,
                             state.workdir,
                             skip_kw_input.value,
+                        )
+                        await run.io_bound(
+                            save_post_filter_texts,
+                            state.workdir,
+                            filter_texts_input.value,
                         )
                     except Exception as exc:  # noqa: BLE001
                         notify_error(exc)

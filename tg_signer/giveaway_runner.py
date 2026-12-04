@@ -201,6 +201,7 @@ async def run_giveaway(spec: dict) -> int:
         load_giveaway_global_qps,
         load_giveaway_max_concurrent,
         load_giveaway_scan_cap,
+        load_post_filter_texts,
         load_post_skip_keywords,
         load_win_extra_bots,
         load_win_forward_targets,
@@ -226,6 +227,7 @@ async def run_giveaway(spec: dict) -> int:
         win_sweep_limit = load_win_sweep_limit(workdir)
         win_extra_bots = load_win_extra_bots(workdir)
         post_skip_keywords = load_post_skip_keywords(workdir)
+        post_filter_texts = load_post_filter_texts(workdir)
         scan_cap = load_giveaway_scan_cap(workdir)
         expired_stop_streak = load_giveaway_expired_stop_streak(workdir)
         global_qps = load_giveaway_global_qps(workdir)
@@ -248,6 +250,8 @@ async def run_giveaway(spec: dict) -> int:
     kwargs["win_extra_bots"] = win_extra_bots
     # 抽奖贴跳过关键字：全局设置，扫描时命中任一关键字的帖子不参与
     kwargs["post_skip_keywords"] = post_skip_keywords
+    # 抽奖消息过滤文本：全局设置，正文包含任一文本的消息整条跳过
+    kwargs["post_filter_texts"] = post_filter_texts
     # 频道/群组单轮扫描上限：全局设置，关键词未命中时也按此条数截断
     kwargs["scan_cap"] = scan_cap
     # 连续已开奖止损条数：全局设置实时读取，覆盖任务创建/组合启动时的旧快照，

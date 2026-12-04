@@ -544,12 +544,14 @@ class RetryUpdate(tuple):
         chat_total: int | None = None,
         failed_chats: list[str] | None = None,
         chat_errors: dict[str, str] | None = None,
+        unfinished_chats: list[str] | None = None,
     ):
         obj = super().__new__(cls, (status, note))
         obj.chat_done = chat_done
         obj.chat_total = chat_total
         obj.failed_chats = failed_chats
         obj.chat_errors = chat_errors
+        obj.unfinished_chats = unfinished_chats
         return obj
 
 
@@ -751,6 +753,7 @@ def combo_apply_retry_results(
         meta_done = getattr(update, "chat_done", None)
         meta_total = getattr(update, "chat_total", None)
         meta_errors = getattr(update, "chat_errors", None)
+        meta_unfinished = getattr(update, "unfinished_chats", None)
         row = None
         exists = False
         for candidate in details:
@@ -776,6 +779,8 @@ def combo_apply_retry_results(
             row["chat_done"] = meta_done
         if meta_failed is not None:
             row["failed_chats"] = list(meta_failed)
+        if meta_unfinished is not None:
+            row["unfinished_chats"] = list(meta_unfinished)
         if meta_errors is not None:
             # 重试后失败原因以本轮为准，避免点击红格仍显示上一轮的错误
             row["chat_errors"] = dict(meta_errors)
@@ -1342,7 +1347,16 @@ def _run_account_retry(
                 key = current_key
                 if key is not None:
                     state = progress.get(key)
-                    if state is not None and code_ok:
+                    pending_unfinished = (
+                        [
+                            c
+                            for c in (state.get("unfinished") or [])
+                            if c not in state["ok"]
+                        ]
+                        if state is not None
+                        else []
+                    )
+                    if state is not None and code_ok and not pending_unfinished:
                         # 全部频道都已完成：清空失败列表，进度按整体总数收尾
                         state["done"] = min(
                             state["total"],
@@ -1363,6 +1377,33 @@ def _run_account_retry(
                             chat_total=state["total"],
                             failed_chats=[],
                             chat_errors={},
+                        )
+                    elif state is not None and code_ok:
+                        # 进程正常结束但仍有频道没扫到（如账号加入被限流、数字 id
+                        # 无法解析）：既不算成功也不算失败，恢复后可再次重试
+                        state["done"] = min(
+                            state["total"],
+                            state["base_done"] + len(state["ok"]),
+                        )
+                        progress_text = giveaway_progress_text(
+                            {
+                                "chat_total": state["total"],
+                                "chat_done": state["done"],
+                                "failed_chats": [],
+                                "unfinished_chats": pending_unfinished,
+                            }
+                        )
+                        updates[key] = RetryUpdate(
+                            "未完成",
+                            f"重试未完成（{progress_text}）：账号加入被限流，"
+                            "恢复后可再次重试"
+                            if progress_text
+                            else "重试未完成：账号加入被限流，恢复后可再次重试",
+                            chat_done=state["done"],
+                            chat_total=state["total"],
+                            failed_chats=[],
+                            chat_errors={},
+                            unfinished_chats=pending_unfinished,
                         )
                     elif state is not None:
                         state["done"] = min(
@@ -1683,11 +1724,14 @@ def _retry_worker(record_id: str) -> None:
                 # 执行期间被手动停止：结果已写回，不再提示「重试完成」或自动重试
                 return
             ok = sum(1 for status, _ in updates.values() if status == "成功")
-            bad = len(updates) - ok
+            unfinished = sum(1 for status, _ in updates.values() if status == "未完成")
+            bad = len(updates) - ok - unfinished
             # 本轮结果留痕：记录提交数与成功/失败数，供进度页「重试历史」展示
             if merged:
                 _append_retry_history(record_id, len(updates), ok, bad)
             msg = f"失败项重试完成：成功 {ok}，失败 {bad}"
+            if unfinished:
+                msg += f"，未完成 {unfinished}（账号加入被限流，恢复后可再重试）"
             if not merged:
                 msg += "（结果写回失败，请刷新页面后重试）"
             if bad:
@@ -1836,7 +1880,7 @@ def request_combo_retry(
         if not _combo_account_available(account):
             skipped.append(_retry_account_skip_reason(account))
             continue
-        # 抽奖子任务：按明细里记录的失败频道收窄重试范围，已成功频道不再重跑
+        # 抽奖子任务：按明细里记录的失败/未完成频道收窄重试范围，已成功频道不再重跑
         failed_row = next(
             (
                 d
@@ -1847,7 +1891,10 @@ def request_combo_retry(
             ),
             None,
         )
-        failed_chats = (failed_row or {}).get("failed_chats") or None
+        row_failed = list((failed_row or {}).get("failed_chats") or [])
+        row_unfinished = list((failed_row or {}).get("unfinished_chats") or [])
+        retry_chats = row_failed + [c for c in row_unfinished if c not in row_failed]
+        failed_chats = retry_chats or None
         built = _build_retry_sub(
             sub,
             account,
@@ -5086,9 +5133,11 @@ def _build_progress_page(record_id: str) -> None:
                     ui.label(chat_text(chat)).classes(
                         "text-xs font-medium text-gray-800"
                     ).style("overflow-wrap:anywhere;")
-                    ui.label("网络中断，未扫描完成（重试会补扫该频道）").classes(
-                        "text-[11px] text-orange-600"
-                    ).style("overflow-wrap:anywhere;")
+                    ui.label(
+                        "本轮未扫描完成（网络中断或账号加入被限流，重试会补扫该频道）"
+                    ).classes("text-[11px] text-orange-600").style(
+                        "overflow-wrap:anywhere;"
+                    )
         unit_error_dialog.open()
 
     with (

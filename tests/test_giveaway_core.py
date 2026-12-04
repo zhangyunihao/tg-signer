@@ -5183,6 +5183,115 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
     assert captured["post_skip_keywords"] == ["杭州森林"]
 
 
+def test_post_filter_texts_setting_roundtrip(tmp_path):
+    """抽奖消息过滤文本（全局设置）：未配置用默认文案，按行读写、清空即不过滤。"""
+    from tg_signer.giveaway_core import DEFAULT_FILTER_TEXTS
+    from tg_signer.webui.giveaway import (
+        load_post_filter_texts,
+        save_post_filter_texts,
+    )
+
+    assert load_post_filter_texts(tmp_path) == list(DEFAULT_FILTER_TEXTS)
+    # 整行保留标点：含中文逗号的整段文案不会被拆成多个关键字
+    save_post_filter_texts(
+        tmp_path,
+        "新春将至，猫鼠王国迎来一年一度的福运庆典。\n活动一\n活动一",
+    )
+    assert load_post_filter_texts(tmp_path) == [
+        "新春将至，猫鼠王国迎来一年一度的福运庆典。",
+        "活动一",
+    ]
+    # 显式清空 = 不再过滤，不回退默认文案
+    save_post_filter_texts(tmp_path, "")
+    assert load_post_filter_texts(tmp_path) == []
+
+
+def test_post_filter_texts_skip_post(tmp_path):
+    """消息正文命中过滤文本：扫描时整条跳过，不参与该抽奖。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    engine.post_filter_texts = ("新春将至，猫鼠王国迎来一年一度的福运庆典。",)
+    logs: list = []
+    engine.log = logs.append
+    client = FakeClient(bot_users={"LotteryBot"})
+
+    filtered = _msg(
+        text=(
+            "新春将至，猫鼠王国迎来一年一度的福运庆典。"
+            " https://t.me/LotteryBot?start=holiday"
+        )
+    )
+    assert asyncio.run(engine._process_message("acc", client, filtered)) is None
+    assert client.started == []
+    assert any("命中过滤文本" in line for line in logs)
+
+    # 未命中的帖子正常参与
+    ok = _msg(text="抽奖啦 奖品：红包 https://t.me/LotteryBot?start=ok1")
+    assert asyncio.run(engine._process_message("acc", client, ok)) == "joined"
+    assert client.started == [("LotteryBot", "ok1")]
+
+
+def test_post_filter_texts_from_start(tmp_path):
+    """启动参数 post_filter_texts 落到引擎配置；未传时使用默认过滤文案。"""
+    import asyncio
+
+    from tg_signer.giveaway_core import DEFAULT_FILTER_TEXTS
+
+    engine, state = _engine(tmp_path)
+    assert engine.post_filter_texts == DEFAULT_FILTER_TEXTS
+    asyncio.run(
+        engine.start(
+            accounts=[],
+            chats=[],
+            session_dir=tmp_path,
+            log=lambda msg: None,
+            post_filter_texts=["活动一"],
+            state=state,
+        )
+    )
+    assert engine.post_filter_texts == ("活动一",)
+    # 传空列表表示不过滤，不回退默认文案
+    engine2, state2 = _engine(tmp_path)
+    asyncio.run(
+        engine2.start(
+            accounts=[],
+            chats=[],
+            session_dir=tmp_path,
+            log=lambda msg: None,
+            post_filter_texts=[],
+            state=state2,
+        )
+    )
+    assert engine2.post_filter_texts == ()
+
+
+def test_giveaway_runner_passes_filter_texts(tmp_path, monkeypatch):
+    """任务子进程把全局设置的过滤文本透传给引擎。"""
+    import asyncio
+
+    from tg_signer import giveaway_runner
+    from tg_signer.giveaway_core import GiveawayEngine
+    from tg_signer.webui.giveaway import save_post_filter_texts
+
+    save_post_filter_texts(tmp_path, "活动一")
+
+    captured: dict = {}
+
+    async def _fake_start(self, **kwargs):
+        captured.update(kwargs)
+        return False
+
+    monkeypatch.setattr(GiveawayEngine, "start", _fake_start)
+    code = asyncio.run(
+        giveaway_runner.run_giveaway(
+            {"accounts": ["a"], "workdir": str(tmp_path), "task": "t1"}
+        )
+    )
+    assert code == 1
+    assert captured["post_filter_texts"] == ["活动一"]
+
+
 def test_giveaway_runner_uses_live_expired_stop_streak(tmp_path, monkeypatch):
     """全局「连续已开奖止损」启动时实时读取，覆盖任务配置里的旧快照。"""
     import asyncio
@@ -6245,6 +6354,44 @@ def test_scan_one_marks_unscanned_chats_unfinished_on_network_abort(tmp_path):
     assert engine.chat_unfinished == {"acc": ["@a", "@b"]}
     assert any("[频道未完成] [1/2] @a" in line for line in logs)
     assert any("[频道未完成] [2/2] @b" in line for line in logs)
+    assert not any("[频道失败]" in line for line in logs)
+
+
+def test_scan_one_join_paused_unreachable_chat_marked_unfinished(tmp_path):
+    """账号加入被限流、数字 id 无法解析时，频道记未完成而不是失败。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    engine.chats = [-1001366377494]
+    engine.chat_labels = ["上海出击大队福利频道"]
+    logs: list = []
+    engine.log = logs.append
+    # 账号自动加入因 FLOOD_WAIT 暂停中（未到期）
+    engine._join_suspended["acc"] = time.monotonic() + 600
+
+    class _UnreachableClient(FakeClient):
+        async def get_chat(self, chat):
+            raise RuntimeError(
+                "Telegram says: [400 CHANNEL_INVALID] - The provided channel is "
+                'invalid. (caused by "channels.GetChannels")'
+            )
+
+        def get_chat_history(self, chat, limit=None, max_id=0):
+            async def _history():
+                raise RuntimeError(
+                    "Telegram says: [400 CHANNEL_INVALID] - The provided channel is "
+                    'invalid. (caused by "channels.GetHistory")'
+                )
+                yield
+
+            return _history()
+
+    asyncio.run(engine._scan_one("acc", _UnreachableClient(), {"n": 0}, 1))
+
+    # 加入被限流 ≠ 频道扫描失败：不写失败列表，单独记入未完成
+    assert engine.chat_failures == {}
+    assert engine.chat_unfinished == {"acc": ["上海出击大队福利频道"]}
+    assert any("[频道未完成] [1/1] 上海出击大队福利频道" in line for line in logs)
     assert not any("[频道失败]" in line for line in logs)
 
 

@@ -1200,11 +1200,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         tasks[name] = {
             "accounts": accounts,
             "chat_id": chat_id,
-            "interval": max(1, int(interval_input.value or 5)),
+            "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
             "total_count": max(
-                0, int(total_input.value if total_input.value is not None else 50)
+                0, int(total_input.value if total_input.value is not None else 5)
             ),
             # 重复次数=首次之后的额外轮数；0 表示只执行一次
             "repeat_count": max(0, int(repeat_input.value or 0)),
@@ -1710,18 +1710,18 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 on_change=_on_chat_pick,
             ).classes("min-w-[280px]")
             interval_input = ui.number(
-                label="发送间隔（秒）", value=5, min=1, max=3600, format="%d"
+                label="发送间隔（秒）", value=50, min=1, max=3600, format="%d"
             ).classes("w-36")
             delete_input = ui.number(
                 label="删除延迟（秒，0或空=不删除）",
-                value=20,
+                value=0,
                 min=0,
                 max=86400,
                 format="%d",
             ).classes("w-36")
             total_input = ui.number(
                 label="每账号发送条数（0=不限）",
-                value=50,
+                value=5,
                 min=0,
                 max=1000000,
                 format="%d",
@@ -1737,7 +1737,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ).classes("w-40")
             repeat_interval_input = ui.number(
                 label="重复间隔（分钟）",
-                value=30,
+                value=5,
                 min=0,
                 max=10080,
                 format="%d",
