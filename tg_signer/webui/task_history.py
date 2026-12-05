@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -16,6 +17,10 @@ logger = logging.getLogger(__name__)
 
 TASK_HISTORY_FILE = "webui_task_history.json"
 TASK_HISTORY_LIMIT = 100
+# 每日签到提醒阈值：当天执行过签到的账号数不足 5 个、且明细成功数不足 150
+# 时视为今日签到未完成（签到 tab 据此显示「待签到」角标）
+DAILY_SIGN_ACCOUNT_TARGET = 5
+DAILY_SIGN_SUCCESS_TARGET = 150
 # 落盘防抖：组合任务结束时可能连续追加多条记录，先在内存合并再写盘
 TASK_HISTORY_DEBOUNCE_SEC = 0.5
 TASK_HISTORY_DOMAIN = "task_history"
@@ -144,6 +149,37 @@ def load_task_history() -> list[dict]:
         items = _read_task_history(path)
         _task_history_cache = (path, fingerprint, items)
         return list(items)
+
+
+def today_sign_progress(
+    items: Optional[list[dict]] = None,
+    today: Optional[str] = None,
+) -> tuple[int, int]:
+    """统计当天签到任务的执行账号数与成功频道数。
+
+    只统计「签到」类型的任务记录（含失败重试），排除组合任务；账号按记录里
+    的 accounts 去重，成功数按明细中状态为「成功」的频道条目累加。
+    返回 ``(执行账号数, 成功频道数)``。
+    """
+    if items is None:
+        items = load_task_history()
+    day = today or f"{datetime.now():%Y-%m-%d}"
+    accounts: set[str] = set()
+    success = 0
+    for record in items:
+        task_type = str(record.get("task_type") or "")
+        if "签到" not in task_type or "组合" in task_type:
+            continue
+        if not str(record.get("start_time") or "").startswith(day):
+            continue
+        for account in str(record.get("accounts") or "").split(","):
+            account = account.strip()
+            if account:
+                accounts.add(account)
+        for detail in record.get("details") or []:
+            if isinstance(detail, dict) and str(detail.get("status") or "") == "成功":
+                success += 1
+    return len(accounts), success
 
 
 def flush_task_history() -> None:

@@ -115,6 +115,40 @@ def chat_titles(workdir) -> Dict[str, str]:
     return mapping
 
 
+def recent_task_chat_ids(workdir, limit: int = 100) -> List[str]:
+    """按任务创建时间由近及远返回 chat_id（去重，仅统计最近 limit 个任务）。
+
+    任务名即创建时的自增序号，数值越大越新；非数值任务名排在数值任务之后。
+    同一群组被多个任务使用时只保留最近一次任务的位置。
+    """
+    store = load_task_store(workdir)
+    tasks = store.get("tasks") if isinstance(store, dict) else None
+    if not isinstance(tasks, dict):
+        return []
+
+    def _rank(item) -> tuple:
+        name = str(item[0])
+        try:
+            return (0, -int(name))
+        except (TypeError, ValueError):
+            return (1, 0)
+
+    seen = set()
+    result: List[str] = []
+    for _name, cfg in sorted(tasks.items(), key=_rank)[:limit]:
+        if not isinstance(cfg, dict):
+            continue
+        raw = cfg.get("chat_id")
+        if raw is None:
+            continue
+        cid = str(raw).strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        result.append(cid)
+    return result
+
+
 # 账户授权状态懒检测缓存：{"<session_dir>|<account>": bool}
 _AUTHZ_CACHE: Dict[str, bool] = {}
 _AUTHZ_PENDING: set = set()
@@ -1019,7 +1053,16 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 后台懒检测未授权账户，完成后刷新 ⚠️ 标注
         schedule_auth_checks(session_dir, names, on_done=_set_account_options)
         chat_options_map.clear()
-        chat_options_map.update(list_known_chats(workdir))
+        # 目标群组选项按之前创建任务的由近及远排序（仅统计最近 100 个任务），
+        # 未被这些任务使用过的群组保持原有顺序排在后面
+        recent_ids = recent_task_chat_ids(workdir, limit=100)
+        recent_rank = {cid: i for i, cid in enumerate(recent_ids)}
+        chat_options_map.update(
+            sorted(
+                list_known_chats(workdir).items(),
+                key=lambda kv: recent_rank.get(str(kv[1]), len(recent_rank)),
+            )
+        )
         chat_select.options = list(chat_options_map.keys())
         chat_select.update()
         chat_title_map.clear()

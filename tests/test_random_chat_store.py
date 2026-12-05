@@ -62,3 +62,21 @@ def test_merge_on_missing_store_creates_file(tmp_path):
     assert set(saved["tasks"]) == {"1"}
     assert saved["seq"] == 7
     assert random_chat.load_task_store(tmp_path)["tasks"]
+
+
+def test_recent_task_chat_ids_order_limit_and_dedupe(tmp_path):
+    """按任务由近及远返回 chat_id，仅统计最近 100 个任务并去重。"""
+    tasks = {str(i): _cfg(str(i)) for i in range(1, 106)}
+    tasks["105"]["chat_id"] = -1000000000001
+    tasks["104"]["chat_id"] = -1000000000002
+    tasks["103"]["chat_id"] = -1000000000001  # 与任务 105 重复
+    tasks["5"]["chat_id"] = -1000000000003  # 第 101 新的任务，超出范围
+    random_chat.save_task_store(tmp_path, {"seq": 106, "tasks": tasks})
+
+    ids = random_chat.recent_task_chat_ids(tmp_path, limit=100)
+
+    assert ids[0] == "-1000000000001"  # 最新任务优先，重复项保留最近的位置
+    assert ids[1] == "-1000000000002"
+    assert "-1000000000003" not in ids
+    assert len(ids) == len(set(ids))
+    assert len(ids) == 99  # 100 个任务中有 1 个群组重复

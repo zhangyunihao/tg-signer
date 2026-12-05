@@ -100,9 +100,12 @@ from tg_signer.webui.sign import (
 from tg_signer.webui.stop_all import running_tabs, stop_all_tasks
 from tg_signer.webui.store import runtime as store_runtime
 from tg_signer.webui.task_history import (
+    DAILY_SIGN_ACCOUNT_TARGET,
+    DAILY_SIGN_SUCCESS_TARGET,
     attach_store,
     hydrate_from_store,
     load_task_history,
+    today_sign_progress,
 )
 from tg_signer.webui.task_panel import stop_run_core
 from tg_signer.webui.theme import MOBILE_DESIGN_CSS
@@ -1323,6 +1326,32 @@ def _build_dashboard(container) -> None:
         ui.timer(2.0, _sync_running_tabs)
         _sync_running_tabs()
 
+        # 当天签到未完成提醒：执行账号数不足 5 个且成功频道数不足 150 时，
+        # 在「签到」tab 上常驻橙色高亮与「待签到」角标；达标后自动恢复。
+        # 与运行态高亮共用同一轮询周期，不依赖当前停在哪个 tab
+        _sign_pending_seen: dict[str, bool] = {}
+
+        def _sync_sign_pending() -> None:
+            try:
+                accounts, success = today_sign_progress()
+            except Exception:
+                logger.exception("统计今日签到进度失败，跳过本轮 tab 提醒")
+                return
+            pending = (
+                accounts < DAILY_SIGN_ACCOUNT_TARGET
+                and success < DAILY_SIGN_SUCCESS_TARGET
+            )
+            if _sign_pending_seen.get("run") == pending:
+                return  # 状态未变化不动元素，避免每轮无效 update
+            _sign_pending_seen["run"] = pending
+            if pending:
+                tab_run.classes(add="tgs-tab-sign-pending")
+            else:
+                tab_run.classes(remove="tgs-tab-sign-pending")
+
+        ui.timer(2.0, _sync_sign_pending)
+        _sync_sign_pending()
+
 
 def _resolve_auth_code(explicit: Optional[str]) -> str:
     """解析 WebUI 访问授权码：显式参数优先，其次 TG_SIGNER_GUI_AUTHCODE 环境变量，空白视为未配置。"""
@@ -1622,6 +1651,31 @@ def build_ui(auth_code: str = None) -> None:
             .main-tabs .q-tab.tgs-tab-running .q-tab__label {
                 color: var(--tgs-brand-strong) !important;
                 font-weight: 700;
+            }
+            /* 当天签到未达标（执行账号数 < 5 且成功频道数 < 150）：橙色高亮 +
+               右上角「待签到」角标；达标后脚本移除该类自动恢复普通样式。
+               规则放在运行态之后，两者同时命中时橙色提醒优先 */
+            .main-tabs .q-tab.tgs-tab-sign-pending {
+                position: relative;
+                box-shadow: inset 0 -3px 0 0 #f97316;
+            }
+            .main-tabs .q-tab.tgs-tab-sign-pending .q-tab__label {
+                color: #ea580c !important;
+                font-weight: 700;
+            }
+            .main-tabs .q-tab.tgs-tab-sign-pending::after {
+                content: "待签到";
+                position: absolute;
+                top: 1px;
+                right: 1px;
+                padding: 0 3px;
+                border-radius: 7px;
+                background: #f97316;
+                color: #ffffff;
+                font-size: 9px;
+                line-height: 12px;
+                font-weight: 600;
+                pointer-events: none;
             }
             /* 桌面端（>640px）：所有列表最右的「操作」列固定在右侧（粘性列），
                横向滚动时始终可见。移动端表格整体隐藏改用卡片列表，无需生效；
