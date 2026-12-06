@@ -4639,6 +4639,50 @@ def test_check_win_message_ignores_nenmeibi_prize(tmp_path):
     assert len(events2) == 1
 
 
+def test_check_win_message_keeps_prize_after_long_rules(tmp_path):
+    """中奖私信前半段是长段抽奖说明：事件正文不能被截断丢掉奖品行。
+
+    奖品行常写在「抽奖说明」之后（真实样本 @db197460 中奖品在第 347 字），
+    直接按 300 字截断会让消息中心只看到规则、看不到中了什么。
+    """
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    client = FakeClient(bot_users={"LotteryBestBot"})
+    events: list = []
+    engine.on_event = events.append
+    rules = "⚠️ 抽奖说明：" + "；".join(
+        f"第{i}条：请按时联系老师兑奖" for i in range(1, 20)
+    )
+    text = (
+        "💐💐💐 中奖提醒 💐💐💐\n\n"
+        "🔖 防伪编号：H179620117958\n\n"
+        "🎰 红包/优惠抽奖-闵行糯糯 @db197460 宠粉福利\n\n"
+        "🎊 知遥 恭喜您中奖了！\n\n"
+        f"{rules}\n\n"
+        "💰️ 获得奖品：夜减500优惠券\n🎅 联系领奖：@db197460"
+    )
+    assert text.index("获得奖品") > 300
+    asyncio.run(
+        engine._check_win_message(
+            "acc", client, "LotteryBestBot", _msg(text=text, id=31)
+        )
+    )
+    (ev,) = [e for e in events if e.get("type") == "win"]
+    assert "获得奖品：夜减500优惠券" in ev["text"]
+
+
+def test_win_alert_text_keeps_prize_when_over_limit():
+    """超长中奖私信按上限截断，但奖品行必须保留。"""
+    from tg_signer.giveaway_parsing import WIN_ALERT_TEXT_MAX, win_alert_text
+
+    text = win_alert_text(
+        "说明" * (WIN_ALERT_TEXT_MAX // 2 + 200) + "获得奖品：夜减500优惠券"
+    )
+    assert len(text) <= WIN_ALERT_TEXT_MAX
+    assert "获得奖品：夜减500优惠券" in text
+
+
 def test_state_bots_for_orders_by_recency(tmp_path):
     """bots_for：按最近交互时间倒序返回账号参与过的 bot，大小写去重。"""
     state = GiveawayState(tmp_path)

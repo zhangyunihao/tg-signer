@@ -93,7 +93,7 @@ def test_win_prize_bolded_in_message_html(tmp_path):
     )
 
     (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
-    assert "<b>中奖奖品：18.8</b>" in message_html(msg)
+    assert '<b class="tgs-msg-prize">中奖奖品：18.8</b>' in message_html(msg)
     assert "防伪编号：H123" in msg["text"]
     assert "<b>" not in msg["text"]
 
@@ -121,7 +121,35 @@ def test_win_prize_bolded_when_value_on_next_line(tmp_path):
     (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
     html = message_html(msg)
     assert "500元优惠券</b>" in html
-    assert "<b>赢得了奖品:" in html
+    assert '<b class="tgs-msg-prize">赢得了奖品:' in html
+
+
+def test_win_alert_prize_led_and_highlighted(tmp_path):
+    """奖品写在长段抽奖说明之后：入库后仍保留，提醒文案把奖品提前，渲染时加重。"""
+    text = (
+        "💐💐💐 中奖提醒 💐💐💐\n\n"
+        "🔖 防伪编号：H179620117958\n\n"
+        "🎰 红包/优惠抽奖-闵行糯糯 @db197460 宠粉福利\n\n"
+        "🎊 知遥 恭喜您中奖了！\n\n"
+        "⚠️ 抽奖说明：\n"
+        + "\n".join(f"（{i}）中奖后请按时兑奖并提交报告" for i in range(1, 16))
+        + "\n\n💁 参与情况：53达标 / 66报名\n\n"
+        "💰️ 获得奖品：夜减500优惠券\n🎅 联系领奖：@db197460"
+    )
+    assert text.index("获得奖品") > 300
+    giveaway._handle_win_event(
+        None,
+        tmp_path,
+        {"type": "win", "account": "alice", "bot": "db197460", "mid": 9, "text": text},
+    )
+    alert = giveaway.load_win_alerts(tmp_path)[0]
+    assert "获得奖品：夜减500优惠券" in alert["text"]
+    line = giveaway.format_win_alert(alert)
+    # 奖品提到冒号后的最前面，只出现一次
+    assert line.split("：", 1)[1].startswith("获得奖品：夜减500优惠券")
+    assert line.count("获得奖品：夜减500优惠券") == 1
+    (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
+    assert '<b class="tgs-msg-prize">获得奖品：夜减500优惠券</b>' in message_html(msg)
 
 
 def test_win_alert_shows_forward_failures(tmp_path):

@@ -995,6 +995,15 @@ MOBILE_DESIGN_CSS = """
         }
     }
 }
+/* 中奖消息的奖品行：压平后的正文很长且奖品常写在末尾，用绿底加重让它在
+   一行长文本里一眼可见（「获得奖品：xx」） */
+.tgs-msg-text .tgs-msg-prize {
+    color: var(--tgs-success);
+    background: var(--tgs-success-soft);
+    border-radius: 0.25rem;
+    padding: 0 0.15rem;
+    font-weight: 700;
+}
 /* 签到「实时输出」为空时的占位提示：纯 CSS 伪元素，不新增 DOM 节点 */
 .sign-log-area .nicegui-column:empty::before {
     content: "暂无输出，开始任务后会显示实时日志";

@@ -73,6 +73,7 @@ from tg_signer.giveaway_parsing import (
     parse_draw_date,
     reply_says_ended,
     reply_says_signup_success,
+    win_alert_text,
 )
 from tg_signer.giveaway_state import (
     JOIN_LOG_WINDOW,
@@ -2236,7 +2237,8 @@ class GiveawayEngine:
             "bot": bot_username,
             # 原始消息 id：消息中心据此做去重与稳定的已读键，回扫重复识别不产生新未读
             "mid": mid,
-            "text": text[:300],
+            # 截断时保留奖品行：奖品常写在长段抽奖说明之后，直接截断会丢掉中奖内容
+            "text": win_alert_text(text),
         }
         if failures:
             # 转发失败原因随事件带出，消息中心直接展示（而不是只写日志）
