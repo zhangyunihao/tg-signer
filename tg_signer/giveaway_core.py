@@ -175,8 +175,8 @@ DEFAULT_RESOLVE_PER_MINUTE = 12
 RESOLVE_FAIL_COOLDOWN = 1800
 
 # 解析结果持久化缓存（workdir 下的 JSON，按账号+目标隔离）：
-# 跨任务/跨进程复用，避免每天重跑都把同一批目标重新解析一遍。
-RESOLVE_CACHE_TTL = 86400
+# 跨任务/跨进程复用，避免每次重跑都把同一批目标重新解析一遍。
+RESOLVE_CACHE_TTL = 7 * 86400
 RESOLVE_CACHE_FILE = "giveaway_resolve_cache.json"
 
 
@@ -1198,7 +1198,7 @@ class GiveawayEngine:
             if resolve_per_minute is not None
             else DEFAULT_RESOLVE_PER_MINUTE
         )
-        # 解析结果持久化缓存：跨任务/跨进程复用（按账号+目标隔离，24 小时过期）
+        # 解析结果持久化缓存：跨任务/跨进程复用（按账号+目标隔离，7 天过期）
         await asyncio.to_thread(self._load_resolve_cache)
         self.session_dir = Path(session_dir)
         self.log = log
@@ -3444,7 +3444,7 @@ class GiveawayEngine:
         return self._state.path.parent / RESOLVE_CACHE_FILE
 
     def _load_resolve_cache(self) -> None:
-        """启动时载入解析缓存：24 小时有效，避免每天重跑都重新解析同一批目标。"""
+        """启动时载入解析缓存：7 天有效，避免每次重跑都重新解析同一批目标。"""
         self._join_target_types.clear()
         self._resolve_cache_until.clear()
         path = self._resolve_cache_file()
@@ -3476,7 +3476,7 @@ class GiveawayEngine:
             self._resolve_cache_until[str(key)] = until
             loaded += 1
         if loaded:
-            logger.debug("载入解析缓存 %d 条（24 小时内有效）", loaded)
+            logger.debug("载入解析缓存 %d 条（7 天内有效）", loaded)
 
     async def _note_resolve_cached(self, key: str, type_name: Optional[str]) -> None:
         """记录一次成功解析，攒够 10 条落盘一次。
