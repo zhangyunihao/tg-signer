@@ -4639,6 +4639,39 @@ def test_check_win_message_ignores_nenmeibi_prize(tmp_path):
     assert len(events2) == 1
 
 
+def test_check_win_message_ignores_huabi_prize(tmp_path):
+    """奖品为「花币」的中奖消息不转发、不推送；说明段提及不误伤。"""
+    import asyncio
+
+    from tg_signer.giveaway_parsing import WIN_IGNORE_PRIZE_RE
+
+    # 真实样本：@xinghualouzhu 群抽奖私信，58 花币（正文含「中奖名单」字样）
+    real = (
+        "🎉🎊 恭喜您中奖了 🎊🎉\n\n"
+        "👑 中奖人：用户\n🆔 ID：8416628750\n\n"
+        "🚨 重要提醒：本消息并不能证明中奖人身份，请兑奖人务必从中奖名单中"
+        "点击核对中奖账号，提防冒领！\n\n"
+        "🎁 中奖奖品：🌸花币58\n├─ 积分变化：+58\n"
+        "🎯 抽奖活动：🌸【杏花楼】聊天寻宝🧧红包和积分奖励活动\n\n"
+        "📝 抽奖说明：\n"
+        "2、花币可用于参加【白嫖福利】抽奖、积分商城兑换等活动\n\n"
+        "🔑 校验码：tJzqkCiBmwIoXacEcFsHtFYw"
+    )
+    assert WIN_IGNORE_PRIZE_RE.search(real)
+
+    engine, _state = _engine(tmp_path)
+    client = FakeClient(bot_users={"LotteryBestBot"})
+    events: list = []
+    engine.on_event = events.append
+    asyncio.run(
+        engine._check_win_message(
+            "acc", client, "LotteryBestBot", _msg(text=real, id=23)
+        )
+    )
+    assert client.forwarded == []
+    assert events == []
+
+
 def test_check_win_message_keeps_prize_after_long_rules(tmp_path):
     """中奖私信前半段是长段抽奖说明：事件正文不能被截断丢掉奖品行。
 
