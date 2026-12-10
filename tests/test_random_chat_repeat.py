@@ -165,6 +165,63 @@ async def test_queued_task_is_stoppable_without_connecting(monkeypatch):
         aq.reset()
 
 
+@pytest.mark.asyncio
+async def test_connect_timeout_retries_before_giving_up(monkeypatch):
+    """连接超时先重试一次；第二次成功时本轮照常开始，不再直接结束任务。"""
+    attempts: list[str] = []
+
+    class SlowClient(FakeClient):
+        async def connect(self):
+            await asyncio.sleep(5)
+            return True
+
+    def fake_get_client(name, workdir=None):
+        attempts.append(name)
+        return SlowClient(name) if len(attempts) == 1 else FakeClient(name)
+
+    async def fake_safe_disconnect(client):
+        return None
+
+    monkeypatch.setattr(random_chat, "get_client", fake_get_client)
+    monkeypatch.setattr(random_chat, "safe_disconnect", fake_safe_disconnect)
+    monkeypatch.setattr(random_chat.RandomChatEngine, "CONNECT_TIMEOUT", 0.01)
+    monkeypatch.setattr(random_chat.RandomChatEngine, "CONNECT_RETRY_DELAY", 0.01)
+
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+    logs: list[str] = []
+
+    clients, locked = await engine._connect_all(["acc"], Path("."), logs.append)
+
+    assert attempts == ["acc", "acc"]
+    assert list(clients) == ["acc"]
+    assert locked == []
+    assert any("连接超时" in line and "第 1/2 次" in line for line in logs)
+    assert any("已连接" in line for line in logs)
+
+
+def test_session_db_locked_probe_detects_writer(tmp_path):
+    """探测能区分 session 数据库是否被其他连接写锁定。"""
+    missing = tmp_path / "missing.session"
+    assert random_chat.session_db_locked(missing) is False
+
+    path = tmp_path / "acc.session"
+    writer = sqlite3.connect(str(path), timeout=0.1)
+    try:
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        writer.commit()
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            assert random_chat.session_db_locked(path) is True
+            writer.rollback()
+        except Exception:
+            writer.rollback()
+            raise
+        assert random_chat.session_db_locked(path) is False
+    finally:
+        writer.close()
+
+
 def test_format_wait():
     assert random_chat.format_wait(0) == "0秒"
     assert random_chat.format_wait(30) == "30秒"

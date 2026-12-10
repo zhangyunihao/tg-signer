@@ -2134,6 +2134,9 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
     async def _setup_loop_handler() -> None:
         _install_loop_exception_handler()
         io_guard.start_lag_monitor_from_env()
+        # 常驻卡顿抓栈：事件循环停顿超过 1 秒就把全部线程栈追加到 logs 下，
+        # 用于定位「服务端卡顿 → socket 心跳超时 → 页面连接丢失」的具体阻塞点
+        io_guard.start_stall_watchdog(LOG_DIR / "loop_stall.log")
         store_runtime.bind_loop()
         # 服务端常驻补位：任务启动后由后台任务定期拉起待启动账号，不再依赖
         # 浏览器会话（手机锁屏/切后台/页面关闭时也能继续补位）
@@ -2176,11 +2179,11 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
         port=port,
         show=False,
         gzip_middleware_factory=None,
-        # 断线后服务端保留 client 的窗口从默认 3 秒放宽到 5 秒：
-        # 心跳仍为 ping_interval=max(0.8*reconnect_timeout, 4)=4 秒、
-        # ping_timeout=max(0.4*reconnect_timeout, 2)=2 秒，未改变检测灵敏度，
-        # 仅让弱网/短暂切后台的浏览器多一点重连时间，避免整页重建。
-        reconnect_timeout=5.0,
+        # 断线后服务端保留 client 的窗口从默认 3 秒放宽到 10 秒：
+        # 心跳随之变为 ping_interval=max(0.8*reconnect_timeout, 4)=8 秒、
+        # ping_timeout=max(0.4*reconnect_timeout, 2)=4 秒，可容忍手机锁屏/切后台
+        # 或事件循环短暂卡顿（<4 秒不回心跳）不被判死，代价是真断线发现更慢。
+        reconnect_timeout=10.0,
         storage_secret=storage_secret or _load_or_create_storage_secret(),
         # 会话 cookie 持久化 30 天（与过期会话清理策略一致），浏览器重开/服务重启后仍能记住上次选中的 tab
         session_middleware_kwargs={"max_age": 30 * 86400},

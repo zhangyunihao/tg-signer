@@ -5,6 +5,7 @@ import os
 import pathlib
 import random
 import sqlite3
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
@@ -292,11 +293,33 @@ class ResilientSQLiteStorage(SQLiteStorage):
         会等 busy_timeout（最长 30 秒）才返回；此前这些语句在事件循环上
         执行，会把 WebUI 心跳一并挤断（页面卡死/断连）。这里整体改到
         工作线程，锁等待只推迟该账号的 open，不再挂住整个页面。
-        """
-        await asyncio.to_thread(self._open_once_sync)
 
-    def _open_once_sync(self) -> None:
+        ``asyncio.to_thread`` 无法取消：上层 ``wait_for`` 超时后线程仍在
+        打开数据库。取消时置位事件，由线程收尾时关闭连接，否则残留的
+        sqlite 句柄会长期占住 session 文件，导致该账号后续一直连接超时。
+        """
+        cancelled = threading.Event()
+        try:
+            await asyncio.to_thread(self._open_once_sync, cancelled)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    def _open_once_sync(self, cancelled: threading.Event) -> None:
         """在工作线程内完成一次 session 数据库打开（纯同步 sqlite I/O）。"""
+        try:
+            self._open_once_sync_inner()
+        except Exception:
+            # 已取消的协程不会再取回这个异常，避免留下噪音日志
+            if cancelled.is_set():
+                return
+            raise
+        finally:
+            # 打开期间上层已超时取消：线程无法被取消，这里主动释放句柄
+            if cancelled.is_set():
+                self._discard_conn()
+
+    def _open_once_sync_inner(self) -> None:
         path = self.database
         file_exists = isinstance(path, pathlib.Path) and path.is_file()
         self.conn = sqlite3.connect(

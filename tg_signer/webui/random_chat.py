@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import re
+import sqlite3
 import time
 from collections import deque
 from datetime import datetime
@@ -310,11 +311,41 @@ def is_db_locked_error(exc: BaseException) -> bool:
     return "database is locked" in text or "database table is locked" in text
 
 
+def session_db_locked(path: Path) -> bool:
+    """连接超时后探测 session 数据库是否同时被其他连接写锁定。
+
+    ResilientSQLiteStorage 打开数据库时会等 busy_timeout（30 秒），这段等待
+    与网络超时一样会表现为 ``client.connect()`` 超时；探测一次写锁可以把
+    「锁等待」和真正的「网络/代理异常」区分开。
+    """
+    if not path.is_file():
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=0.3)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+        return False
+    except sqlite3.Error:
+        return True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
 class RandomChatEngine:
     """后台随机发言任务：每个账号各自按间隔发送随机语料"""
 
-    # 连接阶段的超时秒数，避免代理异常时卡住无法停止
-    CONNECT_TIMEOUT = 30
+    # 连接阶段的超时秒数：移动网络/代理冷启动以及 session 数据库锁等待都可能
+    # 超过 30 秒，过紧会把锁等待误报成网络或代理异常
+    CONNECT_TIMEOUT = 60
+
+    # 连接超时后的重试次数与间隔：一次偶发超时不应直接结束整个任务
+    CONNECT_RETRY_ATTEMPTS = 2
+    CONNECT_RETRY_DELAY = 10
 
     # 任务运行硬上限（秒）：无论如何，任务运行达到该时长后自动终止
     MAX_RUNTIME_SECONDS = 20 * 60
@@ -670,44 +701,76 @@ class RandomChatEngine:
 
         返回 (可用客户端, 数据库被占用的账号列表)。被占用的账号不视为失败，
         调用方会延后重试；其余异常账号跳过并记录原因。
+
+        连接超时会重试 ``CONNECT_RETRY_ATTEMPTS`` 次：session 数据库的
+        ``busy_timeout`` 等待同样会表现为连接超时，一次偶发锁等待不应结束
+        整个任务。超时日志会区分「锁等待」与「网络/代理异常」。
         """
         clients: Dict[str, object] = {}
         locked: List[str] = []
         for account in accounts:
             if self._stop.is_set():
                 break
-            client = None
-            try:
-                client = get_client(account, workdir=str(session_dir))
-                is_authorized = await asyncio.wait_for(
-                    client.connect(), timeout=self.CONNECT_TIMEOUT
-                )
-                if not is_authorized:
-                    log(f"「{account}」会话未授权，已跳过（请先用 CLI 登录该账号）")
-                    await safe_disconnect(client)
-                    continue
-                if self._stop.is_set():
-                    await safe_disconnect(client)
+            for attempt in range(1, self.CONNECT_RETRY_ATTEMPTS + 1):
+                client = None
+                stage = "建立连接"
+                started = time.monotonic()
+                try:
+                    client = get_client(account, workdir=str(session_dir))
+                    is_authorized = await asyncio.wait_for(
+                        client.connect(), timeout=self.CONNECT_TIMEOUT
+                    )
+                    if not is_authorized:
+                        log(f"「{account}」会话未授权，已跳过（请先用 CLI 登录该账号）")
+                        await safe_disconnect(client)
+                        break
+                    if self._stop.is_set():
+                        await safe_disconnect(client)
+                        break
+                    stage = "获取账号信息"
+                    me = await asyncio.wait_for(
+                        client.get_me(), timeout=self.CONNECT_TIMEOUT
+                    )
+                    nickname = getattr(me, "first_name", "") or ""
+                    clients[account] = client
+                    log(f"「{account}」已连接（{nickname}）")
                     break
-                me = await asyncio.wait_for(
-                    client.get_me(), timeout=self.CONNECT_TIMEOUT
-                )
-                nickname = getattr(me, "first_name", "") or ""
-                clients[account] = client
-                log(f"「{account}」已连接（{nickname}）")
-            except asyncio.TimeoutError:
-                log(f"「{account}」连接超时（网络或代理异常），已跳过")
-                if client is not None:
-                    await safe_disconnect(client)
-            except Exception as exc:
-                if is_db_locked_error(exc):
-                    locked.append(account)
-                    log(f"「{account}」session 数据库被占用，稍后重试")
-                else:
-                    log(f"「{account}」连接失败: {exc}")
-                if client is not None:
-                    await safe_disconnect(client)
+                except asyncio.TimeoutError:
+                    elapsed = time.monotonic() - started
+                    if client is not None:
+                        await safe_disconnect(client)
+                    reason = await self._connect_timeout_reason(account, session_dir)
+                    log(
+                        f"「{account}」连接超时（{stage}等待 {elapsed:.0f} 秒，"
+                        f"{reason}，第 {attempt}/{self.CONNECT_RETRY_ATTEMPTS} 次）"
+                    )
+                    if attempt < self.CONNECT_RETRY_ATTEMPTS:
+                        try:
+                            await asyncio.wait_for(
+                                self._stop.wait(), timeout=self.CONNECT_RETRY_DELAY
+                            )
+                            break
+                        except TimeoutError:
+                            pass
+                except Exception as exc:
+                    if client is not None:
+                        await safe_disconnect(client)
+                    if is_db_locked_error(exc):
+                        locked.append(account)
+                        log(f"「{account}」session 数据库被占用，稍后重试")
+                    else:
+                        log(f"「{account}」连接失败: {exc}")
+                    break
         return clients, locked
+
+    async def _connect_timeout_reason(self, account: str, session_dir: Path) -> str:
+        """判断连接超时是否由 session 数据库被占用引起，供日志区分原因。"""
+        db_path = Path(session_dir) / f"{account}.session"
+        try:
+            locked = await asyncio.to_thread(session_db_locked, db_path)
+        except Exception:
+            return "网络或代理异常"
+        return "session 数据库被占用" if locked else "网络或代理异常"
 
     async def _wait_lock_retry(
         self, round_no: int, accounts: List[str], attempt: int, log

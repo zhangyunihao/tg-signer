@@ -8,6 +8,10 @@
 - ``TG_SIGNER_WEBUI_IO_STATS_PATH`` 退出时把统计写入该 JSON 文件
 - ``TG_SIGNER_WEBUI_LAG_LOG``      事件循环延迟采样输出（JSONL）
 
+另有常驻的「卡顿抓栈」看门狗（:func:`start_stall_watchdog`）：事件循环连续
+超过阈值秒数没有心跳时，把全部线程的 Python 栈追加到指定文件。它不依赖上面
+任何环境变量，用于定位「服务端卡顿 → socket 心跳超时 → 页面连接丢失」。
+
 只统计事件循环线程上的调用。``asyncio.to_thread`` / ``run.io_bound`` 的工作线程
 没有运行中的事件循环，不会被计入，因此这两类正确写法不会产生噪声。
 """
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import faulthandler
 import io
 import json
 import logging
@@ -24,6 +29,8 @@ import sqlite3
 import threading
 import time
 import traceback
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -278,3 +285,79 @@ def start_lag_monitor_from_env() -> None:
     if not path:
         return
     start_lag_monitor(path)
+
+
+# ---- 卡顿抓栈看门狗 ----
+# 事件循环卡住时 socket.io 心跳回不上来（当前 ping_timeout=4s），浏览器就会报
+# 「连接丢失」。卡顿发生的瞬间循环线程本身没法自救，这里用一个独立线程盯着
+# 心跳时间戳：超过阈值没更新就 dump 全部线程栈（含事件循环线程当前调用栈），
+# 直接指出是哪一行同步调用把循环堵住了。
+_STALL_HEARTBEAT_SEC = 0.1
+_stall_heartbeat = 0.0
+_stall_thread: Optional[threading.Thread] = None
+
+
+async def _stall_heartbeat_loop() -> None:
+    global _stall_heartbeat
+    while True:
+        _stall_heartbeat = time.monotonic()
+        await asyncio.sleep(_STALL_HEARTBEAT_SEC)
+
+
+def _stall_watchdog(path: Path, threshold: float, cooldown: float) -> None:
+    last_dump = 0.0
+    while True:
+        time.sleep(0.25)
+        beat = _stall_heartbeat
+        if not beat:
+            continue
+        now = time.monotonic()
+        stalled = now - beat
+        if stalled < threshold or now - last_dump < cooldown:
+            continue
+        last_dump = now
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    f"\n=== {datetime.now():%Y-%m-%d %H:%M:%S}"
+                    f" 事件循环卡顿 {stalled:.2f}s ===\n"
+                )
+                handle.flush()
+                faulthandler.dump_traceback(file=handle, all_threads=True)
+        except OSError:
+            logger.debug("写入事件循环卡顿线程栈失败", exc_info=True)
+            continue
+        logger.warning("事件循环卡顿 %.2fs，线程栈已追加到 %s", stalled, path)
+
+
+def start_stall_watchdog(
+    path: Path | str,
+    *,
+    threshold: float = 1.0,
+    cooldown: float = 10.0,
+) -> None:
+    """启动常驻的卡顿抓栈看门狗（进程内只启动一次，须在事件循环内调用）。
+
+    :param path: 线程栈追加写入的文件；同一段卡顿在 ``cooldown`` 秒内只抓一次
+    :param threshold: 事件循环连续多少秒没有心跳视为卡顿
+    """
+    global _stall_thread
+    if _stall_thread is not None:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    target = Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logger.debug("创建卡顿栈日志目录失败", exc_info=True)
+    asyncio.create_task(_stall_heartbeat_loop(), name="tgs-loop-heartbeat")
+    _stall_thread = threading.Thread(
+        target=_stall_watchdog,
+        args=(target, threshold, cooldown),
+        name="tgs-stall-watchdog",
+        daemon=True,
+    )
+    _stall_thread.start()
