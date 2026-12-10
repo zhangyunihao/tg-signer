@@ -511,13 +511,17 @@ def test_build_combo_sub_spec_giveaway_qps_override(tmp_path):
         encoding="utf-8",
     )
     sub = {"type": "自动抽奖 (giveaway run)", "task": "5"}
-    spec = build_combo_sub_spec("alice", sub, tmp_path, global_qps=12.5)
+    spec = build_combo_sub_spec(
+        "alice", sub, tmp_path, global_qps=12.5, account_qps=0.5
+    )
     assert spec is not None
     assert spec["spec"]["global_qps"] == 12.5
+    assert spec["spec"]["account_qps"] == 0.5
     # 未覆盖：不带该键，giveaway_runner 按全局设置读取
     spec = build_combo_sub_spec("alice", sub, tmp_path)
     assert spec is not None
     assert "global_qps" not in spec["spec"]
+    assert "account_qps" not in spec["spec"]
 
 
 def test_build_combo_sub_spec_giveaway_expired_stop_streak(tmp_path):
@@ -1098,6 +1102,7 @@ def test_combo_start_ignores_double_click(tmp_path, monkeypatch):
     view.new_task_retry_times = _Val(3)
     view.new_task_max_accounts = _Val(None)
     view.new_task_qps = _Val(None)
+    view.new_task_account_qps = _Val(None)
     view._render_history = lambda: None
     view.runner = type(
         "R",
@@ -1160,18 +1165,22 @@ def test_combo_start_forwards_concurrency_and_qps_overrides(tmp_path, monkeypatc
 
     view.new_task_max_accounts = _Val(6)
     view.new_task_qps = _Val(12.5)
+    view.new_task_account_qps = _Val(0.5)
     asyncio.run(view._start_new_task())
     assert calls[-1]["max_accounts"] == 6
     assert calls[-1]["global_qps"] == 12.5
+    assert calls[-1]["account_qps"] == 0.5
 
     # 清空输入：沿用全局设置
     view._new_task_starting = False
     view.new_task_start_btn.enable()
     view.new_task_max_accounts = _Val(None)
     view.new_task_qps = _Val("")
+    view.new_task_account_qps = _Val(None)
     asyncio.run(view._start_new_task())
     assert calls[-1]["max_accounts"] is None
     assert calls[-1]["global_qps"] is None
+    assert calls[-1]["account_qps"] is None
 
 
 def test_combo_start_reenables_on_validation_failure(tmp_path, monkeypatch):

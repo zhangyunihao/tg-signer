@@ -6955,3 +6955,136 @@ def test_chat_result_failure_prints_channel_name(tmp_path):
         "失败频道定位 [2/2] -1002000638616（本地缓存与识别均无名称" in line
         for line in logs
     )
+
+
+def test_account_qps_and_resolve_cap_setting_roundtrip(tmp_path):
+    """单账号调用上限/解析上限：默认值、往返读写、0=不限、损坏回退。"""
+    from tg_signer.giveaway_core import (
+        DEFAULT_ACCOUNT_QPS,
+        DEFAULT_RESOLVE_PER_MINUTE,
+    )
+    from tg_signer.webui.giveaway import (
+        load_giveaway_account_qps,
+        load_giveaway_resolve_per_minute,
+        save_giveaway_account_qps,
+        save_giveaway_resolve_per_minute,
+    )
+
+    assert load_giveaway_account_qps(tmp_path) == DEFAULT_ACCOUNT_QPS
+    assert load_giveaway_resolve_per_minute(tmp_path) == DEFAULT_RESOLVE_PER_MINUTE
+    save_giveaway_account_qps(tmp_path, 0.5)
+    save_giveaway_resolve_per_minute(tmp_path, 20)
+    assert load_giveaway_account_qps(tmp_path) == 0.5
+    assert load_giveaway_resolve_per_minute(tmp_path) == 20
+    save_giveaway_account_qps(tmp_path, 0)
+    save_giveaway_resolve_per_minute(tmp_path, 0)
+    assert load_giveaway_account_qps(tmp_path) == 0
+    assert load_giveaway_resolve_per_minute(tmp_path) == 0
+    (tmp_path / "webui_win_settings.json").write_text("{bad", encoding="utf-8")
+    assert load_giveaway_account_qps(tmp_path) == DEFAULT_ACCOUNT_QPS
+    assert load_giveaway_resolve_per_minute(tmp_path) == DEFAULT_RESOLVE_PER_MINUTE
+
+
+def test_pace_resolve_caps_per_minute(tmp_path):
+    """解析间隔被每分钟上限抬高；窗口满时等待最早的解析滑出窗口。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    engine.resolve_pace_range = (0.1, 0.1)
+    engine.resolve_per_minute = 12
+    waits: list[float] = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    engine._sleep_paced = fake_sleep
+    engine._last_resolve_at["acc"] = time.monotonic()
+    asyncio.run(engine._pace_resolve("acc"))
+    # 12 次/分钟 => 最小间隔 5 秒，远大于任务配置的 0.1 秒
+    assert waits and waits[0] >= 4.5
+
+    engine._resolve_events["acc"] = [time.monotonic() - 1.0] * 12
+    engine._last_resolve_at["acc"] = time.monotonic() - 100
+    waits.clear()
+    asyncio.run(engine._pace_resolve("acc"))
+    # 窗口已满：等到最早一次解析（1 秒前）过期，约 59 秒
+    assert waits and waits[0] >= 58
+
+
+def test_resolve_result_persisted_and_reused(tmp_path):
+    """解析成功结果落盘；下一次任务启动直接复用，不再调用 get_chat。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    class _Chat:
+        type = SimpleNamespace(name="CHANNEL")
+
+    class _Client:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_chat(self, target):
+            self.calls += 1
+            return _Chat()
+
+    engine, _state = _engine(tmp_path)
+    engine.resolve_pace_range = (0.0, 0.0)
+    client = _Client()
+    assert asyncio.run(engine._resolve_join_target_type(client, "ChanA", "acc")) == (
+        "CHANNEL",
+        False,
+    )
+    asyncio.run(engine._flush_resolve_cache())
+
+    engine2, _state2 = _engine(tmp_path)
+    engine2.resolve_pace_range = (0.0, 0.0)
+    engine2._load_resolve_cache()
+    client2 = _Client()
+    assert asyncio.run(engine2._resolve_join_target_type(client2, "ChanA", "acc")) == (
+        "CHANNEL",
+        False,
+    )
+    assert client2.calls == 0
+
+
+def test_resolve_failure_cooldown_skips_requests(tmp_path):
+    """同一目标连续解析失败 2 次后进入冷却，不再重复 get_chat；其他目标不受影响。"""
+    import asyncio
+
+    class _FailingClient:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_chat(self, target):
+            self.calls += 1
+            raise RuntimeError("网络请求 get_chat 超时（30 秒，网络异常）")
+
+    engine, _state = _engine(tmp_path)
+    engine.resolve_pace_range = (0.0, 0.0)
+    client = _FailingClient()
+    for _ in range(3):
+        assert asyncio.run(
+            engine._resolve_join_target_type(client, "kexin_991", "acc")
+        ) == (None, True)
+    # 单次抖动不冷却（第 1、2 次真实请求），连续失败后第 3 次直接跳过
+    assert client.calls == 2
+    assert engine._resolve_cooling("acc", "kexin_991")
+    assert not engine._resolve_cooling("acc", "other_target")
+
+
+def test_timeout_client_min_interval_configurable():
+    """网络层最小调用间隔按「单账号调用上限」换算，0 表示不等待。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    async def _elapsed(interval: float) -> float:
+        account = f"acc-min-interval-{interval}"
+        gc._CLIENT_API_LAST_CALL[account] = asyncio.get_running_loop().time()
+        client = gc._TimeoutClient(object(), account=account, min_interval=interval)
+        started = time.monotonic()
+        await client._wait_min_interval()
+        return time.monotonic() - started
+
+    assert asyncio.run(_elapsed(0.0)) < 0.1
+    assert asyncio.run(_elapsed(0.2)) >= 0.15

@@ -110,14 +110,15 @@ def build_combo_sub_spec(
     workdir,
     chats: list[str] | None = None,
     global_qps: float | None = None,
+    account_qps: float | None = None,
 ) -> Optional[dict]:
     """把组合任务的一个子任务配置构建为可执行的子任务 spec。
 
     返回 {"label", "args"}（CLI 型）或 {"label", "module", "spec"}（内置
     runner 型：自动抽奖/批量退频道），无法构建时返回 None。
     ``chats`` 非空时覆盖抽奖任务的监控对象（失败重试只跑失败的频道）。
-    ``global_qps`` 非空时覆盖抽奖子任务的全局调用上限（组合任务启动页填写），
-    None 表示沿用全局设置。
+    ``global_qps`` / ``account_qps`` 非空时分别覆盖抽奖子任务的全局调用
+    上限与单账号调用上限（组合任务启动页填写），None 表示沿用全局设置。
     """
     sub_type = str(sub.get("type") or "")
     task_name = str(sub.get("task") or "")
@@ -216,6 +217,9 @@ def build_combo_sub_spec(
         if global_qps is not None:
             # 组合任务启动页填写的覆盖值：本次运行不再读取全局 QPS
             spec["global_qps"] = float(global_qps)
+        if account_qps is not None:
+            # 单账号调用上限覆盖值：与全局 QPS 同一次运行口径
+            spec["account_qps"] = float(account_qps)
         return {
             "label": label,
             "module": "tg_signer.giveaway_runner",
@@ -1125,6 +1129,7 @@ class TaskRunnerBlock:
         max_retries: int | None = None,
         max_accounts: int | None = None,
         global_qps: float | None = None,
+        account_qps: float | None = None,
     ) -> bool:
         """启动一个任务（每账号一个子进程）。auto=True 表示服务重启后的自动恢复。
 
@@ -1133,9 +1138,9 @@ class TaskRunnerBlock:
         子进程先等到该时间，再检测 TG 网络并按 ``retry_interval_seconds``
         间隔重试最多 ``max_retries`` 次。
 
-        ``max_accounts`` / ``global_qps`` 为组合任务启动页的可选覆盖：非
-        None 时本次运行按该值限制同时执行的账号数与抽奖子任务的全局 QPS，
-        否则沿用右上角「设置」里的全局值。
+        ``max_accounts`` / ``global_qps`` / ``account_qps`` 为组合任务启动页
+        的可选覆盖：非 None 时本次运行按该值限制同时执行的账号数、抽奖子任务
+        的全局 QPS 与单账号 QPS，否则沿用右上角「设置」里的全局值。
         """
         is_combo = "组合" in task_type
         combo_subs: list[dict] = []
@@ -1234,6 +1239,8 @@ class TaskRunnerBlock:
                 record["max_accounts_override"] = int(max_accounts)
             if global_qps is not None:
                 record["global_qps_override"] = float(global_qps)
+            if account_qps is not None:
+                record["account_qps_override"] = float(account_qps)
         # 每个子任务的参与账号（含尚未启动、仍在排队的账号）：进度页据此
         # 把排队中的账号落到对应子任务卡片上，而不是缺行或落到灰色「等待」
         sub_account_maps: Dict[str, list[str]] = {}
@@ -1270,7 +1277,11 @@ class TaskRunnerBlock:
                     if account not in sub_accs:
                         continue
                     built = build_combo_sub_spec(
-                        account, sub, state.workdir, global_qps=global_qps
+                        account,
+                        sub,
+                        state.workdir,
+                        global_qps=global_qps,
+                        account_qps=account_qps,
                     )
                     if built:
                         if (

@@ -20,9 +20,11 @@ from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.giveaway_core import (
+    DEFAULT_ACCOUNT_QPS,
     DEFAULT_FILTER_TEXTS,
     DEFAULT_GLOBAL_QPS,
     DEFAULT_MAX_CONCURRENT_ACCOUNTS,
+    DEFAULT_RESOLVE_PER_MINUTE,
     DEFAULT_SCAN_CAP,
     EXPIRED_STOP_STREAK,
     JOIN_DAILY_CAP,
@@ -1257,6 +1259,47 @@ def save_giveaway_max_concurrent(workdir, val) -> None:
         logger.debug("同时扫描账号数非法，忽略写入: %r", val)
         return
     _update_win_settings(workdir, giveaway_max_concurrent=value)
+
+
+def load_giveaway_account_qps(workdir) -> float:
+    """单账号 API 调用上限（次/秒，全局设置），默认 DEFAULT_ACCOUNT_QPS。
+
+    0 表示不限制；非法值回落默认，避免把限流保护误关掉。
+    """
+    try:
+        val = float(state_cache.get_setting(workdir, "giveaway_account_qps"))
+    except (TypeError, ValueError):
+        return DEFAULT_ACCOUNT_QPS
+    return max(0.0, val)
+
+
+def save_giveaway_account_qps(workdir, val) -> None:
+    """保存单账号 API 调用上限，保留文件中其他键。"""
+    try:
+        value = max(0.0, float(val))
+    except (TypeError, ValueError):
+        logger.debug("单账号调用上限非法，忽略写入: %r", val)
+        return
+    _update_win_settings(workdir, giveaway_account_qps=value)
+
+
+def load_giveaway_resolve_per_minute(workdir) -> int:
+    """单账号每分钟解析上限（全局设置），默认 DEFAULT_RESOLVE_PER_MINUTE。"""
+    try:
+        val = int(state_cache.get_setting(workdir, "giveaway_resolve_per_minute"))
+    except (TypeError, ValueError):
+        return DEFAULT_RESOLVE_PER_MINUTE
+    return max(0, val)
+
+
+def save_giveaway_resolve_per_minute(workdir, val) -> None:
+    """保存单账号每分钟解析上限，保留文件中其他键。"""
+    try:
+        value = max(0, int(val))
+    except (TypeError, ValueError):
+        logger.debug("单账号解析上限非法，忽略写入: %r", val)
+        return
+    _update_win_settings(workdir, giveaway_resolve_per_minute=value)
 
 
 def load_max_queue_entries(workdir) -> int:

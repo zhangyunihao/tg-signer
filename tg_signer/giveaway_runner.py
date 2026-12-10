@@ -197,9 +197,11 @@ async def run_giveaway(spec: dict) -> int:
         load_two_way_accounts,
     )
     from tg_signer.webui.giveaway import (
+        load_giveaway_account_qps,
         load_giveaway_expired_stop_streak,
         load_giveaway_global_qps,
         load_giveaway_max_concurrent,
+        load_giveaway_resolve_per_minute,
         load_giveaway_scan_cap,
         load_post_filter_texts,
         load_post_skip_keywords,
@@ -232,6 +234,8 @@ async def run_giveaway(spec: dict) -> int:
         expired_stop_streak = load_giveaway_expired_stop_streak(workdir)
         global_qps = load_giveaway_global_qps(workdir)
         max_concurrent = load_giveaway_max_concurrent(workdir)
+        account_qps = load_giveaway_account_qps(workdir)
+        resolve_per_minute = load_giveaway_resolve_per_minute(workdir)
         two_way_accounts = sorted(load_two_way_accounts(workdir))
     finally:
         if settings_store is not None:
@@ -267,6 +271,18 @@ async def run_giveaway(spec: dict) -> int:
             logger.warning("组合任务覆盖的 QPS 非法，沿用全局设置: %r", spec_qps)
     kwargs["global_qps"] = global_qps
     kwargs["max_concurrent_accounts"] = max_concurrent
+    # 单账号调用上限：右上角「设置」配置；组合任务启动页可填写覆盖值
+    spec_account_qps = spec.get("account_qps")
+    if spec_account_qps is not None and spec_account_qps != "":
+        try:
+            account_qps = max(0.0, float(spec_account_qps))
+        except (TypeError, ValueError):
+            logger.warning(
+                "组合任务覆盖的单账号 QPS 非法，沿用全局设置: %r", spec_account_qps
+            )
+    kwargs["account_qps"] = account_qps
+    # 单账号每分钟解析上限：全局设置，超限时自动等到窗口释放
+    kwargs["resolve_per_minute"] = resolve_per_minute
     engine = GiveawayEngine()
     finished = asyncio.Event()
 

@@ -34,6 +34,10 @@ MAX_STATE_PER_ACCOUNT = 1000
 FLOOD_COOLDOWN = 3600
 
 
+# 账号限流记录的保留时长（秒）：已解除的记录也留着，账户页「限流记录」可回看
+LIMIT_RECORD_KEEP = 7 * 24 * 3600
+
+
 # 加入频道时间日志的保留窗口（秒）：用于滚动 24 小时加入配额
 JOIN_LOG_WINDOW = 48 * 3600
 
@@ -81,6 +85,7 @@ CREATE TABLE IF NOT EXISTS account_limits (
     until      REAL NOT NULL,
     note       TEXT NOT NULL DEFAULT '',
     updated_ts REAL NOT NULL,
+    start_ts   REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (account, kind)
 );
 """
@@ -134,9 +139,29 @@ class GiveawayState:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SCHEMA)
+            self._migrate_columns(conn)
             self._conn = conn
             self._migrate_legacy_json(conn)
             return conn
+
+    def _migrate_columns(self, conn: sqlite3.Connection) -> None:
+        """补齐旧库缺失的列（不改动已有数据）。
+
+        ``account_limits.start_ts``（限流开始时间）是后加的，旧库建表时没有：
+        直接 ALTER TABLE 补列并留默认值 0，读取侧再回退到 updated_ts。
+        """
+        try:
+            cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(account_limits)")
+            }
+            if "start_ts" not in cols:
+                conn.execute(
+                    "ALTER TABLE account_limits"
+                    " ADD COLUMN start_ts REAL NOT NULL DEFAULT 0"
+                )
+        except sqlite3.DatabaseError:
+            logger.debug("account_limits 补列失败", exc_info=True)
 
     def _migrate_legacy_json(self, conn: sqlite3.Connection) -> None:
         """把旧版 giveaway_state.json 一次性导入数据库。
@@ -486,16 +511,33 @@ class GiveawayState:
     def set_account_limit(
         self, account: str, kind: str, until: float, note: str = ""
     ) -> None:
-        """记录/延长账号某类限流到 until（epoch 秒），只延长不缩短。"""
+        """记录/延长账号某类限流到 until（epoch 秒），只延长不缩短。
+
+        同时记录限流开始时间（start_ts）：同一段限流被反复延长时保留最早的
+        登记时间；上一条已过期说明是新一段限流，开始时间按本次重新计算。
+        """
+        now = time.time()
         with self._lock:
-            self._db().execute(
-                "INSERT INTO account_limits (account, kind, until, note, updated_ts)"
-                " VALUES (?, ?, ?, ?, ?)"
+            conn = self._db()
+            conn.execute(
+                "INSERT INTO account_limits"
+                " (account, kind, until, note, updated_ts, start_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(account, kind) DO UPDATE SET"
+                " start_ts = CASE"
+                "   WHEN account_limits.start_ts <= 0 THEN excluded.start_ts"
+                "   WHEN account_limits.until <= excluded.start_ts"
+                "     THEN excluded.start_ts"
+                "   ELSE MIN(account_limits.start_ts, excluded.start_ts) END,"
                 " until = MAX(until, excluded.until),"
                 " note = excluded.note,"
                 " updated_ts = excluded.updated_ts",
-                (str(account), str(kind), float(until), note, time.time()),
+                (str(account), str(kind), float(until), note, now, now),
+            )
+            # 顺带清掉超出保留期的历史记录（已解除的保留一段时间供查看）
+            conn.execute(
+                "DELETE FROM account_limits WHERE until < ?",
+                (now - LIMIT_RECORD_KEEP,),
             )
 
     def recent_flood_accounts(self, window: float) -> List[str]:
@@ -523,29 +565,66 @@ class GiveawayState:
         return [str(row["account"]) for row in rows]
 
     def active_account_limits(self) -> Dict[str, List[Dict[str, object]]]:
-        """读取未到期的账号限流，返回 {account: [{kind, until, note}]}。
+        """读取未到期的账号限流，返回 {account: [{kind, until, note, start}]}。
 
-        顺带清理已到期的记录，避免账户页长期显示历史限流。
+        只读不删：已解除的记录保留在库里供「限流记录」查看，过期清理在
+        写入时按 LIMIT_RECORD_KEEP 统一做。
         """
         now = time.time()
         conn = self._db()
         with self._lock:
-            conn.execute("DELETE FROM account_limits WHERE until <= ?", (now,))
             rows = conn.execute(
-                "SELECT account, kind, until, note FROM account_limits"
-                " WHERE until > ? ORDER BY until",
+                "SELECT account, kind, until, note, updated_ts, start_ts"
+                " FROM account_limits WHERE until > ? ORDER BY until",
                 (now,),
             ).fetchall()
         result: Dict[str, List[Dict[str, object]]] = {}
         for row in rows:
+            # 旧记录没有 start_ts（补列前写入）：回退到最近一次更新时间
+            start = float(row["start_ts"] or 0) or float(row["updated_ts"] or 0)
             result.setdefault(str(row["account"]), []).append(
                 {
                     "kind": str(row["kind"]),
                     "until": float(row["until"]),
                     "note": str(row["note"] or ""),
+                    "start": start,
                 }
             )
         return result
+
+    def account_limit_records(self, since: float) -> List[Dict[str, object]]:
+        """读取 since 之后的全部限流记录（含已解除），按开始时间倒序。
+
+        供账户页「限流记录」弹窗展示；每条为
+        {account, kind, until, note, start, active}。
+        """
+        now = time.time()
+        conn = self._db()
+        with self._lock:
+            rows = conn.execute(
+                "SELECT account, kind, until, note, updated_ts, start_ts"
+                " FROM account_limits WHERE until > ?",
+                (float(since),),
+            ).fetchall()
+        records: List[Dict[str, object]] = []
+        for row in rows:
+            until = float(row["until"])
+            start = float(row["start_ts"] or 0) or float(row["updated_ts"] or 0)
+            # 开始时间不晚于解除时间（极端情况下写入时 until 已过去）
+            start = min(start, until)
+            records.append(
+                {
+                    "account": str(row["account"]),
+                    "kind": str(row["kind"]),
+                    "until": until,
+                    "note": str(row["note"] or ""),
+                    "start": start,
+                    "active": until > now,
+                }
+            )
+        # 生效中的排前面，其余按开始时间从新到旧
+        records.sort(key=lambda r: (not r["active"], -float(r["start"])))
+        return records
 
 
 def record_account_limit(

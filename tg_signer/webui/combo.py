@@ -58,8 +58,10 @@ from tg_signer.webui.data import get_workdir, load_config
 from tg_signer.webui.giveaway import (
     channel_title_map,
     giveaway_type_label,
+    load_giveaway_account_qps,
     load_giveaway_global_qps,
     load_giveaway_max_concurrent,
+    load_giveaway_resolve_per_minute,
     load_giveaway_timeout_min,
     load_task_store,
 )
@@ -975,19 +977,25 @@ def _build_retry_sub(
     chat_total: int | None = None,
     chat_done: int | None = None,
     global_qps: float | None = None,
+    account_qps: float | None = None,
 ) -> dict | None:
     """复用组合任务原有的子任务 spec 构建逻辑；配置已删除时返回 None。
 
     ``chats`` 非空时把抽奖子任务收窄到这些失败频道，重试不再全量重扫；
     ``chat_total`` / ``chat_done`` 记录收窄前的总频道数与已成功数，重试
-    完成后仍能展示整体数字进度。``global_qps`` 为启动页的限速覆盖值，
-    重试沿用同一次运行的限速口径。
+    完成后仍能展示整体数字进度。``global_qps`` / ``account_qps`` 为启动页
+    的限速覆盖值，重试沿用同一次运行的限速口径。
     """
     from tg_signer.webui.task_panel import build_combo_sub_spec
 
     try:
         built = build_combo_sub_spec(
-            account, sub, workdir, chats=chats, global_qps=global_qps
+            account,
+            sub,
+            workdir,
+            chats=chats,
+            global_qps=global_qps,
+            account_qps=account_qps,
         )
     except Exception:
         logger.debug("构建失败项重试子任务失败: %s", sub, exc_info=True)
@@ -1838,6 +1846,13 @@ def request_combo_retry(
         qps_override = float(raw_qps) if raw_qps is not None else None
     except (TypeError, ValueError):
         qps_override = None
+    try:
+        raw_account_qps = rec.get("account_qps_override")
+        account_qps_override = (
+            float(raw_account_qps) if raw_account_qps is not None else None
+        )
+    except (TypeError, ValueError):
+        account_qps_override = None
     if str(rec.get("status") or "") == "运行中" and not _combo_run_active(record_id):
         _safe_notify(
             client,
@@ -1903,6 +1918,7 @@ def request_combo_retry(
             chat_total=(failed_row or {}).get("chat_total"),
             chat_done=(failed_row or {}).get("chat_done"),
             global_qps=qps_override,
+            account_qps=account_qps_override,
         )
         if not built:
             skipped.append(_retry_sub_skip_reason(sub, view.workdir))
@@ -2206,10 +2222,17 @@ def _giveaway_config_params(task_name: str, workdir) -> list[tuple[str, str]] | 
             f"{cfg.get('resolve_pace_min') or 0}–{cfg.get('resolve_pace_max') or 0}",
         ),
         (
-            "全局调用上限 / 同时扫描账号数（全局设置）",
+            "全局调用上限 / 单账号调用上限（全局设置）",
             (
-                f"{load_giveaway_global_qps(workdir):g} 次/秒 / "
-                f"{load_giveaway_max_concurrent(workdir)}（0=不限）"
+                f"{load_giveaway_global_qps(workdir):g} / "
+                f"{load_giveaway_account_qps(workdir):g} 次/秒"
+            ),
+        ),
+        (
+            "单账号解析上限 / 同时扫描账号数（全局设置）",
+            (
+                f"{load_giveaway_resolve_per_minute(workdir)} 次/分钟 / "
+                f"{load_giveaway_max_concurrent(workdir)} 账号（0=不限）"
             ),
         ),
         (
@@ -4310,6 +4333,20 @@ class ComboTaskBlock:
                     .classes("flex-1")
                     .props("clearable")
                 )
+            # 单账号调用上限：与全局 QPS 互补，防止某个账号独自猛冲触发限流
+            with ui.row().classes("w-full gap-2 no-wrap"):
+                self.new_task_account_qps = (
+                    ui.number(
+                        label="单账号 QPS",
+                        placeholder="沿用全局",
+                        min=0,
+                        max=50,
+                        step=0.5,
+                        precision=1,
+                    )
+                    .classes("flex-1")
+                    .props("clearable")
+                )
             ui.label(
                 "并发与限速留空沿用右上角「设置」的全局值（0=不限），"
                 "填写后仅对本次组合任务生效。"
@@ -4378,6 +4415,7 @@ class ComboTaskBlock:
         self.new_task_retry_times.set_value(3)
         self.new_task_max_accounts.set_value(None)
         self.new_task_qps.set_value(None)
+        self.new_task_account_qps.set_value(None)
         # 连点保护复位：每次打开弹窗都允许启动一次
         self._new_task_starting = False
         self.new_task_start_btn.enable()
@@ -4441,8 +4479,9 @@ class ComboTaskBlock:
         try:
             max_accounts = _optional_override(self.new_task_max_accounts)
             global_qps = _optional_override(self.new_task_qps)
+            account_qps = _optional_override(self.new_task_account_qps)
         except ValueError:
-            ui.notify("同时执行账号数与最大 QPS 需为数字", type="warning")
+            ui.notify("同时执行账号数、最大 QPS 与单账号 QPS 需为数字", type="warning")
             return False
         if max_accounts is not None and (
             max_accounts < 0 or max_accounts != int(max_accounts)
@@ -4451,6 +4490,9 @@ class ComboTaskBlock:
             return False
         if global_qps is not None and global_qps < 0:
             ui.notify("最大 QPS 需不小于 0", type="warning")
+            return False
+        if account_qps is not None and account_qps < 0:
+            ui.notify("单账号 QPS 需不小于 0", type="warning")
             return False
         accounts = [a for a in (self.new_task_accounts.value or []) if a]
         if self.runner._launch(
@@ -4463,6 +4505,7 @@ class ComboTaskBlock:
             max_retries=retry_times,
             max_accounts=(int(max_accounts) if max_accounts is not None else None),
             global_qps=global_qps,
+            account_qps=account_qps,
         ):
             self.new_task_dialog.close()
             self._render_history()

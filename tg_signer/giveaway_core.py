@@ -163,7 +163,21 @@ JOIN_FLOOD_BUFFER = 10
 
 # 解析类调用（get_users/get_chat 等）的账号级最小间隔（秒），
 # 避免一条消息里十几条链接连续 resolve 触发限流；默认开启
-RESOLVE_PACE_RANGE = (1.0, 2.0)
+RESOLVE_PACE_RANGE = (4.0, 8.0)
+
+# 单账号每 60 秒最多解析多少个目标（get_chat/get_users）；0=不限制。
+# 解析间隔只约束相邻两次调用的空隙，长时间扫描累计解析量仍会很大；
+# 实际间隔取「任务配置的随机间隔」与「60/该上限」的较大值，从源头平滑降速。
+DEFAULT_RESOLVE_PER_MINUTE = 12
+
+# 解析失败目标在账号内的冷却（秒）：同一账号对同一目标解析失败后，
+# 冷却期内不再重复发起解析，避免坏目标每轮白白消耗解析配额。
+RESOLVE_FAIL_COOLDOWN = 1800
+
+# 解析结果持久化缓存（workdir 下的 JSON，按账号+目标隔离）：
+# 跨任务/跨进程复用，避免每天重跑都把同一批目标重新解析一遍。
+RESOLVE_CACHE_TTL = 86400
+RESOLVE_CACHE_FILE = "giveaway_resolve_cache.json"
 
 
 # —— 整批限流（共享出口/批量风控）联合冷却 ——
@@ -280,6 +294,12 @@ DEFAULT_GLOBAL_QPS = 8.0
 # 同时进行扫描/回扫的账号数上限；0=不限制。
 # 与 DEFAULT_GLOBAL_QPS 匹配：4 个账号并行即可打满令牌桶，再开更多只会排队。
 DEFAULT_MAX_CONCURRENT_ACCOUNTS = 4
+
+
+# 单账号 API 调用上限（次/秒）；0=不限制。
+# 与「全局调用上限」互补：全局限住所有账号的合计速率，单账号上限防止某个
+# 账号在别的账号排队时独自猛冲（单账号累计请求过密是解析限流的主要成因）。
+DEFAULT_ACCOUNT_QPS = 1.0
 
 
 # 全局限速游标文件（位于 workdir）：并行运行的多个抽奖任务进程共用同一
@@ -521,12 +541,15 @@ class _TimeoutClient:
         on_transport_flood: Optional[Callable[[str, float], None]] = None,
         global_limiter: Optional[_GlobalRateLimiter] = None,
         on_net_result: Optional[Callable[[str, bool], None]] = None,
+        min_interval: float = _CLIENT_API_MIN_INTERVAL,
     ) -> None:
         self._raw = client
         self._timeout = timeout
         self._account = account or "default"
         # 跨账号共享的全局令牌桶：限制同进程所有账号的合计调用速率
         self._global_limiter = global_limiter
+        # 账号级最小调用间隔（由「单账号调用上限」换算，0=不限制）
+        self._min_interval = max(0.0, float(min_interval))
         # 每次调用成功/网络失败回写引擎，用于账号级连续超时熔断
         self._on_net_result = on_net_result
 
@@ -573,6 +596,9 @@ class _TimeoutClient:
             await self._throttled_enter()
             conn_before = self._connection_ref()
             timeout = self._call_timeout(name, kwargs or {})
+            # 记录「本次尝试发起」时刻：失败/超时同样占用调用配额，否则限流
+            # 期间的连续失败会绕开最小间隔，形成重试风暴
+            _CLIENT_API_LAST_CALL[self._account] = self._loop_time()
             try:
                 result = await asyncio.wait_for(coro, timeout)
             except asyncio.TimeoutError:
@@ -592,7 +618,6 @@ class _TimeoutClient:
                 self._note_transport_flood(conn_before, timeout_failure=False)
                 self._backoff_idx = 0
                 self._timeout_backoff_idx = 0
-                _CLIENT_API_LAST_CALL[self._account] = self._loop_time()
                 self._report_net_result(True)
                 return result
 
@@ -620,6 +645,8 @@ class _TimeoutClient:
                 await self._wait_global()
                 await self._throttled_enter()
                 conn_before = self._connection_ref()
+                # 同 _throttled_bounded：按「尝试发起」计配额，失败也限速
+                _CLIENT_API_LAST_CALL[self._account] = self._loop_time()
                 try:
                     item = await asyncio.wait_for(agen.__anext__(), self._timeout)
                 except StopAsyncIteration:
@@ -642,7 +669,6 @@ class _TimeoutClient:
                     raise
                 self._note_transport_flood(conn_before, timeout_failure=False)
                 self._timeout_backoff_idx = 0
-                _CLIENT_API_LAST_CALL[self._account] = self._loop_time()
                 self._report_net_result(True)
             yield item
 
@@ -665,8 +691,8 @@ class _TimeoutClient:
     async def _wait_min_interval(self) -> None:
         loop = asyncio.get_running_loop()
         last = _CLIENT_API_LAST_CALL.get(self._account)
-        if last is not None:
-            gap = _CLIENT_API_MIN_INTERVAL - (loop.time() - last)
+        if last is not None and self._min_interval > 0:
+            gap = self._min_interval - (loop.time() - last)
             if gap > 0:
                 await asyncio.sleep(gap)
 
@@ -833,6 +859,21 @@ class GiveawayEngine:
         self._account_slots: Optional[asyncio.Semaphore] = None
         # 解析类调用上次发起时刻（monotonic 秒），用于账号级最小间隔
         self._last_resolve_at: Dict[str, float] = {}
+        # 单账号 API 调用上限（次/秒，全局设置）：0=不限制
+        self.account_qps: float = DEFAULT_ACCOUNT_QPS
+        self._account_min_interval: float = _CLIENT_API_MIN_INTERVAL
+        # 单账号每分钟解析上限（全局设置）：0=不限制
+        self.resolve_per_minute: int = DEFAULT_RESOLVE_PER_MINUTE
+        # 账号级解析滑动窗口：{account: [monotonic 秒...]}（只保留最近 60 秒）
+        self._resolve_events: Dict[str, List[float]] = {}
+        # 解析临时失败目标的冷却：{account|target_lower: 恢复时刻（monotonic 秒）}
+        self._resolve_fail_until: Dict[str, float] = {}
+        # 解析连续失败次数：{account|target_lower: 次数}，连续失败才进冷却，
+        # 单次网络抖动仍按原逻辑下一轮重试（避免一次超时把有效目标判死）
+        self._resolve_fail_streak: Dict[str, int] = {}
+        # 解析结果持久化缓存的到期时刻（epoch 秒）：{account|target_lower: 到期}
+        self._resolve_cache_until: Dict[str, float] = {}
+        self._resolve_cache_dirty = 0
         # 同一加入目标上次 join_chat 时刻（monotonic 秒）：跨账号错峰，
         # 多账号并行扫描常在同一秒撞同一条邀请链接触发整批 FLOOD_WAIT
         self._last_target_join_at: Dict[str, float] = {}
@@ -1013,6 +1054,8 @@ class GiveawayEngine:
         join_flood_buffer: Optional[int] = None,
         global_qps: Optional[float] = None,
         max_concurrent_accounts: Optional[int] = None,
+        account_qps: Optional[float] = None,
+        resolve_per_minute: Optional[int] = None,
         confirm_wait: int = 8,
         confirm_keywords: Optional[Iterable[str]] = None,
         ignore_history: bool = True,
@@ -1139,6 +1182,24 @@ class GiveawayEngine:
             if self.max_concurrent_accounts > 0
             else None
         )
+        # 单账号调用上限（次/秒）：0=不限制；换算成网络层最小调用间隔。
+        # 全局 QPS 管所有账号合计速率，这里再管单个账号，防止它独自猛冲。
+        self.account_qps = (
+            max(0.0, float(account_qps))
+            if account_qps is not None
+            else DEFAULT_ACCOUNT_QPS
+        )
+        self._account_min_interval = (
+            1.0 / self.account_qps if self.account_qps > 0 else 0.0
+        )
+        # 单账号每分钟解析上限：0=不限制
+        self.resolve_per_minute = (
+            max(0, int(resolve_per_minute))
+            if resolve_per_minute is not None
+            else DEFAULT_RESOLVE_PER_MINUTE
+        )
+        # 解析结果持久化缓存：跨任务/跨进程复用（按账号+目标隔离，24 小时过期）
+        await asyncio.to_thread(self._load_resolve_cache)
         self.session_dir = Path(session_dir)
         self.log = log
         self.on_event = on_event
@@ -1179,6 +1240,9 @@ class GiveawayEngine:
         self._peer_flood_accounts.clear()
         self._join_events.clear()
         self._last_resolve_at.clear()
+        self._resolve_events.clear()
+        self._resolve_fail_until.clear()
+        self._resolve_fail_streak.clear()
         self._last_target_join_at.clear()
         # 账号级限流跨运行生效：不回填未到期的限流，新任务会立刻重试同一
         # 被限流账号，Telegram 会把等待时间越罚越长
@@ -1247,6 +1311,8 @@ class GiveawayEngine:
             logger.debug("等待抽奖任务收尾时任务异常退出", exc_info=True)
         if self._task is task:
             self._task = None
+        # 收尾把本轮解析结果落盘，下一轮/下一个任务可直接复用
+        await self._flush_resolve_cache()
 
     def _emit(self, payload: dict) -> None:
         if self.on_event is not None:
@@ -1284,6 +1350,8 @@ class GiveawayEngine:
                         account=account,
                         on_transport_flood=self._note_transport_flood,
                         global_limiter=self._api_limiter,
+                        # 单账号调用上限换算出的最小调用间隔（0=不限制）
+                        min_interval=self._account_min_interval,
                         # 连续网络超时回写：达到阈值后暂停该账号本轮扫描
                         on_net_result=self._note_net_call_result,
                     )
@@ -1470,6 +1538,8 @@ class GiveawayEngine:
             if not self._stop.is_set():
                 self.log("本轮扫描完成，任务结束")
         finally:
+            # 本轮解析结果落盘：下一轮/下一个任务可直接复用，减少重复解析
+            await self._flush_resolve_cache()
             for client in self._clients.values():
                 await safe_disconnect(client)
             self._clients.clear()
@@ -2620,9 +2690,14 @@ class GiveawayEngine:
         连续报「无法解析或已失效」）。缓存按账号隔离：私有频道对已加入账号
         可解析、对未加入账号不可解析，共用缓存会互相污染。
         """
-        key = f"{account}|{target.lower()}" if account else target.lower()
+        key = self._resolve_key(account, target)
         if key in self._join_target_types:
-            return self._join_target_types[key], False
+            until = self._resolve_cache_until.get(key)
+            if until is None or until > time.time():
+                return self._join_target_types[key], False
+            # 持久化缓存已过期：移除后重新解析
+            self._join_target_types.pop(key, None)
+            self._resolve_cache_until.pop(key, None)
         await self._maybe_cluster_cooldown()
         if self._cluster_cooling():
             # 整批风控冷却期间不再发起任何解析请求（解析限流是本轮最主要的
@@ -2631,6 +2706,9 @@ class GiveawayEngine:
         if account and self._resolve_suspended(account):
             # 账号处于解析限流/强制限流期间不再逐个目标发起解析，
             # 直接按临时失败跳过
+            return None, True
+        if self._resolve_cooling(account, target):
+            # 该目标刚解析失败过：冷却期内不再重复请求，避免坏目标反复消耗配额
             return None, True
         try:
             # 解析目标同样计入账号级最小间隔：一条消息可能挂多个目标，
@@ -2661,9 +2739,14 @@ class GiveawayEngine:
                 )
             )
             if not permanent:
+                # 临时失败（网络/超时等）：该目标冷却一段时间再试，
+                # 避免每轮扫描都对同一个坏目标重复发起解析
+                self._note_resolve_failure(key)
                 return None, True
             type_name = None
         self._join_target_types[key] = type_name
+        self._resolve_fail_streak.pop(key, None)
+        await self._note_resolve_cached(key, type_name)
         return type_name, False
 
     def _resolve_suspended(self, account: str) -> bool:
@@ -3158,6 +3241,10 @@ class GiveawayEngine:
         cached = self._bot_cache.get(cache_key)
         if cached is not None:
             return cached
+        if self._resolve_suspended(account):
+            # 账号解析限流/强制限流期间不再发 get_users，避免罚时越滚越长；
+            # 返回 None 表示本次跳过、不写缓存，恢复后下一轮自动重试
+            return None
         try:
             # 通过 get_users 拿到 is_bot 标记（不同层的 InputPeer 标记不统一）
             await self._pace_resolve(account)
@@ -3284,20 +3371,172 @@ class GiveawayEngine:
         self.log(message)
 
     async def _pace_resolve(self, account: str) -> None:
-        """解析类调用（get_users 等）的账号级最小间隔。
+        """解析类调用（get_users/get_chat 等）的账号级节流。
 
-        一条消息里可能挂十几条抽奖链接，连续 resolve 同样会触发限流。
+        三层保护：
+        1. 任务配置的随机最小间隔（resolve_pace_range）；
+        2. 单账号每分钟解析上限（全局设置）：把随机间隔抬到 60/上限，
+           长时间扫描时从源头平滑降速（默认 12 次/分钟 ≈ 每 5 秒一次）；
+        3. 滚动窗口兜底：窗口已满时等到最早的解析滑出窗口再继续。
         """
         lo, hi = self.resolve_pace_range
         if hi <= 0:
             return
+        cap = self.resolve_per_minute
+        min_gap = 60.0 / cap if cap > 0 else 0.0
+        interval = max(random.uniform(lo, max(lo, hi)), min_gap)
         now = time.monotonic()
+        gap = 0.0
         last = self._last_resolve_at.get(account)
         if last is not None:
-            gap = random.uniform(lo, max(lo, hi)) - (now - last)
-            if gap > 0:
-                await asyncio.sleep(gap)
+            gap = interval - (now - last)
+        if cap > 0:
+            cutoff = now - 60.0
+            events = [t for t in self._resolve_events.get(account, []) if t >= cutoff]
+            self._resolve_events[account] = events
+            if len(events) >= cap:
+                # 窗口已满：等最早一次解析过期，继续发起只会延长限流罚时
+                gap = max(gap, events[0] + 60.0 - now)
+        if gap > 0:
+            await self._sleep_paced(gap)
         self._last_resolve_at[account] = time.monotonic()
+        self._resolve_events.setdefault(account, []).append(
+            self._last_resolve_at[account]
+        )
+
+    async def _sleep_paced(self, seconds: float) -> None:
+        """分批等待节流空隙：停止任务时立即返回，避免收尾被最长 60 秒拖住。"""
+        deadline = time.monotonic() + seconds
+        while not self._stopping:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(left, 5.0))
+
+    @staticmethod
+    def _resolve_key(account: str, target: str) -> str:
+        """解析缓存键：按账号隔离（私有频道对未加入账号不可解析）。"""
+        text = str(target or "").lower()
+        return f"{account}|{text}" if account else text
+
+    def _note_resolve_failure(self, key: str) -> None:
+        """解析临时失败：连续失败达到 2 次才冷却，单次抖动仍下一轮重试。"""
+        streak = self._resolve_fail_streak.get(key, 0) + 1
+        self._resolve_fail_streak[key] = streak
+        if streak >= 2:
+            self._resolve_fail_until[key] = time.monotonic() + RESOLVE_FAIL_COOLDOWN
+
+    def _resolve_cooling(self, account: str, target: str) -> bool:
+        """该账号对该目标是否仍在解析失败冷却期内（到期自动解除）。"""
+        key = self._resolve_key(account, target)
+        until = self._resolve_fail_until.get(key)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._resolve_fail_until.pop(key, None)
+            return False
+        return True
+
+    def _resolve_cache_file(self) -> Optional[Path]:
+        """解析缓存的落盘路径（workdir 下）；没有状态存储时不做持久化。"""
+        if self._state is None:
+            return None
+        return self._state.path.parent / RESOLVE_CACHE_FILE
+
+    def _load_resolve_cache(self) -> None:
+        """启动时载入解析缓存：24 小时有效，避免每天重跑都重新解析同一批目标。"""
+        self._join_target_types.clear()
+        self._resolve_cache_until.clear()
+        path = self._resolve_cache_file()
+        if path is None:
+            return
+        now = time.time()
+        try:
+            if not path.is_file():
+                return
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.debug("读取解析缓存失败，按空缓存启动", exc_info=True)
+            return
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return
+        loaded = 0
+        for key, item in entries.items():
+            if not isinstance(item, dict):
+                continue
+            try:
+                until = float(item.get("until") or 0)
+            except (TypeError, ValueError):
+                continue
+            if until <= now:
+                continue
+            kind = item.get("type")
+            self._join_target_types[str(key)] = None if kind is None else str(kind)
+            self._resolve_cache_until[str(key)] = until
+            loaded += 1
+        if loaded:
+            logger.debug("载入解析缓存 %d 条（24 小时内有效）", loaded)
+
+    async def _note_resolve_cached(self, key: str, type_name: Optional[str]) -> None:
+        """记录一次成功解析，攒够 10 条落盘一次。
+
+        只持久化「解析成功」的目标：确认失效（None）可能是尚未加入的私有
+        频道，跨任务持久化会把本可加入的目标判死一整天，仅在本次运行内缓存。
+        """
+        if self._state is None or type_name is None:
+            return
+        self._resolve_cache_until[key] = time.time() + RESOLVE_CACHE_TTL
+        self._resolve_cache_dirty += 1
+        if self._resolve_cache_dirty >= 10:
+            await self._flush_resolve_cache()
+
+    async def _flush_resolve_cache(self) -> None:
+        """把本轮解析结果落盘；快照在事件循环内取，磁盘读写放到线程池。"""
+        if self._state is None:
+            return
+        now = time.time()
+        snapshot = {
+            key: (self._join_target_types.get(key), until)
+            for key, until in list(self._resolve_cache_until.items())
+            if until > now
+        }
+        self._resolve_cache_dirty = 0
+        await asyncio.to_thread(self._write_resolve_cache, snapshot)
+
+    def _write_resolve_cache(
+        self, snapshot: Dict[str, Tuple[Optional[str], float]]
+    ) -> None:
+        """与磁盘现有条目合并后写回：多账号进程共用同一文件，不能互相覆盖。"""
+        path = self._resolve_cache_file()
+        if path is None:
+            return
+        now = time.time()
+        entries: Dict[str, dict] = {}
+        try:
+            with file_lock(path):
+                if path.is_file():
+                    try:
+                        raw = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        logger.debug("解析缓存文件损坏，重新写入", exc_info=True)
+                        raw = {}
+                    disk = raw.get("entries") if isinstance(raw, dict) else None
+                    if isinstance(disk, dict):
+                        for key, item in disk.items():
+                            if not isinstance(item, dict):
+                                continue
+                            try:
+                                until = float(item.get("until") or 0)
+                            except (TypeError, ValueError):
+                                continue
+                            if until > now:
+                                entries[str(key)] = item
+                for key, (kind, until) in snapshot.items():
+                    entries[key] = {"type": kind, "until": until}
+                atomic_write_json(path, {"entries": entries})
+        except (OSError, ValueError):
+            logger.debug("写入解析缓存失败（不影响任务）", exc_info=True)
 
     def _account_join_events(self, account: str) -> List[float]:
         """该账号滚动窗口内的加入时间，优先读持久化状态（跨重启生效）。"""
@@ -4298,12 +4537,15 @@ class GiveawayEngine:
         # 避免发出注定失败的 JoinChannel（CHANNEL_INVALID 噪音）。
         # 私有邀请链接（+hash/joinchat）无法预解析，仍直接尝试加入。
         if not target.lower().startswith(("http://", "https://")):
+            # 冷却中的目标直接跳过、不再刷同一条失败日志
+            cooling = self._resolve_cooling(account, target)
             type_name, transient = await self._resolve_join_target_type(
                 client, target, account
             )
             if transient:
-                # 账号被限流暂停期间不再逐条打印，避免几十个目标重复刷屏
-                if not self._resolve_suspended(account):
+                # 账号被限流暂停 / 该目标已在失败冷却期时不再逐条打印，
+                # 避免几十个目标重复刷屏；首次失败仍保留一条可定位日志
+                if not cooling and not self._resolve_suspended(account):
                     self.log(
                         f"[{account}] 解析目标 {target} 失败（网络异常或限流），"
                         "本轮跳过，稍后重试"

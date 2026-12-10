@@ -58,9 +58,11 @@ from tg_signer.webui.data import (
 from tg_signer.webui.giveaway import (
     giveaway_block,
     list_known_channels,
+    load_giveaway_account_qps,
     load_giveaway_expired_stop_streak,
     load_giveaway_global_qps,
     load_giveaway_max_concurrent,
+    load_giveaway_resolve_per_minute,
     load_giveaway_scan_cap,
     load_giveaway_timeout_min,
     load_max_queue_entries,
@@ -70,9 +72,11 @@ from tg_signer.webui.giveaway import (
     load_win_extra_bots,
     load_win_forward_targets,
     load_win_sweep_limit,
+    save_giveaway_account_qps,
     save_giveaway_expired_stop_streak,
     save_giveaway_global_qps,
     save_giveaway_max_concurrent,
+    save_giveaway_resolve_per_minute,
     save_giveaway_scan_cap,
     save_giveaway_timeout_min,
     save_max_queue_entries,
@@ -541,6 +545,10 @@ def _build_dashboard(container) -> None:
             max_concurrent = await run.io_bound(
                 load_giveaway_max_concurrent, state.workdir
             )
+            account_qps = await run.io_bound(load_giveaway_account_qps, state.workdir)
+            resolve_per_minute = await run.io_bound(
+                load_giveaway_resolve_per_minute, state.workdir
+            )
             max_queue = await run.io_bound(load_max_queue_entries, state.workdir)
             reject_overlap = await run.io_bound(
                 load_reject_account_overlap, state.workdir
@@ -671,8 +679,10 @@ def _build_dashboard(container) -> None:
                         "text-lg font-semibold mt-2"
                     )
                     ui.label(
-                        "合计限速，用于规避 429；同时账号数对签到、发言、"
-                        "更新统计、退频道、抽奖生效。0=不限，默认 8/秒、4 账号。"
+                        "合计限速，用于规避 429；单账号上限防止某个账号独自"
+                        "猛冲，解析上限压住用户名解析频率。同时账号数对签到、"
+                        "发言、更新统计、退频道、抽奖生效。0=不限，默认 8/秒、"
+                        "4 账号、1/秒、12 次/分钟。"
                     ).classes("text-xs text-gray-500")
                     global_qps_input = ui.number(
                         label="全局调用上限（次/秒，0=不限）",
@@ -688,6 +698,22 @@ def _build_dashboard(container) -> None:
                         max=100,
                         precision=0,
                     ).classes("w-full")
+                    with ui.row().classes("w-full gap-2 no-wrap"):
+                        account_qps_input = ui.number(
+                            label="单账号调用上限（次/秒，0=不限）",
+                            value=account_qps,
+                            min=0,
+                            max=50,
+                            step=0.5,
+                            precision=1,
+                        ).classes("flex-1")
+                        resolve_per_minute_input = ui.number(
+                            label="单账号解析上限（次/分钟，0=不限）",
+                            value=resolve_per_minute,
+                            min=0,
+                            max=300,
+                            precision=0,
+                        ).classes("flex-1")
                     ui.label("最大排队账号条目（0=不限）").classes(
                         "text-lg font-semibold mt-2"
                     )
@@ -799,6 +825,16 @@ def _build_dashboard(container) -> None:
                             save_giveaway_max_concurrent,
                             state.workdir,
                             max_concurrent_input.value,
+                        )
+                        await run.io_bound(
+                            save_giveaway_account_qps,
+                            state.workdir,
+                            account_qps_input.value,
+                        )
+                        await run.io_bound(
+                            save_giveaway_resolve_per_minute,
+                            state.workdir,
+                            resolve_per_minute_input.value,
                         )
                         await run.io_bound(
                             save_max_queue_entries,

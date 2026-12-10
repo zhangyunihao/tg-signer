@@ -17,6 +17,7 @@ from tg_signer.webui.data import (
     apply_account_order,
     get_workdir,
     invalidate_user_infos,
+    load_account_limit_records,
     load_account_limits,
     load_disabled_accounts,
     load_two_way_accounts,
@@ -168,6 +169,14 @@ def _format_remaining(seconds: float) -> str:
     return f"{sec} 秒"
 
 
+def _format_clock(ts: float) -> str:
+    """限流时间点展示：当天只显示时分，跨天补上「月-日」。"""
+    dt = datetime.fromtimestamp(ts)
+    if dt.date() == datetime.now().date():
+        return f"{dt:%H:%M}"
+    return f"{dt:%m-%d %H:%M}"
+
+
 def _limit_text(limits: List[dict]) -> tuple[str, str]:
     """把账号限流记录格式化为（展示文字, CSS 类），已到期的条目忽略。"""
     now = time.time()
@@ -176,6 +185,7 @@ def _limit_text(limits: List[dict]) -> tuple[str, str]:
     for item in limits:
         try:
             left = float(item.get("until") or 0) - now
+            start = float(item.get("start") or 0)
         except (TypeError, ValueError):
             continue
         if left <= 0:
@@ -183,10 +193,16 @@ def _limit_text(limits: List[dict]) -> tuple[str, str]:
         kind = str(item.get("kind") or "")
         kinds.add(kind)
         label = _LIMIT_KIND_LABELS.get(kind, kind or "限流")
-        piece = (
-            f"{label} 剩余 {_format_remaining(left)}"
-            f"（至 {datetime.fromtimestamp(now + left):%H:%M}）"
-        )
+        if 0 < start <= now + left:
+            piece = (
+                f"{label} 剩余 {_format_remaining(left)}"
+                f"（开始 {_format_clock(start)} · 至 {_format_clock(now + left)}）"
+            )
+        else:
+            piece = (
+                f"{label} 剩余 {_format_remaining(left)}"
+                f"（至 {_format_clock(now + left)}）"
+            )
         note = str(item.get("note") or "").strip()
         if note:
             piece += f" · {note}"
@@ -550,6 +566,68 @@ def user_info_block() -> Callable[[], None]:
 
         asyncio.ensure_future(_run())
 
+    def open_limit_records() -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级
+        records = load_account_limit_records(state.workdir)
+        with (
+            ui.dialog().props("transition-show=fade transition-hide=fade") as dlg,
+            ui.card().classes("w-[520px] max-w-full"),
+        ):
+            add_dialog_close_button(dlg)
+            ui.label("限流记录").classes("text-lg font-semibold")
+            ui.label(
+                f"近 7 天 {len(records)} 条：解析目标、加入频道、抽奖机器人等账号级限流；"
+                "已解除的记录保留 7 天后自动清理"
+            ).classes("text-xs text-gray-500")
+            if not records:
+                ui.label("近 7 天没有限流记录").classes(
+                    "w-full text-center text-sm text-gray-400 tgs-empty py-6"
+                )
+            else:
+                with ui.column().classes(
+                    "w-full gap-2 max-h-[60vh] overflow-y-auto pr-1"
+                ):
+                    for rec in records:
+                        active = bool(rec.get("active"))
+                        kind = str(rec.get("kind") or "")
+                        label = _LIMIT_KIND_LABELS.get(kind, kind or "限流")
+                        start = float(rec.get("start") or 0)
+                        until = float(rec.get("until") or 0)
+                        with ui.column().classes(
+                            "w-full gap-1 border rounded-lg px-3 py-2"
+                        ):
+                            with ui.row().classes("w-full items-center gap-2"):
+                                ui.label(str(rec.get("account") or "")).classes(
+                                    "text-sm font-semibold"
+                                )
+                                ui.label(label).classes("text-xs text-gray-500")
+                                ui.space()
+                                ui.label("生效中" if active else "已解除").classes(
+                                    "text-xs px-2 py-0.5 rounded-full "
+                                    + (
+                                        "bg-orange-100 text-orange-700"
+                                        if active
+                                        else "bg-gray-100 text-gray-500"
+                                    )
+                                )
+                            if active:
+                                time_text = (
+                                    f"开始 {_format_clock(start)} · "
+                                    f"至 {_format_clock(until)}"
+                                    f"（剩余 {_format_remaining(until - time.time())}）"
+                                )
+                            else:
+                                time_text = (
+                                    f"开始 {_format_clock(start)} · "
+                                    f"已解除 {_format_clock(until)}"
+                                )
+                            ui.label(time_text).classes("text-xs text-gray-500")
+                            note = str(rec.get("note") or "").strip()
+                            if note:
+                                ui.label(note).classes("text-xs text-gray-500")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("关闭", on_click=dlg.close).props("flat")
+        dlg.open()
+
     def refresh() -> None:  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
         limit_labels.clear()
         limit_shown.clear()
@@ -565,13 +643,22 @@ def user_info_block() -> Callable[[], None]:
         with container:
             # —— 账户管理 ——
             with ui.card().classes("w-full shadow-sm tgs-account-card"):
-                with ui.row().classes("w-full items-center justify-between"):
+                with ui.row().classes(
+                    "w-full items-center justify-between flex-wrap gap-1"
+                ):
                     with ui.row().classes("items-center gap-1"):
                         ui.label("账户管理").classes("text-lg font-semibold")
                         ui.icon("swap_vert").classes("text-gray-400").tooltip(
                             "用上下箭头调整顺序，保存后各页面账号下拉也按此顺序显示"
                         )
-                    with ui.row().classes("items-center gap-2"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        ui.button(
+                            "限流记录",
+                            icon="history",
+                            on_click=open_limit_records,
+                        ).props("outline").tooltip(
+                            "查看近 7 天各账号的限流记录（含开始与解除时间）"
+                        )
                         ui.button(  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
                             "查询状态",
                             icon="fact_check",

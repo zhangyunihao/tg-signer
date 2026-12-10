@@ -379,6 +379,35 @@ def load_account_limits(
             state_db.close()
 
 
+def load_account_limit_records(
+    workdir: Optional[Path | str] = None,
+) -> List[Dict[str, object]]:
+    """读取最近保留期内的账号限流记录（含已解除），供「限流记录」弹窗展示。
+
+    返回 [{account, kind, until, note, start, active}]；数据库不存在或读取失败
+    时返回空列表。
+    """
+    from tg_signer.giveaway_state import (
+        LIMIT_RECORD_KEEP,
+        STATE_DB_FILE,
+        GiveawayState,
+    )
+
+    base = get_workdir(workdir)
+    if not (base / STATE_DB_FILE).is_file():
+        return []
+    state_db = None
+    try:
+        state_db = GiveawayState(base)
+        return state_db.account_limit_records(time.time() - LIMIT_RECORD_KEEP)
+    except Exception:  # noqa: BLE001 - 展示类信息失败不影响账户页
+        logger.debug("读取账号限流记录失败", exc_info=True)
+        return []
+    finally:
+        if state_db is not None:
+            state_db.close()
+
+
 def account_identities(  # tgs-io-allow: 账户身份有指纹缓存，限流刷新已放线程执行
     names: List[str],
     workdir: Optional[Path | str] = None,
