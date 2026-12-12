@@ -1324,7 +1324,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         interval_input.value = cfg["interval"]
         delete_input.value = cfg["delete_after"]
         total_input.value = cfg["total_count"]
-        repeat_input.value = int(cfg.get("repeat_count") or 0)
+        # 存储是额外轮数，界面按总轮数回填
+        repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
         repeat_interval_input.value = int(cfg.get("repeat_interval") or 0) // 60
         phrases_input.value = "\n".join(cfg.get("custom_phrases") or [])
@@ -1445,8 +1446,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
             ),
-            # 重复次数=首次之后的额外轮数；0 表示只执行一次
-            "repeat_count": max(0, int(repeat_input.value or 0)),
+            # 界面填写总轮数（含首次，默认 1），落盘沿用 repeat_count=额外轮数
+            "repeat_count": max(0, int(repeat_input.value or 1) - 1),
             # 轮次间的等待时间：界面按分钟填写，落盘统一存秒
             # （等待期间全部账号已断开，不占用数据库）
             "repeat_interval": max(0, int(repeat_interval_input.value or 0)) * 60,
@@ -1567,10 +1568,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         if cfg["total_count"]
                         else "不限",
                         "repeat": (
-                            f"{int(cfg.get('repeat_count') or 0)}次 / "
+                            f"共{int(cfg.get('repeat_count') or 0) + 1}轮 / "
                             f"{format_wait(int(cfg.get('repeat_interval') or 0))}"
                             if int(cfg.get("repeat_count") or 0)
-                            else "不重复"
+                            else "单次"
                         ),
                         "phrases": phrase_pool_label(cfg),
                         "last_time": str(cfg.get("last_start_time") or "") or "—",
@@ -1974,9 +1975,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
         with ui.row().classes("items-end w-full gap-3 flex-wrap"):
             repeat_input = ui.number(
-                label="重复次数（0=不重复）",
-                value=0,
-                min=0,
+                label="一共重复几次",
+                value=1,
+                min=1,
                 max=1000,
                 format="%d",
             ).classes("w-40")
