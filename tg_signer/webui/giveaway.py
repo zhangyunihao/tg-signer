@@ -655,8 +655,11 @@ def format_win_alert(a: dict) -> str:
     if prize:
         # 奖品提到最前：中奖私信前半段常是抽奖说明，奖品埋在末尾时不易看到；
         # 正文里同一条奖品行连同它前面的装饰 emoji（「💰️ 获得奖品：…」）一并
-        # 去掉，避免同一句出现两次、也不残留单独的 emoji
-        text = re.sub(r"\W*" + re.escape(prize), "", text, count=1)
+        # 去掉，避免同一句出现两次、也不残留单独的 emoji。
+        # 奖品按空白切分后用 \s+ 拼接匹配：原文空格数量与提取结果可能不一致
+        # （「奖品: 现金红包」冒号后带空格），直接子串匹配会漏删重复。
+        prize_pat = r"\s+".join(re.escape(part) for part in prize.split())
+        text = re.sub(r"\W*" + prize_pat, "", text, count=1)
         text = " ".join(text.split())
         text = f"{prize}；{text}" if text else prize
     line = f"账号 {a.get('account')} 中奖（@{a.get('bot')}）：{text}（{a.get('time')}）"
@@ -1713,6 +1716,24 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             return _ended_status(tasks.get(name))
         return engine.progress_text() or "运行中"
 
+    def _status_rank(name: str, status: str) -> int:
+        """列表排序权重：运行中（含扫描/停止中）最前，排队中次之。"""
+        if task_running(name):
+            return 1 if status.startswith("排队中") else 0
+        return 2
+
+    def _ordered_task_names() -> List[str]:
+        """运行中/排队中的任务永远置顶；其余置顶任务在前，再按编号大（新建）在前。"""
+        statuses = {name: _status_text(name) for name in tasks}
+        return sorted(
+            tasks,
+            key=lambda n: (
+                _status_rank(n, statuses[n]),
+                0 if (tasks.get(n) or {}).get("pinned") else 1,
+                -(int(n) if str(n).isdigit() else 0),
+            ),
+        )
+
     def _sweep_text(name: str) -> str:
         """中奖消息回扫进度（与频道扫描分开展示），结束后展示上次完成进度。"""
         engine = get_engine(name)
@@ -2390,14 +2411,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 },
             ]
             rows = []
-            for name in sorted(
-                tasks,
-                # 置顶任务在前，其余保持原有「编号大（新建）在前」顺序
-                key=lambda n: (
-                    0 if (tasks.get(n) or {}).get("pinned") else 1,
-                    -(int(n) if str(n).isdigit() else 0),
-                ),
-            ):
+            for name in _ordered_task_names():
                 cfg = tasks[name]
                 source_type = giveaway_source_type(cfg)
                 is_bot_like = source_type in (SOURCE_BOT, SOURCE_WIN)
@@ -2916,6 +2930,16 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                     _seen["n"] = max(_seen["n"], len(log_buf) - 200)
                     continue
                 table = table_ref["table"]
+                # 运行中/排队中的任务需始终置顶：顺序变化（如排队转运行）时整表重绘
+                if table is not None:
+                    try:
+                        current = [str(r.get("name") or "") for r in table.rows]
+                        if current != [str(n) for n in _ordered_task_names()]:
+                            with client:
+                                render_tasks()
+                            table = table_ref["table"]
+                    except Exception:
+                        logger.debug("轮询重建任务列表排序失败", exc_info=True)
                 if table is not None:
                     try:
                         changed = False

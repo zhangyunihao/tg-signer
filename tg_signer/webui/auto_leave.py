@@ -1164,13 +1164,26 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             sts["selected"].discard(key)
         _sync_detail_count(task_id)
 
+    def _has_active_filters() -> bool:
+        filters = detail_refs.get("filters") or {}
+        return any(
+            str(filters.get(k) or "").strip() for k in ("text", "account", "type")
+        )
+
     def _detail_select(task_id: str, all_on: bool) -> None:
         sts = task_states.get(task_id)
         if not sts:
             return
         if all_on:
-            # 只选中当前筛选结果；未筛选时等同于全选
-            sts["selected"].update(r["key"] for r in _filtered_rows(task_id))
+            visible = _filtered_rows(task_id)
+            if _has_active_filters():
+                # 筛选状态下全选=用筛选结果替换勾选，避免与隐藏项并集后被误退出
+                if not visible:
+                    ui.notify("当前筛选没有匹配项", type="info")
+                    return
+                sts["selected"] = {r["key"] for r in visible}
+            else:
+                sts["selected"].update(r["key"] for r in visible)
         else:
             # 全不选始终清空全部勾选，避免筛选状态下隐藏项被误退出
             sts["selected"].clear()
@@ -1734,9 +1747,10 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
         detail_title = ui.label("任务明细").classes(
             "text-lg font-semibold tgs-detail-title"
         )
-        ui.label("默认勾选未命中项；可模糊搜索/筛选后点「退出所选」立即执行。").classes(
-            "text-xs text-gray-500"
-        )
+        ui.label(
+            "默认勾选未命中项；可模糊搜索/筛选后点「退出所选」立即执行。"
+            "筛选状态下「全选」会清空其它勾选，只保留筛选结果。"
+        ).classes("text-xs text-gray-500")
         with ui.expansion("退出规则", icon="help_outline").classes("w-full"):
             ui.label(
                 "命中保护关键字的保持不勾；退出无需二次确认，不可撤销。"
@@ -1767,7 +1781,7 @@ def auto_leave_block(workdir, default_session_dir: str = ".") -> Callable[[], No
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 ui.button("全选", on_click=lambda: _select_current(True)).props(
                     "flat dense"
-                )
+                ).tooltip("筛选状态下仅勾选当前筛选结果，并清空其它勾选")
                 ui.button("全不选", on_click=lambda: _select_current(False)).props(
                     "flat dense"
                 )

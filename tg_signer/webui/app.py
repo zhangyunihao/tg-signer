@@ -93,7 +93,11 @@ from tg_signer.webui.health import (
     show_panel_error,
 )
 from tg_signer.webui.messages import message_center_button
-from tg_signer.webui.random_chat import random_chat_block
+from tg_signer.webui.random_chat import (
+    load_random_chat_group_exclusive,
+    random_chat_block,
+    save_random_chat_group_exclusive,
+)
 from tg_signer.webui.sign import (
     SIGNER_TEMPLATE,
     SignerBlock,
@@ -553,6 +557,9 @@ def _build_dashboard(container) -> None:
             reject_overlap = await run.io_bound(
                 load_reject_account_overlap, state.workdir
             )
+            group_exclusive = await run.io_bound(
+                load_random_chat_group_exclusive, state.workdir
+            )
             with (
                 ui.dialog().props(
                     "transition-show=fade transition-hide=fade"
@@ -582,6 +589,17 @@ def _build_dashboard(container) -> None:
                     reject_overlap_switch = ui.switch(
                         "账号被占用时直接报错（不排队）",
                         value=reject_overlap,
+                    ).classes("w-full")
+                    # 随机发言同群限制：控制不同账号能否在同一群组同时执行
+                    ui.label("随机发言同群限制").classes("text-lg font-semibold mt-2")
+                    ui.label(
+                        "关闭=不同账号可在同一群组同时发言（默认）；开启=同一群组"
+                        "只允许一个账号发言，其余账号按顺序轮流执行，其它任务使用"
+                        "该群组时排队等待。对之后启动的发言任务生效。"
+                    ).classes("text-xs text-gray-500")
+                    group_exclusive_switch = ui.switch(
+                        "同一群组只允许一个账号发言",
+                        value=group_exclusive,
                     ).classes("w-full")
                 with ui.expansion(
                     "自动抽奖参数",
@@ -845,6 +863,11 @@ def _build_dashboard(container) -> None:
                             save_reject_account_overlap,
                             state.workdir,
                             reject_overlap_switch.value,
+                        )
+                        await run.io_bound(
+                            save_random_chat_group_exclusive,
+                            state.workdir,
+                            group_exclusive_switch.value,
                         )
                         await run.io_bound(
                             save_post_skip_keywords,

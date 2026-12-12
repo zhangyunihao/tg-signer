@@ -152,6 +152,60 @@ def test_win_alert_prize_led_and_highlighted(tmp_path):
     assert '<b class="tgs-msg-prize">获得奖品：夜减500优惠券</b>' in message_html(msg)
 
 
+def test_win_prize_bolded_for_bare_prize_label(tmp_path):
+    """@lotteryBa_bot 的「🎁奖品: 现金红包20*1」同样提前并加重展示。"""
+    giveaway.save_win_alerts(
+        tmp_path,
+        [
+            {
+                "account": "扣扣un",
+                "bot": "lotteryBa_bot",
+                "text": (
+                    "🎉🎉 恭喜你，中奖啦~ 🎉🎉\n"
+                    "🎁奖品: 现金红包20*1\n"
+                    "🤖活动链接: https://t.me/xichafuli/3057\n"
+                    "📒领奖说明: 将此中奖信息截图，并发送给 @tangtang775 兑换奖品！"
+                ),
+                "time": "12-11 14:24:54",
+            }
+        ],
+    )
+
+    (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
+    line = msg["text"]
+    assert line.split("：", 1)[1].startswith("奖品: 现金红包20*1")
+    assert line.count("现金红包20*1") == 1
+    assert '<b class="tgs-msg-prize">奖品: 现金红包20*1</b>' in message_html(msg)
+    assert "<b>" not in line
+
+
+def test_win_prize_bolded_for_prize_wei_label(tmp_path):
+    """@shdaoyou_bot 的「奖品为 半价福利（限P）」同样提前并加重，且不吞后半句。"""
+    giveaway.save_win_alerts(
+        tmp_path,
+        [
+            {
+                "account": "沐风dix",
+                "bot": "shdaoyou_bot",
+                "text": (
+                    "沐风，恭喜您，参加抽奖活动「浦东婉柔 半价抽奖」中奖了，"
+                    "奖品为 半价福利（限P），请联系发起人领取奖品。"
+                ),
+                "time": "12-10 14:59:01",
+            }
+        ],
+    )
+
+    (msg,) = [m for m in collect_messages(tmp_path) if m["tag"] == "中奖"]
+    line = msg["text"]
+    assert line.split("：", 1)[1].startswith("奖品为 半价福利（限P）")
+    assert "<b>" not in line
+    html = message_html(msg)
+    assert '<b class="tgs-msg-prize">奖品为 半价福利（限P）</b>' in html
+    # 领奖说明留在奖品高亮之外
+    assert "请联系发起人领取奖品" not in html.split("tgs-msg-prize")[1].split("</b>")[0]
+
+
 def test_win_alert_shows_forward_failures(tmp_path):
     """中奖提醒展示转发失败原因；旧提醒（无该字段）展示保持原样。"""
     giveaway.save_win_alerts(

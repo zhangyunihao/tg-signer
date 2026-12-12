@@ -55,6 +55,34 @@ _GLOBAL_STATUS_CBS: Dict[str, Callable[[bool], None]] = {}
 
 _TASKS_FILE = "random_chat_tasks.json"
 
+# 群组发言互斥锁：{(事件循环, chat_id) -> asyncio.Lock}。
+# 开启全局设置「同一群组只允许一个账号发言」时，同一群组的账号按先后顺序
+# 轮流执行整段发言循环；不同任务使用同一群组时同样排队等待。
+_GROUP_LOCKS: Dict[tuple, asyncio.Lock] = {}
+
+
+def _group_lock(chat_id) -> asyncio.Lock:
+    """取（或创建）某个群组的发言互斥锁；按事件循环区分，避免跨循环复用。"""
+    key = (id(asyncio.get_running_loop()), str(chat_id).strip().lower())
+    lock = _GROUP_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GROUP_LOCKS[key] = lock
+    return lock
+
+
+def load_random_chat_group_exclusive(workdir) -> bool:
+    """全局设置「同一群组只允许一个账号发言」：默认关闭（允许多账号同时发言）。"""
+    try:
+        return bool(state_cache.get_setting(workdir, "random_chat_group_exclusive"))
+    except Exception:
+        return False
+
+
+def save_random_chat_group_exclusive(workdir, val) -> None:
+    """保存「同一群组只允许一个账号发言」，保留文件中其他键。"""
+    state_cache.update_settings(workdir, random_chat_group_exclusive=bool(val))
+
 
 async def stop_all_random_chat_tasks(workdir) -> int:
     """停止当前工作目录下所有运行中的随机发言任务，返回请求停止的数量。"""
@@ -391,6 +419,10 @@ class RandomChatEngine:
         self._recent_key: Optional[str] = None
         # 全局设置「同时扫描账号数」：同时发言的账号上限，0=不限
         self._max_concurrent_accounts: int = 0
+        # 全局设置「同一群组只允许一个账号发言」：开启后账号按顺序轮流发言
+        self._group_exclusive: bool = False
+        # 正在等待本群其它账号结束发言的账号名（供状态列展示）
+        self._group_wait: Optional[str] = None
         # 跨任务账号队列（start() 时填充）
         self._lease: Optional[task_service.LeaseSession] = None
         self._queue_text = ""
@@ -491,6 +523,35 @@ class RandomChatEngine:
         self._queue_text = ""
         return True
 
+    async def _wait_group_slot(
+        self, lock: asyncio.Lock, account: str, log: Callable[[str], None]
+    ) -> bool:
+        """等待本群其它账号结束发言并取得发言槽位。
+
+        返回 False 表示等待期间任务被停止（不持有槽位，无需释放）。
+        """
+        if not lock.locked():
+            await lock.acquire()
+            return True
+        self._group_wait = account
+        log(f"{datetime.now():%H:%M:%S} [等待] {account} 等待本群其它账号结束发言")
+        acquire = asyncio.ensure_future(lock.acquire())
+        stop = asyncio.ensure_future(self._stop.wait())
+        done: set = set()
+        try:
+            done, _pending = await asyncio.wait(
+                {acquire, stop}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            stop.cancel()
+            if acquire not in done:
+                acquire.cancel()
+            self._group_wait = None
+        if acquire in done:
+            log(f"{datetime.now():%H:%M:%S} [开始] {account} 轮到本群发言")
+            return True
+        return False
+
     def progress_text(self) -> Optional[str]:
         """运行中返回带进度的状态文本（如 "运行中 (18/100)"），未运行返回 None
 
@@ -503,6 +564,8 @@ class RandomChatEngine:
             return "停止中"
         if self._queue_text:
             return f"排队中 ({self._queue_text})"
+        if self._group_wait:
+            return f"运行中 (等待本群其它账号发言：{self._group_wait})"
         if self._lock_wait_until is not None:
             remain = max(0, int(self._lock_wait_until - time.monotonic()))
             return f"运行中 (数据库占用 剩{remain}s后重试)"
@@ -533,6 +596,7 @@ class RandomChatEngine:
         recent_key: Optional[str] = None,
         max_concurrent_accounts: int = 0,
         max_queue_entries: int = 0,
+        group_exclusive: bool = False,
     ) -> bool:
         if self.running:
             log("任务已在运行中")
@@ -556,6 +620,8 @@ class RandomChatEngine:
         self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
         self._stop = asyncio.Event()
         self._max_concurrent_accounts = max(0, int(max_concurrent_accounts))
+        self._group_exclusive = bool(group_exclusive)
+        self._group_wait = None
         self._lease = task_service.TaskService.session(
             f"random_chat|{recent_key or id(self)}",
             str(recent_key or "随机发言"),
@@ -613,9 +679,21 @@ class RandomChatEngine:
             log(f"{datetime.now():%H:%M:%S} [删除失败] {account}: {exc}")
 
     async def _account_loop(
-        self, client, account, chat_id, interval, log, delete_after, total_count
+        self,
+        client,
+        account,
+        chat_id,
+        interval,
+        log,
+        delete_after,
+        total_count,
+        on_send_done: Optional[Callable[[], None]] = None,
     ) -> None:
-        """单个账号的发送循环：每条间隔 interval + 随机 0~3 秒"""
+        """单个账号的发送循环：每条间隔 interval + 随机 0~3 秒
+
+        ``on_send_done`` 在停止发送时（延迟删除收尾之前）回调一次，
+        群组互斥模式用它提前释放群组发言槽位。
+        """
         pending_deletes: set = set()
         undelivered: set = set()
         sent = 0
@@ -669,6 +747,13 @@ class RandomChatEngine:
                 except TimeoutError:
                     logger.debug("发送间隔轮询等待超时，继续下一轮发送", exc_info=True)
         finally:
+            # 发送阶段已结束：提前释放群组发言槽位，让下一个账号/任务开始，
+            # 不必等延迟删除收尾（删除只需原消息对象，不影响后续发言）
+            if on_send_done is not None:
+                try:
+                    on_send_done()
+                except Exception:
+                    logger.debug("释放群组发言槽位失败", exc_info=True)
             # 停止发送后，已发出的消息不立即撤回，仍按设定的删除延迟依次自动删除
             if self._stop.is_set() and undelivered:
                 if delete_after:
@@ -887,8 +972,16 @@ class RandomChatEngine:
                     f"同时发言账号上限 {limit}（全局设置），"
                     f"其余 {len(clients) - limit} 个账号排队等待空闲槽位"
                 )
+            # 全局设置「同一群组只允许一个账号发言」：同群账号轮流执行
+            group_lock = _group_lock(chat_id) if self._group_exclusive else None
+            if group_lock is not None and len(clients) > 1:
+                log(
+                    "同一群组只允许一个账号发言（全局设置），"
+                    f"{len(clients)} 个账号按顺序轮流执行"
+                )
 
-            async def _run_account(account, client, _sem=sem) -> None:
+            async def _account_send(account, client, on_done=None, _sem=sem) -> None:
+                kwargs = {} if on_done is None else {"on_send_done": on_done}
                 if _sem is None:
                     await self._account_loop(
                         client,
@@ -898,6 +991,7 @@ class RandomChatEngine:
                         log,
                         delete_after,
                         total_count,
+                        **kwargs,
                     )
                 else:
                     async with _sem:
@@ -909,7 +1003,28 @@ class RandomChatEngine:
                             log,
                             delete_after,
                             total_count,
+                            **kwargs,
                         )
+
+            async def _run_account(account, client, _lock=group_lock) -> None:
+                if _lock is None:
+                    await _account_send(account, client)
+                    return
+                if not await self._wait_group_slot(_lock, account, log):
+                    return
+                released = False
+
+                def _release() -> None:
+                    nonlocal released
+                    if released:
+                        return
+                    released = True
+                    _lock.release()
+
+                try:
+                    await _account_send(account, client, on_done=_release)
+                finally:
+                    _release()
 
             try:
                 # 硬性兜底：即使账号循环因网络异常卡住，到期也强制取消，保证任务不超过上限
@@ -1167,6 +1282,23 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             return _ended_status(tasks.get(name))
         return engine.progress_text() or "运行中"
 
+    def _status_rank(name: str, status: str) -> int:
+        """列表排序权重：运行中最前，排队中次之，其余按编号排序。"""
+        if task_running(name):
+            return 1 if status.startswith("排队中") else 0
+        return 2
+
+    def _ordered_task_names() -> List[str]:
+        """运行中/排队中的任务永远置顶，其余保持「编号大（新建）在前」。"""
+        statuses = {name: _status_text(name) for name in tasks}
+        return sorted(
+            tasks,
+            key=lambda n: (
+                _status_rank(n, statuses[n]),
+                -(int(n) if str(n).isdigit() else 0),
+            ),
+        )
+
     async def remove_task(name: str) -> None:
         engine = get_engine(name)
         if engine is not None and engine.running:
@@ -1251,6 +1383,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             recent_key=str(name),
             max_concurrent_accounts=load_account_parallel_limit(workdir),
             max_queue_entries=task_service.TaskService.queue_cap(workdir),
+            group_exclusive=load_random_chat_group_exclusive(workdir),
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
@@ -1410,11 +1543,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 },
             ]
             rows = []
-            for name in sorted(
-                tasks,
-                key=lambda n: int(n) if str(n).isdigit() else 0,
-                reverse=True,
-            ):
+            for name in _ordered_task_names():
                 cfg = tasks[name]
                 running_now = task_running(name)
                 start_ts = cfg.get("_start_ts")
@@ -1744,8 +1873,18 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 if _sync_tasks_from_disk():
                     with client:
                         render_tasks()
-                # 刷新运行中任务的进度状态列（如 "运行中 (18/100)"）与实时执行时长
+                # 运行中/排队中的任务需始终置顶：顺序变化（如排队转运行）时整表重绘
                 table = table_ref["table"]
+                if table is not None:
+                    try:
+                        current = [str(r.get("name") or "") for r in table.rows]
+                        if current != [str(n) for n in _ordered_task_names()]:
+                            with client:
+                                render_tasks()
+                            table = table_ref["table"]
+                    except Exception:
+                        logger.debug("轮询重建任务列表排序失败", exc_info=True)
+                # 刷新运行中任务的进度状态列（如 "运行中 (18/100)"）与实时执行时长
                 if table is not None:
                     try:
                         changed = False

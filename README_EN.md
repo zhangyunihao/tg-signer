@@ -90,6 +90,7 @@ The same menu also contains: **Work Directory** (switch/view the `.signer` data 
 - "新增任务" form: accounts (multi-select), target group (chat_id / @username, or pick from recent chats — groups only), send interval, delete delay, messages per account
 - Tasks start on creation, run in parallel, and support "start / stop / copy / delete"; task configs persist and are restored after refresh or restart
 - Per-account timing: actual interval = configured seconds + random 0–3 s, sending a random line from the built-in 200-line corpus
+- Whether different accounts may chat in the same group at the same time is controlled by the "only one account per group" switch in Settings: off by default (accounts run concurrently); when on, accounts targeting the same group take turns and other tasks using that group wait in queue
 - Delete delay 0/empty means no deletion; otherwise the message is recalled after N seconds; stopping a task recalls remaining messages with their delays
 - The shared log area at the bottom shows all task logs with a `[#task-id]` prefix
 

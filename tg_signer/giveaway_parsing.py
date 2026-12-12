@@ -172,17 +172,25 @@ WIN_PERSONAL_RE = re.compile(
 # 中奖奖品为站内虚拟积分（「嫩妹币」「花币」）时不认定为有效中奖（用户明确
 # 不关注此类奖励）：只按奖品行判断，避免说明段提及虚拟积分被误过滤
 WIN_IGNORE_PRIZE_RE = re.compile(
-    r"(?:中奖奖品|中得奖品|获得奖品|赢得了?奖品)[：:][^\n]*(?:嫩妹币|花币)"
+    r"(?:中奖奖品|中得奖品|获得奖品|赢得了?奖品|奖品)[：:][^\n]*(?:嫩妹币|花币)"
+    r"|奖品为[^，。；\n]*(?:嫩妹币|花币)"
 )
 
 
-# 中奖消息里的奖品行（如「中奖奖品：18.8」「获得奖品：夜减500优惠券」）：
-# 消息中心据此把奖品加重展示，提醒文案也把奖品提到最前。奖品值可能紧跟冒号 /
-# 冒号后空一格，也可能换行写在下一行（@Lottery8Bot「…您赢得了奖品:」换行后
-# 才是「🎁 500元优惠券」），故值先取同行、为空再取下一行。
+# 中奖消息里的奖品行（如「中奖奖品：18.8」「获得奖品：夜减500优惠券」
+# 「🎁奖品: 现金红包20*1」）：消息中心据此把奖品加重展示，提醒文案也把奖品
+# 提到最前。奖品值可能紧跟冒号 / 冒号后空一格，也可能换行写在下一行
+# （@Lottery8Bot「…您赢得了奖品:」换行后才是「🎁 500元优惠券」），故值先取
+# 同行、为空再取下一行。@lotteryBa_bot 只写「奖品:」不带中奖/获得等前缀，
+# 故「奖品」也单列为标签（排在最后，让更长的标签优先匹配）。
 WIN_PRIZE_RE = re.compile(
-    r"(?:中奖奖品|中得奖品|获得奖品|赢得了?奖品)\s*[：:][ \t]*(?P<value>[^\n]*)"
+    r"(?:中奖奖品|中得奖品|获得奖品|赢得了?奖品|奖品)\s*[：:][ \t]*(?P<value>[^\n]*)"
 )
+
+# 不带冒号、直接写「奖品为 X」的句式（@shdaoyou_bot「…中奖了，奖品为 半价福利
+# （限P），请联系发起人领取奖品」）：奖品值截到第一个逗号/分号/句号/感叹号为止，
+# 避免把后半句的领奖说明一起当成奖品。
+WIN_PRIZE_IS_RE = re.compile(r"奖品为\s*[：:]?\s*(?P<value>[^\n，。；,;！!]*)")
 
 
 def extract_win_prize(raw: str) -> str:
@@ -191,16 +199,20 @@ def extract_win_prize(raw: str) -> str:
     返回值按消息中心展示用的单行形式拼装（换行归一为空格），保证能在
     format_win_alert 压平后的正文中作为子串命中并加重。
     """
-    match = WIN_PRIZE_RE.search(raw or "")
+    raw = raw or ""
+    match = WIN_PRIZE_RE.search(raw)
     if match is None:
-        return ""
+        match = WIN_PRIZE_IS_RE.search(raw)
+        if match is None or not match.group("value").strip():
+            return ""
+        return " ".join(match.group(0).split())
     value = match.group("value").strip()
     label = match.group(0)[: match.start("value") - match.start()].rstrip()
     if value:
-        # 值与标签同行：按原文拼接（冒号后无空格）
-        return " ".join(f"{label}{value}".split())
+        # 值与标签同行：保留原文里冒号后的空格写法，避免提醒文案去重时对不上
+        return " ".join(match.group(0).split())
     # 冒号后换行：取下一行非空内容作为奖品值，拼接时补一个空格对齐压平后的正文
-    for line in (raw or "")[match.end() :].splitlines():
+    for line in raw[match.end() :].splitlines():
         line = line.strip()
         if line:
             return " ".join(f"{label} {line}".split())

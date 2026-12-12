@@ -2379,6 +2379,131 @@ def test_click_timeout_sets_bot_retry_cooldown(tmp_path, monkeypatch):
     assert not state.has("acc", "ConfirmBot", "r1")
 
 
+def test_click_timeout_confirmed_by_edited_card(tmp_path, monkeypatch):
+    """回调超时但 bot 原地编辑了被点击的卡片（正文/按钮变「已参与」）：
+    属于本次点击生效的凭据，必须记参与成功，不能显示未参与。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    async def _nosleep(*a, **k):
+        pass
+
+    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
+    engine, _state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+
+    class _TimeoutClickClient(_CallbackClient):
+        async def request_callback_answer(self, chat_id, message_id, callback_data):
+            raise RuntimeError(
+                "网络请求 request_callback_answer 超时（45 秒，网络异常）"
+            )
+
+    card = _msg(
+        text="请确认参与抽奖",
+        buttons=[[_btn("✅ 确认参与", callback_data="confirm_1")]],
+        id=8080,
+    )
+    client = _TimeoutClickClient(bot_users={"lotteryBa_bot"})
+    client.history = [
+        _msg(
+            text="请确认参与抽奖\n✅ 参与成功，抽奖编号：L8080",
+            buttons=[[_btn("✅ 已参与", callback_data="confirm_1")]],
+            id=8080,
+        ),
+        card,
+    ]
+    completed, reason = asyncio.run(
+        engine._click_confirm("acc", client, "lotteryBa_bot", card, "r1")
+    )
+    assert completed is True
+    assert reason == ""
+    assert any("参与成功" in line for line in logs)
+    assert not engine._click_failed_paused("acc", "lotteryBa_bot")
+
+
+def test_click_timeout_confirmed_by_participation_message(tmp_path, monkeypatch):
+    """回调超时后 bot 补发「参与成功」新消息（非「参加抽奖成功」字样）：
+    旧兜底只认 SIGNUP_SUCCESS_RE，会把实际成功误报成未参与。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    async def _nosleep(*a, **k):
+        pass
+
+    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
+    engine, _state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+
+    class _TimeoutClickClient(_CallbackClient):
+        async def request_callback_answer(self, chat_id, message_id, callback_data):
+            raise RuntimeError(
+                "网络请求 request_callback_answer 超时（45 秒，网络异常）"
+            )
+
+    card = _msg(
+        text="请确认参与抽奖",
+        buttons=[[_btn("✅ 确认参与", callback_data="confirm_1")]],
+        id=8081,
+    )
+    client = _TimeoutClickClient(bot_users={"lotteryBa_bot"})
+    client.history = [
+        _msg(text="✅ 参与成功！抽奖编号：L8081", id=8082),
+        card,
+    ]
+    completed, reason = asyncio.run(
+        engine._click_confirm("acc", client, "lotteryBa_bot", card, "r1")
+    )
+    assert completed is True
+    assert reason == ""
+    assert any("参与成功" in line for line in logs)
+
+
+def test_click_timeout_retry_popup_already_participated(tmp_path, monkeypatch):
+    """首次点击超时、实际已参与：二次点击同一按钮返回「已参与」弹窗，
+    按成功处理并停止重试（不再显示未参与）。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    import tg_signer.giveaway_core as gc
+
+    async def _nosleep(*a, **k):
+        pass
+
+    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
+    engine, _state = _engine(tmp_path)
+    logs: list = []
+    engine.log = logs.append
+
+    class _TimeoutThenParticipatedClient(_CallbackClient):
+        async def request_callback_answer(self, chat_id, message_id, callback_data):
+            self.callback_clicks.append((chat_id, message_id, callback_data))
+            if len(self.callback_clicks) == 1:
+                raise RuntimeError(
+                    "网络请求 request_callback_answer 超时（45 秒，网络异常）"
+                )
+            return SimpleNamespace(message="您已参与过该抽奖，无需重复参与")
+
+    card = _msg(
+        text="请确认参与抽奖",
+        buttons=[[_btn("✅ 确认参与", callback_data="confirm_1")]],
+        id=8082,
+    )
+    client = _TimeoutThenParticipatedClient(bot_users={"lotteryBa_bot"})
+    client.history = [card]
+    completed, reason = asyncio.run(
+        engine._click_confirm("acc", client, "lotteryBa_bot", card, "r1")
+    )
+    assert completed is True
+    assert reason == ""
+    assert len(client.callback_clicks) == 2
+    assert any("参与成功" in line for line in logs)
+    assert not engine._click_failed_paused("acc", "lotteryBa_bot")
+
+
 def test_click_flood_not_recorded_as_success(tmp_path, monkeypatch):
     """确认按钮点击触发 FLOOD_WAIT：不能走成功路径记「已参与」——
     那会覆盖 _record_flood 刚写入的 flood_wait 冷却记录，造成永久假成功。"""
@@ -4658,6 +4783,10 @@ def test_check_win_message_ignores_huabi_prize(tmp_path):
         "🔑 校验码：tJzqkCiBmwIoXacEcFsHtFYw"
     )
     assert WIN_IGNORE_PRIZE_RE.search(real)
+    # @lotteryBa_bot 只写「🎁奖品:」不带中奖/获得前缀，奖品为花币时同样过滤
+    assert WIN_IGNORE_PRIZE_RE.search("🎁奖品: 花币100")
+    # 领奖说明里的「兑换奖品！」不是奖品行，不误伤
+    assert not WIN_IGNORE_PRIZE_RE.search("📒领奖说明: 兑换奖品！开奖7天内兑奖")
 
     engine, _state = _engine(tmp_path)
     client = FakeClient(bot_users={"LotteryBestBot"})

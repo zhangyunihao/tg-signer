@@ -387,6 +387,29 @@ def _is_transport_flood(exc: BaseException) -> bool:
     return any(k in msg for k in ("transport flood", "429", "please slow down"))
 
 
+def _button_texts(message: Any) -> set:
+    """消息内联按钮文案集合（用于比较 bot 是否把按钮改成「已参加」）。"""
+    markup = getattr(message, "reply_markup", None)
+    return {
+        str(getattr(btn, "text", "") or "")
+        for row in getattr(markup, "inline_keyboard", None) or []
+        for btn in row or []
+    }
+
+
+def _text_says_click_success(text: str) -> bool:
+    """点击后 bot 的回复/弹窗/被编辑卡片是否明确表示参与成功。
+
+    口径与弹窗一致（已参加/已参与/参与成功/报名成功…），但排除
+    「已参与人数」这类统计文案，以及「参与失败」类明确失败提示。
+    """
+    if not text or _POPUP_FAILED_RE.search(text):
+        return False
+    if "已参与人数" in text or "已参加人数" in text:
+        return False
+    return bool(_POPUP_SUCCESS_RE.search(text))
+
+
 def _is_win_text(text: str) -> bool:
     """文本是否具备个人中奖特征（开奖公告与虚拟积分奖品不算）。"""
     if not text or not WIN_MESSAGE_RE.search(text):
@@ -6009,11 +6032,20 @@ class GiveawayEngine:
             # 网络超时（如 @Lottery_2_bot 首次报名要逐个校验多个频道身份，
             # 回调答复常超过 15 秒而抛超时）：点击可能已在 bot 侧生效，
             # bot 稍后会补发「参加抽奖成功…」新消息。直接按失败处理会漏记
-            # 参与并进入冷却，日志显示未参与但实际已报名，故先短轮询核对。
-            if self._is_network_timeout(exc) and await self._confirm_after_timeout(
-                account, client, username, message
-            ):
-                return True, True, ""
+            # 参与并进入冷却，日志显示未参与但实际已报名，故先短轮询核对；
+            # 仍无凭据时再点一次同一按钮拿明确答复（@lotteryBa_bot 这类
+            # 慢 bot 第一次答复超时、实际已参与，二次点击会立刻回「已参与」
+            # 弹窗，避免把成功误报成失败）。
+            if self._is_network_timeout(exc):
+                if await self._confirm_after_timeout(
+                    account, client, username, message
+                ):
+                    return True, True, ""
+                retried = await self._retry_confirm_after_timeout(
+                    account, client, username, message, btn, candidates, param
+                )
+                if retried is not None:
+                    return True, retried[0], retried[1]
             # 非限流异常（超时/网络抖动/RPC 偶发故障）：按钮点击实际没成功，
             # 必须返回 completed=False，让上层走 _handle_join_blocked 归还
             # 名额并保留重试可能。绝不能记「已参与」持久化记录，否则下一轮
@@ -6088,9 +6120,13 @@ class GiveawayEngine:
         @Lottery_2_bot 这类 bot 首次报名要逐个校验多个频道成员身份，
         GetBotCallbackAnswer 常要 10 秒以上，超过客户端超时直接抛错；
         但点击在 bot 侧已生效，稍后会发「参加抽奖成功…抽奖编号…」。
-        只认被点击消息之后的新消息，避免把历史成功误当本次结果。
+        只认被点击消息之后的新消息，避免把历史成功误当本次结果；
+        bot 也可能原地编辑被点击的卡片（按钮改成「已参加」、正文补
+        「参与成功」），同一条消息的内容变化同样是本次点击生效的凭据。
         """
         clicked_id = int(getattr(message, "id", 0) or 0)
+        clicked_text = _message_text(message) or ""
+        clicked_buttons = _button_texts(message)
         # 慢校验 bot 的回调答复本身可能要数十秒，成功消息来得更晚，
         # 核对窗口相应放宽（短 bot 仍用 4×3 秒，避免无谓空等）
         if bot_policy(username).callback_timeout is not None:
@@ -6099,19 +6135,101 @@ class GiveawayEngine:
             attempts, interval = 4, 3.0
         for _ in range(attempts):
             await asyncio.sleep(interval)
+            if self._stop is not None and self._stop.is_set():
+                return False
             try:
-                async for item in client.get_chat_history(username, limit=4):
+                async for item in client.get_chat_history(username, limit=6):
                     if getattr(item, "outgoing", False):
                         continue
-                    if int(getattr(item, "id", 0) or 0) <= clicked_id:
+                    item_id = int(getattr(item, "id", 0) or 0)
+                    text = _message_text(item) or ""
+                    if item_id == clicked_id:
+                        # 被点击卡片被 bot 原地编辑：正文出现成功文案，或
+                        # 按钮被改成「已参加/已参与」，都说明点击已生效
+                        buttons = _button_texts(item)
+                        edited = text != clicked_text or buttons != clicked_buttons
+                        if edited and (
+                            _text_says_click_success(text)
+                            or any(
+                                _text_says_click_success(btn)
+                                for btn in buttons - clicked_buttons
+                            )
+                        ):
+                            flat = " ".join(str(text).split())[:40]
+                            self.log(
+                                f"@{username} 参与成功"
+                                f"（{flat or '按钮已变更为已参与'}）"
+                            )
+                            return True
                         continue
-                    if reply_says_signup_success(item):
-                        flat = " ".join(str(_message_text(item) or "").split())[:40]
+                    if item_id <= clicked_id:
+                        continue
+                    if reply_says_signup_success(item) or _text_says_click_success(
+                        text
+                    ):
+                        flat = " ".join(str(text).split())[:40]
                         self.log(f"@{username} 参与成功（{flat}）")
                         return True
             except Exception:
                 logger.debug("点击超时后核对 bot 回复失败", exc_info=True)
         return False
+
+    async def _retry_confirm_after_timeout(
+        self,
+        account: str,
+        client: Any,
+        username: str,
+        message: Any,
+        btn: Any,
+        candidates: List[Any],
+        param: str = "",
+    ) -> Optional[Tuple[bool, str]]:
+        """超时后再点一次同一回调按钮，返回（是否完成，未完成原因）。
+
+        首次点击超时多半只是 bot 的答复没在时限内回来（点击已在 bot 侧
+        生效）：此时二次点击通常立刻返回「已参与/参与成功」弹窗，能把
+        「实际已报名、界面显示未参与」的假失败纠正过来。若首次点击确实
+        没生效，这次点击就是一次正常报名。两次都拿不到明确结果才按失败
+        处理。返回 None 表示仍无法判定，交给失败兜底与冷却。
+        """
+        await asyncio.sleep(3)
+        if self._stop is not None and self._stop.is_set():
+            return None
+        try:
+            answer = await client.request_callback_answer(
+                chat_id=username,
+                message_id=message.id,
+                callback_data=btn.callback_data,
+            )
+        except Exception as exc:
+            if self._record_flood(
+                account, username, "", "", exc, label="重试点击确认按钮"
+            ):
+                return False, "点击确认按钮触发限流（该 bot 已进入冷却）"
+            logger.debug("超时后重试点击确认按钮失败", exc_info=True)
+            return None
+        popup = callback_answer_text(answer)
+        if popup and _POPUP_ENDED_RE.search(popup):
+            self.log(
+                f"[{account}] @{username} 弹窗提示「{popup[:40]}」，"
+                "抽奖已结束，跳过后续跟进"
+            )
+            return False, CONFIRM_REASON_ENDED
+        if popup and _POPUP_FAILED_RE.search(popup):
+            self.log(f"@{username} 参与未成功（弹窗：{popup[:40]}）")
+            return False, "点击后参与未成功（发言数/反馈数等条件未达标）"
+        if popup and _text_says_click_success(popup):
+            self.log(f"@{username} 参与成功（弹窗：{popup[:40]}）")
+            return True, ""
+        if popup and JOIN_REQUIRED_POPUP_RE.search(popup):
+            self.log(f"@{username} 参与条件未满足（弹窗：{popup[:40]}）")
+            return False, "参与条件未满足（未加入指定对象），未参与成功"
+        completed = await self._verify_after_click(
+            account, client, username, candidates, param=param
+        )
+        if completed:
+            return True, ""
+        return False, "点击后 bot 未确认参与（仍要求加入或未回复）"
 
     async def _wait_signup_success(
         self, account: str, client: Any, username: str
