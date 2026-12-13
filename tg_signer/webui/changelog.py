@@ -24,6 +24,11 @@ class ReleaseNote:
 # 版本从新到旧排列；首条为最近的变更记录
 RELEASES: tuple[ReleaseNote, ...] = (
     ReleaseNote(
+        "1.0.183",
+        "2026-12-14",
+        ("随机发言备忘录恢复为纯文本输入框，撤销逐行展示与完成行删除线",),
+    ),
+    ReleaseNote(
         "1.0.182",
         "2026-12-14",
         (

@@ -1870,68 +1870,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             )
         )
 
-    def _memo_line_done(line: str) -> bool:
-        """行内含「已发/总数」且两数相等（如 118/118）视为已完成。"""
-        match = re.search(r"(\d+)\s*/\s*(\d+)", line)
-        if match is None:
-            return False
-        sent, total = int(match.group(1)), int(match.group(2))
-        return total > 0 and sent == total
-
-    memo_editing = {"value": False}
-
-    with ui.card().classes("w-full relative"):
-        # 编辑/完成按钮浮在卡片右上角：不占一行高度，正文直接从顶部开始
-        memo_edit_btn = (
-            ui.button(icon="edit")
-            .props("flat round dense color=primary")
-            .classes("absolute top-1 right-1 z-10")
-        )
-        memo_edit_btn.tooltip("编辑备忘录")
-        memo_view = ui.column().classes("w-full gap-1 pr-9")
-        memo_input = (
-            ui.textarea(
-                placeholder="随手记录，内容自动保存",
-                value=memo_text["value"],
-            )
-            .classes("w-full")
-            .props('borderless autogrow input-style="min-height: 60vh"')
-            .on_value_change(_on_memo_change)
-            .on("blur", lambda _e: _flush_memo())
-        )
-        memo_input.set_visibility(False)
-
-    def _render_memo_view() -> None:
-        """按行渲染备忘录：已完成的 x/x 行整行加删除线。"""
-        memo_view.clear()
-        with memo_view:
-            text = memo_text["value"]
-            if not text.strip():
-                ui.label("随手记录，内容自动保存").classes("text-sm text-gray-400")
-                return
-            for line in text.splitlines():
-                if not line.strip():
-                    ui.element("div").classes("h-2")
-                    continue
-                label = ui.label(line).classes(
-                    "text-sm leading-relaxed whitespace-pre-wrap break-words w-full"
-                )
-                if _memo_line_done(line):
-                    label.style("text-decoration: line-through")
-
-    def _set_memo_editing(editing: bool) -> None:
-        memo_editing["value"] = editing
-        memo_edit_btn.props(f"icon={'check' if editing else 'edit'}")
-        memo_view.set_visibility(not editing)
-        memo_input.set_visibility(editing)
-        if not editing:
-            _flush_memo()
-            _render_memo_view()
-
-    memo_edit_btn.on("click", lambda _e: _set_memo_editing(not memo_editing["value"]))
-    _render_memo_view()
-    if not memo_text["value"].strip():
-        _set_memo_editing(True)
+    with ui.card().classes("w-full"):
+        ui.textarea(
+            placeholder="随手记录，内容自动保存",
+            value=memo_text["value"],
+        ).classes("w-full").props("borderless autogrow").on_value_change(
+            _on_memo_change
+        ).on("blur", lambda _e: _flush_memo())
 
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
