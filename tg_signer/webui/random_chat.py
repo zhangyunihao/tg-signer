@@ -387,6 +387,10 @@ class RandomChatEngine:
     # 最近已抽到的条数：该窗口内的语料不再重复抽取（窗口跨账号共享）
     RECENT_WINDOW = 30
 
+    # 每抽到多少条语料落盘一次：窗口在内存里推进，攒够一批再统一写回，
+    # 避免每条消息都在事件循环上做一次「读整文件 → 改 → 写整文件」
+    RECENT_FLUSH_EVERY = 10
+
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
         self._stop: Optional[asyncio.Event] = None
@@ -414,6 +418,9 @@ class RandomChatEngine:
         self.using_custom_pool: bool = False
         # 最近抽到的语料（按抽取顺序），窗口内的条目不再重复抽取
         self._recent: Deque[str] = deque(maxlen=self.RECENT_WINDOW)
+        # 未落盘的抽取条数与落盘在途标记：攒够一批再统一写盘
+        self._recent_dirty: int = 0
+        self._recent_flushing: bool = False
         # 落盘位置与键：同一任务跨运行共享最近窗口；为空表示不落盘
         self._recent_path: Optional[Path] = None
         self._recent_key: Optional[str] = None
@@ -428,7 +435,12 @@ class RandomChatEngine:
         self._queue_text = ""
 
     def _pick_text(self) -> str:
-        """从语库中抽取一条，避开最近 RECENT_WINDOW 次已抽到的条目"""
+        """从语库中抽取一条，避开最近 RECENT_WINDOW 次已抽到的条目
+
+        只推进内存窗口，不做文件 IO：每条消息都读改写共享 JSON 会在事件
+        循环上阻塞（手机上单次可达数秒，整页随之冻结），落盘交给
+        :meth:`_flush_recent` 在后台线程按批完成。
+        """
         recent = set(self._recent)
         candidates = [p for p in self.pool if p not in recent]
         if not candidates:
@@ -436,12 +448,14 @@ class RandomChatEngine:
             candidates = self.pool
         text = random.choice(candidates)
         self._recent.append(text)
-        self._save_recent()
+        self._recent_dirty += 1
+        if self._recent_dirty >= self.RECENT_FLUSH_EVERY:
+            self._schedule_recent_flush()
         return text
 
     def _load_recent(
         self,
-    ) -> List[str]:  # tgs-io-allow: 随机发言记录为小 JSON，任务启动/收尾时读写
+    ) -> List[str]:  # tgs-io-allow: 任务启动时读一次，调用方已放到线程执行
         """从落盘文件读取该任务的最近语料；文件缺失/损坏时返回空列表"""
         if self._recent_path is None or self._recent_key is None:
             return []
@@ -459,23 +473,56 @@ class RandomChatEngine:
 
     def _save_recent(
         self,
-    ) -> None:  # tgs-io-allow: 随机发言记录为小 JSON，任务启动/收尾时读写
-        """把最近窗口写回落盘文件，保留其他任务的记录"""
+    ) -> None:  # tgs-io-allow: 任务收尾/攒批时写一次，调用方已放到线程执行
+        """把最近窗口写回落盘文件，保留其他任务的记录
+
+        多个任务共用一个 JSON，读改写过程加跨进程文件锁，避免并发落盘时
+        互相覆盖掉对方任务键。
+        """
         if self._recent_path is None or self._recent_key is None:
             return
-        data = {}
+        values = list(self._recent)
         try:
-            if self._recent_path.exists():
-                loaded = json.loads(self._recent_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-        except Exception:
-            logger.debug("读取随机发言近期语料失败，将覆盖写入", exc_info=True)
-        data[self._recent_key] = list(self._recent)
-        try:
-            atomic_write_json(self._recent_path, data)
+            with file_lock(self._recent_path):
+                data = {}
+                try:
+                    if self._recent_path.exists():
+                        loaded = json.loads(
+                            self._recent_path.read_text(encoding="utf-8")
+                        )
+                        if isinstance(loaded, dict):
+                            data = loaded
+                except Exception:
+                    logger.debug("读取随机发言近期语料失败，将覆盖写入", exc_info=True)
+                data[self._recent_key] = values
+                atomic_write_json(self._recent_path, data)
         except Exception:
             logger.debug("保存随机发言近期语料失败", exc_info=True)
+
+    async def _flush_recent(self) -> None:
+        """把当前最近窗口写回磁盘；文件 IO 全部在后台线程完成。"""
+        self._recent_dirty = 0
+        try:
+            if self._recent_path is not None and self._recent_key is not None:
+                await asyncio.to_thread(self._save_recent)
+        except Exception:
+            logger.debug("后台落盘随机发言近期语料失败", exc_info=True)
+        finally:
+            self._recent_flushing = False
+            # 落盘期间又抽到了新语料：补一次，保证收尾时窗口是最新的
+            if self._recent_dirty:
+                self._schedule_recent_flush()
+
+    def _schedule_recent_flush(self) -> None:
+        """调度一次后台落盘；已有落盘在途或没有落盘目标时直接跳过。"""
+        if self._recent_flushing or self._recent_path is None:
+            return
+        self._recent_flushing = True
+        try:
+            asyncio.create_task(self._flush_recent())
+        except RuntimeError:
+            # 事件循环已关闭（进程退出阶段）：放弃这次落盘，不影响任务结果
+            self._recent_flushing = False
 
     @property
     def running(self) -> bool:
@@ -615,7 +662,13 @@ class RandomChatEngine:
         # 最近窗口落盘：按任务键读写，任务重启后继续沿用
         self._recent_path = Path(recent_path) if recent_path else None
         self._recent_key = recent_key
-        self._recent = deque(self._load_recent(), maxlen=self.RECENT_WINDOW)
+        # 读盘放到线程：工作目录可能在慢速存储上，同步读会把事件循环整段
+        # 冻住（进而触发 socket 心跳超时、页面重连重建）
+        self._recent = deque(
+            await asyncio.to_thread(self._load_recent), maxlen=self.RECENT_WINDOW
+        )
+        self._recent_dirty = 0
+        self._recent_flushing = False
         # 截止时间按轮次在 _loop 内重设；这里先给首轮一个上限
         self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
         self._stop = asyncio.Event()
@@ -644,6 +697,9 @@ class RandomChatEngine:
         )
         if on_finish is not None:
             self._task.add_done_callback(lambda _t: on_finish())
+        # 任务收尾（自然跑完/停止/异常退出）统一补一次落盘，因此运行期间
+        # 只有「攒够一批」才会写盘
+        self._task.add_done_callback(lambda _t: self._schedule_recent_flush())
         return True
 
     async def stop(self) -> None:
@@ -1824,20 +1880,22 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
     memo_editing = {"value": False}
 
-    with ui.card().classes("w-full"):
-        with ui.row().classes("w-full items-center justify-end gap-1 no-wrap"):
-            memo_edit_btn = ui.button(icon="edit").props(
-                "flat round dense color=primary"
-            )
-            memo_edit_btn.tooltip("编辑备忘录")
-        memo_view = ui.column().classes("w-full gap-1")
+    with ui.card().classes("w-full relative"):
+        # 编辑/完成按钮浮在卡片右上角：不占一行高度，正文直接从顶部开始
+        memo_edit_btn = (
+            ui.button(icon="edit")
+            .props("flat round dense color=primary")
+            .classes("absolute top-1 right-1 z-10")
+        )
+        memo_edit_btn.tooltip("编辑备忘录")
+        memo_view = ui.column().classes("w-full gap-1 pr-9")
         memo_input = (
             ui.textarea(
                 placeholder="随手记录，内容自动保存",
                 value=memo_text["value"],
             )
             .classes("w-full")
-            .props("borderless autogrow")
+            .props('borderless autogrow input-style="min-height: 60vh"')
             .on_value_change(_on_memo_change)
             .on("blur", lambda _e: _flush_memo())
         )
