@@ -2637,7 +2637,7 @@ class TaskRunnerBlock:
             self.account_select.value = valid or accounts
             self.account_select.update()
         self.dialog.open()
-        ui.notify("已复制任务参数，可调整后点击「执行」", type="positive")
+        # 参数已回填到弹窗，弹窗本身就是"复制成功"的反馈，不再额外弹提示
 
     def _stop_run(self, record_id: str) -> tuple[str, Optional[dict]]:
         """同步停止（组合任务等既有调用方使用），阻塞当前线程直至进程退出。

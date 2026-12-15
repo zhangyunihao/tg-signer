@@ -4420,8 +4420,6 @@ class ComboTaskBlock:
         self._new_task_starting = False
         self.new_task_start_btn.enable()
         self.new_task_dialog.open()
-        if template:
-            ui.notify("已复制任务参数，可调整后点击「启动」", type="positive")
 
     async def _start_new_task(self) -> None:
         """启动组合任务：连点两次只启动一次，避免重复下发。"""

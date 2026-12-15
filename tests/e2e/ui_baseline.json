@@ -7,10 +7,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 216,
-    "htmlBytes": 97777,
-    "textLength": 190,
-    "bodyTextLength": 190
+    "nodeCount": 230,
+    "htmlBytes": 105735,
+    "textLength": 214,
+    "bodyTextLength": 214
   },
   "360x740::main-combo": {
     "docScrollWidth": 360,
@@ -20,8 +20,8 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 139,
-    "htmlBytes": 91812,
+    "nodeCount": 140,
+    "htmlBytes": 98158,
     "textLength": 82,
     "bodyTextLength": 82
   },
@@ -33,10 +33,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 157,
-    "htmlBytes": 98035,
-    "textLength": 297,
-    "bodyTextLength": 297
+    "nodeCount": 160,
+    "htmlBytes": 101499,
+    "textLength": 349,
+    "bodyTextLength": 349
   },
   "360x740::main-leave": {
     "docScrollWidth": 360,
@@ -46,10 +46,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 160,
-    "htmlBytes": 93633,
-    "textLength": 98,
-    "bodyTextLength": 98
+    "nodeCount": 168,
+    "htmlBytes": 100722,
+    "textLength": 142,
+    "bodyTextLength": 347
   },
   "360x740::main-giveaway": {
     "docScrollWidth": 360,
@@ -59,10 +59,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 158,
-    "htmlBytes": 94448,
-    "textLength": 182,
-    "bodyTextLength": 182
+    "nodeCount": 166,
+    "htmlBytes": 101897,
+    "textLength": 388,
+    "bodyTextLength": 388
   },
   "360x740::messages": {
     "docScrollWidth": 360,
@@ -72,10 +72,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 104,
-    "htmlBytes": 53913,
-    "textLength": 101,
-    "bodyTextLength": 101
+    "nodeCount": 102,
+    "htmlBytes": 58705,
+    "textLength": 93,
+    "bodyTextLength": 93
   },
   "360x740::combo-progress": {
     "docScrollWidth": 360,
@@ -85,10 +85,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 63,
-    "htmlBytes": 48407,
-    "textLength": 36,
-    "bodyTextLength": 36
+    "nodeCount": 69,
+    "htmlBytes": 51219,
+    "textLength": 49,
+    "bodyTextLength": 49
   },
   "360x740::menu-configs": {
     "docScrollWidth": 360,
@@ -98,10 +98,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 522,
-    "htmlBytes": 285300,
-    "textLength": 794,
-    "bodyTextLength": 794
+    "nodeCount": 523,
+    "htmlBytes": 291552,
+    "textLength": 818,
+    "bodyTextLength": 818
   },
   "360x740::menu-settings": {
     "docScrollWidth": 360,
@@ -111,10 +111,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 276,
-    "htmlBytes": 107452,
-    "textLength": 788,
-    "bodyTextLength": 788
+    "nodeCount": 365,
+    "htmlBytes": 122841,
+    "textLength": 672,
+    "bodyTextLength": 672
   },
   "360x740::menu-users": {
     "docScrollWidth": 360,
@@ -124,10 +124,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 202,
-    "htmlBytes": 101026,
-    "textLength": 488,
-    "bodyTextLength": 488
+    "nodeCount": 203,
+    "htmlBytes": 107273,
+    "textLength": 522,
+    "bodyTextLength": 522
   },
   "360x740::menu-stats": {
     "docScrollWidth": 360,
@@ -137,10 +137,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 112,
-    "htmlBytes": 58303,
-    "textLength": 186,
-    "bodyTextLength": 186
+    "nodeCount": 124,
+    "htmlBytes": 61401,
+    "textLength": 222,
+    "bodyTextLength": 222
   },
   "360x740::menu-logs": {
     "docScrollWidth": 360,
@@ -150,10 +150,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 276,
-    "htmlBytes": 110308,
-    "textLength": 2625,
-    "bodyTextLength": 2625
+    "nodeCount": 277,
+    "htmlBytes": 116560,
+    "textLength": 2649,
+    "bodyTextLength": 2649
   },
   "360x740::add-leave": {
     "docScrollWidth": 360,
@@ -163,10 +163,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 242,
-    "htmlBytes": 102998,
-    "textLength": 489,
-    "bodyTextLength": 489
+    "nodeCount": 250,
+    "htmlBytes": 110110,
+    "textLength": 556,
+    "bodyTextLength": 556
   },
   "360x740::add-signin": {
     "docScrollWidth": 360,
@@ -176,10 +176,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 276,
-    "htmlBytes": 105105,
-    "textLength": 494,
-    "bodyTextLength": 494
+    "nodeCount": 290,
+    "htmlBytes": 113088,
+    "textLength": 541,
+    "bodyTextLength": 541
   },
   "360x740::add-giveaway": {
     "docScrollWidth": 360,
@@ -189,10 +189,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 415,
-    "htmlBytes": 124971,
-    "textLength": 697,
-    "bodyTextLength": 697
+    "nodeCount": 386,
+    "htmlBytes": 125382,
+    "textLength": 705,
+    "bodyTextLength": 705
   },
   "360x740::add-random": {
     "docScrollWidth": 360,
@@ -202,10 +202,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 242,
-    "htmlBytes": 104873,
-    "textLength": 541,
-    "bodyTextLength": 541
+    "nodeCount": 244,
+    "htmlBytes": 111401,
+    "textLength": 572,
+    "bodyTextLength": 572
   },
   "360x740::add-combo-template": {
     "docScrollWidth": 360,
@@ -215,10 +215,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 232,
-    "htmlBytes": 101912,
-    "textLength": 518,
-    "bodyTextLength": 518
+    "nodeCount": 240,
+    "htmlBytes": 109108,
+    "textLength": 623,
+    "bodyTextLength": 623
   },
   "1280x800::main-run": {
     "docScrollWidth": 1280,
@@ -228,10 +228,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 216,
-    "htmlBytes": 97771,
-    "textLength": 283,
-    "bodyTextLength": 283
+    "nodeCount": 230,
+    "htmlBytes": 105728,
+    "textLength": 299,
+    "bodyTextLength": 299
   },
   "1280x800::main-combo": {
     "docScrollWidth": 1280,
@@ -241,10 +241,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 139,
-    "htmlBytes": 91805,
-    "textLength": 154,
-    "bodyTextLength": 154
+    "nodeCount": 140,
+    "htmlBytes": 98151,
+    "textLength": 143,
+    "bodyTextLength": 143
   },
   "1280x800::main-random": {
     "docScrollWidth": 1280,
@@ -254,10 +254,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 157,
-    "htmlBytes": 98029,
-    "textLength": 340,
-    "bodyTextLength": 340
+    "nodeCount": 160,
+    "htmlBytes": 101485,
+    "textLength": 392,
+    "bodyTextLength": 392
   },
   "1280x800::main-leave": {
     "docScrollWidth": 1280,
@@ -267,10 +267,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 160,
-    "htmlBytes": 93627,
-    "textLength": 166,
-    "bodyTextLength": 166
+    "nodeCount": 175,
+    "htmlBytes": 101943,
+    "textLength": 404,
+    "bodyTextLength": 404
   },
   "1280x800::main-giveaway": {
     "docScrollWidth": 1280,
@@ -280,10 +280,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 158,
-    "htmlBytes": 94441,
-    "textLength": 220,
-    "bodyTextLength": 220
+    "nodeCount": 159,
+    "htmlBytes": 100669,
+    "textLength": 221,
+    "bodyTextLength": 426
   },
   "1280x800::messages": {
     "docScrollWidth": 1280,
@@ -293,10 +293,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 104,
-    "htmlBytes": 53900,
-    "textLength": 101,
-    "bodyTextLength": 101
+    "nodeCount": 102,
+    "htmlBytes": 58692,
+    "textLength": 93,
+    "bodyTextLength": 93
   },
   "1280x800::combo-progress": {
     "docScrollWidth": 1280,
@@ -306,10 +306,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 63,
-    "htmlBytes": 48394,
-    "textLength": 36,
-    "bodyTextLength": 36
+    "nodeCount": 69,
+    "htmlBytes": 51206,
+    "textLength": 49,
+    "bodyTextLength": 49
   },
   "1280x800::menu-configs": {
     "docScrollWidth": 1280,
@@ -319,10 +319,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 522,
-    "htmlBytes": 285274,
-    "textLength": 832,
-    "bodyTextLength": 832
+    "nodeCount": 523,
+    "htmlBytes": 291526,
+    "textLength": 856,
+    "bodyTextLength": 856
   },
   "1280x800::menu-settings": {
     "docScrollWidth": 1280,
@@ -332,10 +332,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 276,
-    "htmlBytes": 107426,
-    "textLength": 826,
-    "bodyTextLength": 826
+    "nodeCount": 365,
+    "htmlBytes": 122815,
+    "textLength": 710,
+    "bodyTextLength": 710
   },
   "1280x800::menu-users": {
     "docScrollWidth": 1280,
@@ -345,10 +345,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 202,
-    "htmlBytes": 101018,
-    "textLength": 526,
-    "bodyTextLength": 526
+    "nodeCount": 203,
+    "htmlBytes": 107265,
+    "textLength": 560,
+    "bodyTextLength": 560
   },
   "1280x800::menu-stats": {
     "docScrollWidth": 1280,
@@ -358,10 +358,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 112,
-    "htmlBytes": 58275,
-    "textLength": 186,
-    "bodyTextLength": 186
+    "nodeCount": 124,
+    "htmlBytes": 61372,
+    "textLength": 222,
+    "bodyTextLength": 222
   },
   "1280x800::menu-logs": {
     "docScrollWidth": 1280,
@@ -371,10 +371,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 372,
-    "htmlBytes": 123981,
-    "textLength": 13032,
-    "bodyTextLength": 13032
+    "nodeCount": 331,
+    "htmlBytes": 124247,
+    "textLength": 8519,
+    "bodyTextLength": 8519
   },
   "1280x800::detail-history": {
     "docScrollWidth": 1280,
@@ -384,10 +384,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 305,
-    "htmlBytes": 108075,
-    "textLength": 659,
-    "bodyTextLength": 659
+    "nodeCount": 319,
+    "htmlBytes": 115828,
+    "textLength": 706,
+    "bodyTextLength": 706
   },
   "1280x800::add-signin": {
     "docScrollWidth": 1280,
@@ -397,10 +397,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 276,
-    "htmlBytes": 105080,
-    "textLength": 587,
-    "bodyTextLength": 587
+    "nodeCount": 290,
+    "htmlBytes": 113062,
+    "textLength": 626,
+    "bodyTextLength": 626
   },
   "1280x800::add-giveaway": {
     "docScrollWidth": 1280,
@@ -410,10 +410,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 415,
-    "htmlBytes": 124945,
-    "textLength": 735,
-    "bodyTextLength": 735
+    "nodeCount": 386,
+    "htmlBytes": 125356,
+    "textLength": 743,
+    "bodyTextLength": 743
   },
   "1280x800::add-random": {
     "docScrollWidth": 1280,
@@ -423,10 +423,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 242,
-    "htmlBytes": 104848,
-    "textLength": 584,
-    "bodyTextLength": 584
+    "nodeCount": 244,
+    "htmlBytes": 111375,
+    "textLength": 615,
+    "bodyTextLength": 615
   },
   "1280x800::add-leave": {
     "docScrollWidth": 1280,
@@ -436,10 +436,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 242,
-    "htmlBytes": 102973,
-    "textLength": 557,
-    "bodyTextLength": 557
+    "nodeCount": 250,
+    "htmlBytes": 110084,
+    "textLength": 613,
+    "bodyTextLength": 613
   },
   "1280x800::add-combo-template": {
     "docScrollWidth": 1280,
@@ -449,10 +449,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 232,
-    "htmlBytes": 101886,
-    "textLength": 590,
-    "bodyTextLength": 590
+    "nodeCount": 240,
+    "htmlBytes": 109082,
+    "textLength": 684,
+    "bodyTextLength": 684
   },
   "360x740::detail-history": {
     "docScrollWidth": 360,
@@ -462,10 +462,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 305,
-    "htmlBytes": 108082,
-    "textLength": 566,
-    "bodyTextLength": 566
+    "nodeCount": 319,
+    "htmlBytes": 115829,
+    "textLength": 621,
+    "bodyTextLength": 621
   },
   "407x830::main-run": {
     "docScrollWidth": 407,
@@ -475,10 +475,10 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 216,
-    "htmlBytes": 97777,
-    "textLength": 190,
-    "bodyTextLength": 190
+    "nodeCount": 230,
+    "htmlBytes": 105735,
+    "textLength": 214,
+    "bodyTextLength": 214
   },
   "407x830::main-combo": {
     "docScrollWidth": 407,
@@ -488,8 +488,8 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 139,
-    "htmlBytes": 91812,
+    "nodeCount": 140,
+    "htmlBytes": 98158,
     "textLength": 82,
     "bodyTextLength": 82
   },
@@ -501,10 +501,10 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 157,
-    "htmlBytes": 98035,
-    "textLength": 297,
-    "bodyTextLength": 297
+    "nodeCount": 153,
+    "htmlBytes": 100271,
+    "textLength": 144,
+    "bodyTextLength": 349
   },
   "407x830::main-leave": {
     "docScrollWidth": 407,
@@ -514,10 +514,10 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 160,
-    "htmlBytes": 93633,
-    "textLength": 98,
-    "bodyTextLength": 98
+    "nodeCount": 168,
+    "htmlBytes": 100722,
+    "textLength": 142,
+    "bodyTextLength": 347
   },
   "407x830::main-giveaway": {
     "docScrollWidth": 407,
@@ -527,10 +527,10 @@
     "bodyClientWidth": 407,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 158,
-    "htmlBytes": 94448,
-    "textLength": 182,
-    "bodyTextLength": 182
+    "nodeCount": 159,
+    "htmlBytes": 100676,
+    "textLength": 183,
+    "bodyTextLength": 388
   },
   "430x740::main-run": {
     "docScrollWidth": 430,
@@ -540,10 +540,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 216,
-    "htmlBytes": 97777,
-    "textLength": 190,
-    "bodyTextLength": 372
+    "nodeCount": 230,
+    "htmlBytes": 105735,
+    "textLength": 214,
+    "bodyTextLength": 214
   },
   "430x740::main-combo": {
     "docScrollWidth": 430,
@@ -553,10 +553,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 139,
-    "htmlBytes": 91812,
+    "nodeCount": 140,
+    "htmlBytes": 98158,
     "textLength": 82,
-    "bodyTextLength": 82
+    "bodyTextLength": 287
   },
   "430x740::main-random": {
     "docScrollWidth": 430,
@@ -566,10 +566,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 157,
-    "htmlBytes": 98035,
-    "textLength": 297,
-    "bodyTextLength": 297
+    "nodeCount": 160,
+    "htmlBytes": 101492,
+    "textLength": 349,
+    "bodyTextLength": 349
   },
   "430x740::main-leave": {
     "docScrollWidth": 430,
@@ -579,10 +579,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 160,
-    "htmlBytes": 93633,
-    "textLength": 98,
-    "bodyTextLength": 98
+    "nodeCount": 168,
+    "htmlBytes": 100722,
+    "textLength": 142,
+    "bodyTextLength": 347
   },
   "430x740::main-giveaway": {
     "docScrollWidth": 430,
@@ -592,10 +592,10 @@
     "bodyClientWidth": 430,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 158,
-    "htmlBytes": 94448,
-    "textLength": 182,
-    "bodyTextLength": 182
+    "nodeCount": 159,
+    "htmlBytes": 100676,
+    "textLength": 183,
+    "bodyTextLength": 388
   },
   "407x830::messages": {
     "docScrollWidth": 407,
@@ -943,10 +943,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 461,
-    "htmlBytes": 108841,
-    "textLength": 3506,
-    "bodyTextLength": 3506
+    "nodeCount": 522,
+    "htmlBytes": 115939,
+    "textLength": 8277,
+    "bodyTextLength": 8277
   },
   "1280x800::menu-changelog": {
     "docScrollWidth": 1280,
@@ -956,10 +956,10 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 461,
-    "htmlBytes": 108834,
-    "textLength": 3599,
-    "bodyTextLength": 3599
+    "nodeCount": 522,
+    "htmlBytes": 115931,
+    "textLength": 8315,
+    "bodyTextLength": 8315
   },
   "407x830::menu-changelog": {
     "docScrollWidth": 407,
@@ -995,10 +995,10 @@
     "bodyClientWidth": 360,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 112,
-    "htmlBytes": 58303,
-    "textLength": 186,
-    "bodyTextLength": 186
+    "nodeCount": 124,
+    "htmlBytes": 61401,
+    "textLength": 222,
+    "bodyTextLength": 222
   },
   "407x830::channel-stats": {
     "docScrollWidth": 407,
@@ -1034,9 +1034,9 @@
     "bodyClientWidth": 1280,
     "bodyOverflow": 0,
     "offenders": [],
-    "nodeCount": 112,
-    "htmlBytes": 58275,
-    "textLength": 186,
-    "bodyTextLength": 186
+    "nodeCount": 124,
+    "htmlBytes": 61372,
+    "textLength": 222,
+    "bodyTextLength": 222
   }
 }

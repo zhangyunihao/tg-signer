@@ -984,6 +984,8 @@ class GiveawayEngine:
         self._win_fwd_retries: List[dict] = []
         # 标记为「双向」的账户集合：发言数要求类抽奖自动跳过
         self.two_way_accounts: set = set()
+        # 双向账户跳过关键字：帖文命中任一关键字时，双向账户不参与
+        self.two_way_skip_keywords: Tuple[str, ...] = ()
         self.chats: List = []
         # 原始监控对象名称（与 chats 一一对应）：组合任务据此展示频道级进度，
         # 数字 id/名称(id) 被解析后仍保留配置里的可读写法供失败重试定位
@@ -1088,6 +1090,7 @@ class GiveawayEngine:
         win_extra_bots: Optional[Iterable[str]] = None,
         post_skip_keywords: Optional[Iterable[str]] = None,
         post_filter_texts: Optional[Iterable[str]] = None,
+        two_way_skip_keywords: Optional[Iterable[str]] = None,
         two_way_accounts: Optional[Iterable[str]] = None,
         chat_usernames: Optional[Dict[str, str]] = None,
         chat_names: Optional[Dict[str, str]] = None,
@@ -1166,6 +1169,10 @@ class GiveawayEngine:
         self._password_gate_until.clear()
         # 双向账户集合：发言数要求类抽奖自动跳过
         self.two_way_accounts = {str(a) for a in (two_way_accounts or ())}
+        # 双向账户跳过关键字：命中任一关键字时该双向账户不参与（含置顶）
+        self.two_way_skip_keywords = tuple(
+            str(k).strip() for k in (two_way_skip_keywords or ()) if str(k).strip()
+        )
         self.max_joins = max(0, int(max_joins)) if max_joins else None
         lo, hi = delay_range
         self.delay_range = (min(lo, hi), max(lo, hi))
@@ -2999,6 +3006,12 @@ class GiveawayEngine:
         # 抽奖消息过滤文本（全局设置）：正文包含即整条跳过（置顶路径同样生效）
         if any(ft in text for ft in self.post_filter_texts):
             self.log(f"[{account}] {tag} 命中过滤文本，跳过")
+            return None
+        # 双向账号跳过关键字（全局设置）：仅对标记为「双向」的账号生效
+        if account in self.two_way_accounts and any(
+            kw in text for kw in self.two_way_skip_keywords
+        ):
+            self.log(f"[{account}] {tag} 命中双向账号跳过关键字，跳过")
             return None
         links = self._candidate_bot_links(message)
         if not links:

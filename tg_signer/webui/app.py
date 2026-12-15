@@ -69,6 +69,7 @@ from tg_signer.webui.giveaway import (
     load_post_filter_texts,
     load_post_skip_keywords,
     load_reject_account_overlap,
+    load_two_way_skip_keywords,
     load_win_extra_bots,
     load_win_forward_targets,
     load_win_sweep_limit,
@@ -83,6 +84,7 @@ from tg_signer.webui.giveaway import (
     save_post_filter_texts,
     save_post_skip_keywords,
     save_reject_account_overlap,
+    save_two_way_skip_keywords,
     save_win_extra_bots,
     save_win_forward_targets,
     save_win_sweep_limit,
@@ -545,6 +547,9 @@ def _build_dashboard(container) -> None:
             )
             skip_keywords = await run.io_bound(load_post_skip_keywords, state.workdir)
             filter_texts = await run.io_bound(load_post_filter_texts, state.workdir)
+            two_way_keywords = await run.io_bound(
+                load_two_way_skip_keywords, state.workdir
+            )
             global_qps = await run.io_bound(load_giveaway_global_qps, state.workdir)
             max_concurrent = await run.io_bound(
                 load_giveaway_max_concurrent, state.workdir
@@ -769,6 +774,17 @@ def _build_dashboard(container) -> None:
                         .classes("w-full")
                         .props("autogrow")
                     )
+                    # 双向账号跳过关键字（全局）：仅对标记为「双向」的账号生效
+                    ui.label("双向账号跳过关键字").classes("text-lg font-semibold mt-2")
+                    ui.label(
+                        "标记为「双向」的账号，扫描到的帖子包含任一关键字即跳过、"
+                        "不参与（逗号分隔，留空不过滤）；非双向账号不受影响。"
+                    ).classes("text-xs text-gray-500")
+                    two_way_kw_input = ui.input(
+                        label="双向账号跳过关键字（逗号分隔）",
+                        value="，".join(two_way_keywords),
+                        placeholder="如：私聊，关注公众号",
+                    ).classes("w-full")
 
                     # 参数细节统一收进折叠区：首屏只保留「做什么 + 关键限制」，
                     # 技术含义与风险说明仍可展开查看，不改变任何保存逻辑
@@ -799,7 +815,10 @@ def _build_dashboard(container) -> None:
                             "（逗号分隔，留空不过滤）。\n"
                             "过滤文本：按整段文本匹配（每行一条，保留逗号等标点），"
                             "扫描到的消息正文包含任一条即整条跳过、不参与；"
-                            "留空表示不过滤。"
+                            "留空表示不过滤。\n"
+                            "双向账号跳过关键字：仅对账户列表中标记「双向」的账号"
+                            "生效，帖文包含任一关键字即跳过、不参与（逗号分隔，"
+                            "留空不过滤）。"
                         ).classes("text-xs text-gray-500").style(
                             "white-space: pre-line"
                         )
@@ -878,6 +897,11 @@ def _build_dashboard(container) -> None:
                             save_post_filter_texts,
                             state.workdir,
                             filter_texts_input.value,
+                        )
+                        await run.io_bound(
+                            save_two_way_skip_keywords,
+                            state.workdir,
+                            two_way_kw_input.value,
                         )
                     except Exception as exc:  # noqa: BLE001
                         notify_error(exc)

@@ -1396,7 +1396,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             phrases_input,
         ):
             el.update()
-        ui.notify("已复制任务参数，可修改后点击「确定添加」", type="positive")
+        # 参数已回填到弹窗，弹窗本身就是"复制成功"的反馈，不再额外弹提示
         open_add_dialog()
 
     async def start_task(name: str, set_status: Callable[[bool], None]) -> None:
@@ -1453,7 +1453,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             }
             _persist()
             set_status(True)
-            ui.notify(f"任务 #{name} 已启动", type="positive")
+            # 带关闭按钮：手机上弹窗内容常被提示遮挡，可点 × 立即隐藏
+            ui.notify(f"任务 #{name} 已启动", type="positive", close_button=True)
         else:
             ui.notify(f"任务 #{name} 正在运行或收尾中，请稍后再试", type="warning")
 

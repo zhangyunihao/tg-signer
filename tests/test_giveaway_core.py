@@ -308,6 +308,33 @@ def test_engine_two_way_account_skips_speech_required(tmp_path):
     assert client.started == [("LotteryBot", "x1"), ("LotteryBot", "x2")]
 
 
+def test_engine_two_way_skip_keywords(tmp_path):
+    """双向账号跳过关键字：仅双向账号命中即跳过，非双向账号照常参与。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    engine.two_way_accounts = {"acc_two_way"}
+    engine.two_way_skip_keywords = ("私聊",)
+    logs: list = []
+    engine.log = logs.append
+    client = FakeClient(bot_users={"LotteryBot"})
+    message = _msg(text="抽奖啦 需私聊领取 https://t.me/LotteryBot?start=kw1")
+
+    assert asyncio.run(engine._process_message("acc_two_way", client, message)) is None
+    assert client.started == []
+    assert any("命中双向账号跳过关键字" in line for line in logs)
+
+    # 非双向账号不受该关键字影响
+    asyncio.run(_run_process(engine, client, "acc_normal", message))
+    assert client.started == [("LotteryBot", "kw1")]
+
+    # 未配置关键字时双向账号正常参与
+    engine.two_way_skip_keywords = ()
+    plain = _msg(text="抽奖啦 需私聊领取 https://t.me/LotteryBot?start=kw2")
+    asyncio.run(_run_process(engine, client, "acc_two_way", plain))
+    assert client.started == [("LotteryBot", "kw1"), ("LotteryBot", "kw2")]
+
+
 # ---------------- GiveawayState 去重持久化 ----------------
 
 
@@ -5361,12 +5388,16 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
     from tg_signer import giveaway_runner
     from tg_signer.giveaway_core import GiveawayEngine
     from tg_signer.webui import state_cache
-    from tg_signer.webui.giveaway import save_post_skip_keywords
+    from tg_signer.webui.giveaway import (
+        save_post_skip_keywords,
+        save_two_way_skip_keywords,
+    )
     from tg_signer.webui.store import open_store
 
     store = open_store(tmp_path)
     state_cache.attach_store(store)
     save_post_skip_keywords(tmp_path, "杭州森林")
+    save_two_way_skip_keywords(tmp_path, "私聊")
     state_cache.flush_state()
     state_cache.detach_store()
     store.close()
@@ -5387,6 +5418,7 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
     )
     assert code == 1
     assert captured["post_skip_keywords"] == ["杭州森林"]
+    assert captured["two_way_skip_keywords"] == ["私聊"]
 
 
 def test_post_filter_texts_setting_roundtrip(tmp_path):
@@ -5410,6 +5442,20 @@ def test_post_filter_texts_setting_roundtrip(tmp_path):
     # 显式清空 = 不再过滤，不回退默认文案
     save_post_filter_texts(tmp_path, "")
     assert load_post_filter_texts(tmp_path) == []
+
+
+def test_two_way_skip_keywords_setting_roundtrip(tmp_path):
+    """双向账号跳过关键字（全局设置）：逗号分隔读写、默认空、清空即不过滤。"""
+    from tg_signer.webui.giveaway import (
+        load_two_way_skip_keywords,
+        save_two_way_skip_keywords,
+    )
+
+    assert load_two_way_skip_keywords(tmp_path) == []
+    save_two_way_skip_keywords(tmp_path, "私聊，关注公众号,私聊")
+    assert load_two_way_skip_keywords(tmp_path) == ["私聊", "关注公众号"]
+    save_two_way_skip_keywords(tmp_path, "")
+    assert load_two_way_skip_keywords(tmp_path) == []
 
 
 def test_post_filter_texts_skip_post(tmp_path):

@@ -1158,6 +1158,16 @@ def save_post_filter_texts(workdir, texts) -> None:
     _update_win_settings(workdir, giveaway_filter_texts=_split_filter_texts(texts))
 
 
+def load_two_way_skip_keywords(workdir) -> List[str]:
+    """双向账号跳过关键字（全局设置）：仅双向账号命中即不参与，默认空。"""
+    return _split_keywords(state_cache.get_setting(workdir, "two_way_skip_keywords"))
+
+
+def save_two_way_skip_keywords(workdir, keywords) -> None:
+    """保存双向账号跳过关键字（支持逗号分隔字符串或列表），保留其他键。"""
+    _update_win_settings(workdir, two_way_skip_keywords=_split_keywords(keywords))
+
+
 # 抽奖任务超时默认值（分钟）：单独运行与组合子任务共用，0=不限
 GIVEAWAY_TIMEOUT_MIN = 10
 
@@ -1871,7 +1881,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         refresh_options()
         _fill_form(cfg)
         _set_dialog_mode(None)
-        ui.notify("已复制任务参数，可修改后点击「确定添加」", type="positive")
+        # 参数已回填到弹窗，弹窗本身就是"复制成功"的反馈，不再额外弹提示
         add_dlg.open()
 
     def edit_task(name: str) -> None:  # tgs-io-allow: 用户编辑任务时一次性读取
