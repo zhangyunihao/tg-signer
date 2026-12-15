@@ -221,6 +221,9 @@ def mobile_card_fields(fields: list[tuple]) -> None:
                 f' data-full="{escape(long_text, quote=True)}"'
                 f' title="{escape(long_text, quote=True)}"'
             )
+            # 仅当展示值确实被缩略时才加可点提示，避免完整内容也画虚线下划线
+            if long_text != text:
+                attrs += ' data-more="1"'
         rundur = str(item[5] or "") if len(item) > 5 else ""
         if rundur:
             attrs += f' data-rundur="{escape(rundur, quote=True)}"'
@@ -245,6 +248,13 @@ def mobile_card_result(label: str, text: object, *, runres: str = "") -> None:
         f"{escape('' if text is None else str(text))}</span>"
         "</div>"
     ).classes("w-full tgs-result")
+
+
+def mobile_add_fab(on_click, tooltip_text: str = "新增任务") -> None:
+    """移动端右下角悬浮新增按钮；桌面端由 CSS 隐藏，不影响页面布局。"""
+    ui.button(icon="add", on_click=on_click).props(
+        "round unelevated color=primary"
+    ).classes("tgs-mobile-fab").tooltip(tooltip_text)
 
 
 # 账号多选下拉的「全选」虚拟项：出现在选项最顶部，勾选后自动展开为全部账号

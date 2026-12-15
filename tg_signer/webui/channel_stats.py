@@ -349,7 +349,7 @@ def _label_width(text: str) -> int:
 
 def _chart_height(row_count: int) -> int:
     """横向条形图高度随账号数增长，避免条目过密导致标签重叠。"""
-    return max(340, 80 + 30 * row_count)
+    return max(120, 70 + 34 * row_count)
 
 
 def _chart_options(rows: List[tuple]) -> Dict:
@@ -365,7 +365,12 @@ def _chart_options(rows: List[tuple]) -> Dict:
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "legend": {"data": ["频道", "超级群组", "剩余名额"], "top": 4},
         "grid": {"left": grid_left, "right": 18, "top": 40, "bottom": 28},
-        "xAxis": {"type": "value", "minInterval": 1},
+        "xAxis": {
+            "type": "value",
+            "minInterval": 1,
+            "splitNumber": 4,
+            "interval": 200,
+        },
         "yAxis": {
             "type": "category",
             "data": names,
@@ -410,7 +415,7 @@ def _chart_options(rows: List[tuple]) -> Dict:
 
 def channel_stats_block(workdir) -> None:
     """构建频道统计区块：柱形图 + 更新按钮 + 更新进度 + 更新日志。"""
-    session_dir = Path(".")
+    session_dir = Path(workdir)
     _stats_path = Path(workdir) / STATS_FILE
     store = load_stats(workdir)
     # 页面构建时读一次作为首份快照；之后跨进程变化由后台线程 stat 后订阅通知
@@ -450,12 +455,33 @@ def channel_stats_block(workdir) -> None:
 
     def render_summary() -> None:
         summary_box.clear()
+        rows = _ordered_records(store, names)
         with summary_box:
-            for name, rec in _ordered_records(store, names):
-                css = "text-xs text-red-600" if rec.get("error") else "text-xs"
-                ui.label(_record_text(name, rec)).classes(css).style(
-                    "overflow-wrap: anywhere;"
+            if not rows:
+                return
+            failed = [
+                (name, rec)
+                for name, rec in rows
+                if not isinstance(rec.get("joined"), int)
+            ]
+            ok_count = len(rows) - len(failed)
+            # 页面只保留一行汇总，逐账号详情收进折叠区，避免失败原因铺满整页
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                ui.label(f"共 {len(rows)} 个账号 · 已获取 {ok_count}").classes(
+                    "text-xs text-gray-500"
                 )
+                if failed:
+                    ui.label(f"更新失败 {len(failed)}").classes("text-xs text-red-600")
+            with (
+                ui.expansion(f"账号明细（{len(rows)}）", icon="list")
+                .classes("w-full")
+                .props("dense")
+            ):
+                for name, rec in rows:
+                    css = "text-xs text-red-600" if rec.get("error") else "text-xs"
+                    ui.label(_record_text(name, rec)).classes(css).style(
+                        "overflow-wrap: anywhere;"
+                    )
 
     def request_stop() -> None:
         """停止统计：取消当前任务，未开始的账号不再扫描，进行中的连接随取消断开。"""
@@ -640,8 +666,8 @@ def channel_stats_block(workdir) -> None:
     update_time = ui.label(
         f"上次更新：{store.get('updated_at') or '尚未统计'}"
     ).classes("text-xs text-gray-500")
-    progress_bar = ui.linear_progress(value=0, show_value=True).props("rounded")
-    progress_status = ui.label("").classes("text-xs text-gray-600")
+    progress_bar = ui.linear_progress(value=0, show_value=False).props("rounded")
+    progress_status = ui.label("未开始").classes("text-xs text-gray-600")
 
     chart_box = ui.column().classes("w-full")
     summary_box = ui.column().classes("w-full gap-0")

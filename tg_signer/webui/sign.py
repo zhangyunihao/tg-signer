@@ -1,3 +1,4 @@
+import json
 from typing import Dict
 
 from nicegui import ui
@@ -117,18 +118,66 @@ class BaseConfigBlock:
 
         def on_change(e):
             self.editor.properties["content"] = e.content
+            self._sync_preview()
 
+        # 移动端默认只读预览，点「文本编辑」在全屏文本域里改 JSON；
+        # 桌面端隐藏预览，继续使用树形编辑器
+        self.preview = ui.code("{}", language="json").classes(
+            "w-full tgs-config-preview"
+        )
         self.editor = ui.json_editor(
             {"content": {"json": None}},
             schema=schema,
             on_change=on_change,
-        ).classes("w-full")
+        ).classes("w-full tgs-json-editor")
+
+        with (
+            ui.dialog().props(
+                "maximized transition-show=fade transition-hide=fade"
+            ) as json_dlg,
+            ui.card().classes("w-full h-full gap-2 tgs-json-edit-card"),
+        ):
+            ui.label("编辑 JSON").classes("text-lg font-semibold")
+            json_area = (
+                ui.textarea()
+                .classes("w-full flex-1 font-mono tgs-json-textarea")
+                .props("outlined")
+            )
+            json_err = ui.label("").classes("text-sm text-negative")
+
+            def open_json_editor() -> None:
+                current = (self.editor.properties.get("content") or {}).get("json")
+                json_area.value = json.dumps(
+                    current or {}, ensure_ascii=False, indent=2
+                )
+                json_err.text = ""
+                json_err.update()
+                json_dlg.open()
+
+            def apply_json() -> None:
+                try:
+                    data = json.loads(json_area.value or "{}")
+                except Exception as exc:  # noqa: BLE001
+                    json_err.text = f"JSON 解析失败：{exc}"
+                    json_err.update()
+                    return
+                self.editor.properties.setdefault("content", {})["json"] = data
+                self.editor.update()
+                self._sync_preview()
+                json_dlg.close()
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("取消", on_click=json_dlg.close).props("flat")
+                ui.button("应用", color="primary", on_click=apply_json)
         self.selected_name: dict[str, str] = {"value": ""}
 
         # 工具行只有「保存」是主操作，其余用描边/危险描边，避免一排实心按钮
-        with ui.row().classes("gap-2 items-center"):
+        with ui.row().classes("gap-2 items-center flex-wrap"):
             ui.button("刷新列表", on_click=self.refresh_options).props("outline")
             ui.button("加载", on_click=self.load_current).props("outline")
+            ui.button("文本编辑", icon="data_object", on_click=open_json_editor).props(
+                "outline"
+            ).tooltip("在文本域里直接编辑 JSON，适合手机端")
             ui.button("保存", color="primary", on_click=self.save_current)
             ui.button("删除", on_click=self.delete_current).props(
                 "outline color=negative"
@@ -140,6 +189,19 @@ class BaseConfigBlock:
         self.name_input.value = ""
         self.fill_template()
         self.selected_name["value"] = ""
+
+    def _sync_preview(self) -> None:
+        """把当前 JSON 同步到移动端只读预览（桌面端该节点被隐藏）。"""
+        current = (self.editor.properties.get("content") or {}).get("json")
+        try:
+            text = json.dumps(current or {}, ensure_ascii=False, indent=2)
+        except Exception:  # noqa: BLE001
+            text = str(current)
+        try:
+            self.preview.content = text
+            self.preview.update()
+        except Exception:  # noqa: BLE001
+            pass
 
     def setup_toolbar(self):
         """Override to add more buttons to the top toolbar"""
@@ -170,6 +232,7 @@ class BaseConfigBlock:
             self.name_input.value = entry.name
             self.editor.update()
             self.name_input.update()
+            self._sync_preview()
             self.editor.run_editor_method(":expand", "[]", "path => true")
             self.selected_name["value"] = target
             self.on_loaded(target)
@@ -202,6 +265,7 @@ class BaseConfigBlock:
     def fill_template(self) -> None:
         self.editor.properties["content"]["json"] = self.template
         self.editor.update()
+        self._sync_preview()
 
     def delete_current(self) -> None:
         target = (self.select.value or "").strip() or (

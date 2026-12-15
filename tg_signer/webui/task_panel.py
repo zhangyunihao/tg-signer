@@ -522,7 +522,9 @@ class TaskRunnerBlock:
                 "新增任务", icon="add", color="primary", on_click=self.open_dialog
             )
 
-        self.status_label = ui.label("当前状态：空闲").classes("text-sm text-gray-500")
+        self.status_label = ui.label("当前状态：空闲").classes(
+            "text-sm text-gray-500 tgs-run-status"
+        )
 
         # ---- 任务历史 ----
         ui.separator().classes("my-2")
@@ -858,9 +860,9 @@ class TaskRunnerBlock:
     def _get_account_names(
         self,
     ) -> list[str]:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
-        """账号来自 session 文件（与 CLI 默认 session_dir='.' 一致），另附加 TG_ACCOUNT 环境变量；
+        """账号来自工作目录下的 session 文件，另附加 TG_ACCOUNT 环境变量；
         排除停用账户，按账户管理中拖动的顺序排列。"""
-        names = sorted(p.stem for p in Path(".").glob("*.session"))
+        names = sorted(p.stem for p in Path(state.workdir).glob("*.session"))
         env_account = os.environ.get("TG_ACCOUNT")
         if env_account and env_account not in names:
             names.append(env_account)
@@ -978,9 +980,11 @@ class TaskRunnerBlock:
                             f"color={self._status_color(status)}"
                         ).classes("shrink-0").props(f'data-runstatus="{rid}"')
                     acc_summary, acc_full = list_field_summary(row.get("accounts"))
-                    mobile_card_fields(
-                        [
-                            ("类型", row.get("type")),
+                    card_fields = [("类型", row.get("type"))]
+                    # 未运行过的记录不再显示空白「执行时长 / 执行时间 —」
+                    duration_text = str(row.get("duration") or "")
+                    if duration_text not in ("", "—") or row.get("status") == "运行中":
+                        card_fields.append(
                             (
                                 "执行时长",
                                 row.get("duration"),
@@ -988,11 +992,13 @@ class TaskRunnerBlock:
                                 False,
                                 None,
                                 str(row.get("id") or ""),
-                            ),
-                            ("账号", acc_summary, True, True, acc_full),
-                            ("执行时间", row.get("time"), True),
-                        ]
-                    )
+                            )
+                        )
+                    card_fields.append(("账号", acc_summary, True, True, acc_full))
+                    time_text = str(row.get("time") or "")
+                    if time_text not in ("", "—"):
+                        card_fields.append(("执行时间", row.get("time"), True))
+                    mobile_card_fields(card_fields)
                     mobile_card_result(
                         "结果",
                         row.get("result") or "",
@@ -2402,14 +2408,9 @@ class TaskRunnerBlock:
                 .props("inline dense")
                 .classes("w-full flex-wrap gap-x-4 gap-y-1 text-sm")
             )
-            count_label = ui.label("").classes("text-sm text-gray-500")
-            with ui.scroll_area().classes("w-full max-h-96 border rounded-lg"):
-                list_container = ui.column().classes("w-full gap-0 p-1")
-            # 底部：勾选统计 + 重新加入 / 关闭
-            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                sel_label = ui.label("已选 0 个失败频道").classes(
-                    "text-sm text-gray-600"
-                )
+            # 全选/清空放在列表上方，底部只保留执行类按钮，移动端不拥挤
+            with ui.row().classes("w-full items-center gap-1"):
+                count_label = ui.label("").classes("text-sm text-gray-500")
                 ui.button(
                     "全选失败",
                     on_click=lambda: select_all_failed(),
@@ -2418,7 +2419,14 @@ class TaskRunnerBlock:
                     "清空选择",
                     on_click=lambda: clear_selection(),
                 ).props("flat dense size=sm")
-                with ui.row().classes("ml-auto gap-2"):
+            with ui.scroll_area().classes("w-full max-h-96 border rounded-lg"):
+                list_container = ui.column().classes("w-full gap-0 p-1")
+            # 底部：勾选统计 + 重试签到 / 重新加入 / 关闭
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                sel_label = ui.label("已选 0 个失败频道").classes(
+                    "text-xs text-gray-600"
+                )
+                with ui.row().classes("ml-auto gap-2 items-center"):
                     retry_btn = ui.button(
                         "重试签到", color="primary", on_click=lambda: retry_sign()
                     ).tooltip("只对勾选的失败频道重新执行签到，不会重新加入群组")
@@ -2543,31 +2551,45 @@ class TaskRunnerBlock:
                     for i, d in filtered:
                         status = d.get("status", "")
                         color = {
-                            "成功": "text-green-700",
-                            "失败": "text-red-700",
-                            "未完成": "text-orange-700",
-                            "进行中": "text-blue-700",
-                        }.get(status, "text-gray-500")
-                        with ui.row().classes("w-full items-start gap-1 no-wrap"):
+                            "成功": "positive",
+                            "失败": "negative",
+                            "未完成": "warning",
+                            "进行中": "info",
+                            "中断": "grey-6",
+                        }.get(status, "grey-6")
+                        note = str(d.get("note") or "").strip()
+                        with ui.row().classes(
+                            "w-full items-start gap-2 no-wrap tgs-detail-row"
+                        ):
                             if can_rerun and status in ("失败", "未完成"):
                                 ui.checkbox(
                                     value=i in selected,
                                     on_change=lambda e, idx=i: toggle(
                                         idx, bool(e.value)
                                     ),
-                                ).props("dense size=sm").classes("shrink-0")
+                                ).props("dense size=sm").classes(
+                                    "shrink-0 tgs-detail-check"
+                                )
                             else:
-                                ui.element("div").style("width: 30px; min-width: 30px;")
-                            note = str(d.get("note") or "").strip()
-                            note_text = (
-                                f"（{note}）" if note and status != "进行中" else ""
-                            )
-                            ui.label(
-                                f"{d.get('account', '')} · {d.get('chat', '')}："
-                                f"{status}{note_text}"
-                            ).classes(f"text-sm py-0.5 tgs-detail-line {color}").style(
-                                "white-space: pre-wrap; overflow-wrap: anywhere;"
-                            )
+                                ui.element("div").style("width: 44px; min-width: 44px;")
+                            with ui.column().classes("flex-1 min-w-0 gap-0"):
+                                with ui.row().classes(
+                                    "w-full items-start gap-2 no-wrap"
+                                ):
+                                    # 账号与频道名保持正常文字色，状态用胶囊标色，
+                                    # 避免整行红字导致长列表无法扫读
+                                    chat_label = ui.label(
+                                        f"{d.get('account', '')} · {d.get('chat', '')}"
+                                    ).classes("text-sm tgs-detail-main min-w-0")
+                                    if d.get("chat"):
+                                        chat_label.tooltip(str(d["chat"]))
+                                    ui.badge(status).props(f"color={color}").classes(
+                                        "shrink-0"
+                                    )
+                                if note and status != "进行中":
+                                    ui.label(note).classes(
+                                        "text-xs text-gray-500 tgs-detail-note"
+                                    )
                 list_container.update()
                 # 重绘后同步底部勾选计数与按钮可用状态（全选/清空/筛选都会走到这里）
                 refresh_selection()

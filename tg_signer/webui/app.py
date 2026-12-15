@@ -149,7 +149,7 @@ def log_block(card: Optional[ui.card] = None) -> Callable[[], None]:
             ).props("dense")
             keyword_input = (
                 ui.input(label="关键字过滤", placeholder="回车应用")
-                .props("clearable dense")
+                .props("clearable dense outlined")
                 .classes("min-w-[180px]")
             )
             keyword_input.on("keydown.enter", lambda _: refresh())
@@ -160,7 +160,7 @@ def log_block(card: Optional[ui.card] = None) -> Callable[[], None]:
                 on_change=lambda e: select_log_file(e.value),
             ).classes("min-w-[220px]")
             log_path_input = ui.input(
-                label="日志路径（可自定义）", value=str(state.log_path)
+                label="自定义日志路径（可选）", value=str(state.log_path)
             ).classes("w-full")
         log_area = ui.scroll_area().classes(LOG_AREA_CLASS)
         log_area.style(LOG_AREA_STYLE)
@@ -569,7 +569,7 @@ def _build_dashboard(container) -> None:
                 ui.dialog().props(
                     "transition-show=fade transition-hide=fade"
                 ) as dialog,
-                ui.card().classes("w-full max-w-xl tgs-dialog-card"),
+                ui.card().classes("w-full max-w-xl tgs-dialog-card tgs-settings-card"),
             ):
                 add_dialog_close_button(dialog)
                 ui.label("设置").classes("text-lg font-semibold")
@@ -916,6 +916,12 @@ def _build_dashboard(container) -> None:
                     ui.button("取消", on_click=dialog.close).props("outline")
                     ui.button("应用并刷新", color="primary", on_click=apply_settings)
             dialog.open()
+            # 说明文字在移动端折两行，完整内容挂到 title，长按/悬停可看
+            ui.run_javascript(
+                "setTimeout(()=>{document.querySelectorAll("
+                "'.tgs-settings-card .text-xs.text-gray-500').forEach(el=>{"
+                "if(!el.title)el.title=el.textContent.trim();});},80);"
+            )
 
         async def _stop_all_tasks() -> None:
             """一键停止所有面板运行中的任务，释放会话/数据库占用。"""
@@ -1200,22 +1206,32 @@ def _build_dashboard(container) -> None:
             "(function(){"
             "  if(window.__tgsFieldClickBound)return;"
             "  window.__tgsFieldClickBound=true;"
+            "  const close=()=>{"
+            "    const mask=document.getElementById('tgs-field-mask');"
+            "    if(!mask)return;"
+            "    mask.classList.remove('is-open');"
+            "    document.body.style.overflow='';"
+            "    setTimeout(()=>mask.remove(),180);"
+            "  };"
             "  const show=(el)=>{"
             "    const text=el.getAttribute('data-full')||'';if(!text)return;"
-            "    let mask=document.getElementById('tgs-lp-mask');"
+            "    const needMore=el.scrollWidth>el.clientWidth+1"
+            "      ||el.scrollHeight>el.clientHeight+1;"
+            "    if(!needMore)return;"
+            "    let mask=document.getElementById('tgs-field-mask');"
             "    if(!mask){"
-            "      mask=document.createElement('div');mask.id='tgs-lp-mask';"
-            "      mask.style.cssText='position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.45);"
-            "display:flex;align-items:center;justify-content:center;padding:24px;';"
-            "      const box=document.createElement('div');box.id='tgs-lp-box';"
-            "      box.style.cssText='max-width:90vw;max-height:70vh;overflow:auto;background:#fff;"
-            "color:#374151;border-radius:12px;padding:14px 16px;font-size:14px;line-height:1.6;"
-            "white-space:pre-wrap;word-break:break-all;box-shadow:0 8px 24px rgba(0,0,0,.2);';"
-            "      mask.appendChild(box);"
-            "      mask.addEventListener('click',()=>mask.remove());"
+            "      mask=document.createElement('div');mask.id='tgs-field-mask';"
+            "      mask.className='tgs-field-mask';"
+            '      mask.innerHTML=\'<div class="tgs-field-box" role="dialog" aria-modal="true">\''
+            '        +\'<button type="button" class="tgs-field-close" aria-label="关闭">×</button>\''
+            "        +'<div class=\"tgs-field-text\"></div></div>';"
+            "      mask.addEventListener('click',(ev)=>{if(ev.target===mask)close();});"
+            "      mask.querySelector('.tgs-field-close').addEventListener('click',close);"
             "      document.body.appendChild(mask);"
             "    }"
-            "    document.getElementById('tgs-lp-box').textContent=text;"
+            "    mask.querySelector('.tgs-field-text').textContent=text;"
+            "    document.body.style.overflow='hidden';"
+            "    requestAnimationFrame(()=>mask.classList.add('is-open'));"
             "  };"
             "  document.addEventListener('click',(e)=>{"
             # 只匹配卡片字段的值节点（.tgs-field-v），避免把其他带 data-full
@@ -1225,6 +1241,7 @@ def _build_dashboard(container) -> None:
             "    if(!el)return;"
             "    e.preventDefault();show(el);"
             "  });"
+            "  document.addEventListener('keydown',(e)=>{if(e.key==='Escape')close();});"
             "})();"
         )
 
@@ -1322,7 +1339,7 @@ def _build_dashboard(container) -> None:
             _configs_built = True
             with configs_card:
                 ui.label("签到配置管理").classes("text-lg font-semibold")
-                build_configs_panel(refresh_all, refreshers, configs_dialog.close)
+                build_configs_panel(refresh_all, refreshers)
 
         _panel_builders = {
             "run": _build_run_panel,
@@ -1735,30 +1752,144 @@ def build_ui(auth_code: str = None) -> None:
                 color: var(--tgs-brand-strong) !important;
                 font-weight: 700;
             }
-            /* 当天签到未达标（执行账号数 < 5 且成功频道数 < 150）：橙色高亮 +
-               右上角「待签到」角标；达标后脚本移除该类自动恢复普通样式。
-               规则放在运行态之后，两者同时命中时橙色提醒优先 */
+            /* 当天签到未达标（执行账号数 < 5 且成功频道数 < 150）：深橙高亮 +
+               右上角小圆点；达标后脚本移除该类自动恢复普通样式。
+               用圆点替代 9px「待签到」文字，避免小字与 tab 标签互相挤压 */
             .main-tabs .q-tab.tgs-tab-sign-pending {
                 position: relative;
-                box-shadow: inset 0 -3px 0 0 #f97316;
+                box-shadow: inset 0 -3px 0 0 #c2410c;
             }
             .main-tabs .q-tab.tgs-tab-sign-pending .q-tab__label {
-                color: #ea580c !important;
+                color: #c2410c !important;
                 font-weight: 700;
             }
             .main-tabs .q-tab.tgs-tab-sign-pending::after {
-                content: "待签到";
+                content: "";
                 position: absolute;
-                top: 1px;
-                right: 1px;
-                padding: 0 3px;
-                border-radius: 7px;
+                top: 8px;
+                right: 10px;
+                width: 6px;
+                height: 6px;
+                border-radius: 50%;
                 background: #f97316;
-                color: #ffffff;
-                font-size: 9px;
-                line-height: 12px;
-                font-weight: 600;
+                box-shadow: 0 0 0 2px #ffffff;
                 pointer-events: none;
+            }
+            /* 卡片字段「查看全文」弹层：与全站卡片同一套变量与圆角，
+               移动端为底部抽屉，桌面端为居中弹窗 */
+            .tgs-field-one .tgs-field-v[data-more] {
+                cursor: pointer;
+                text-decoration: underline dotted var(--tgs-line-strong, #cbd5e1);
+                text-underline-offset: 3px;
+            }
+            .tgs-field-mask {
+                position: fixed;
+                inset: 0;
+                z-index: 99999;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 24px;
+                background: rgba(15, 23, 42, 0.45);
+                opacity: 0;
+                transition: opacity 0.16s ease;
+            }
+            .tgs-field-mask.is-open { opacity: 1; }
+            .tgs-field-box {
+                position: relative;
+                width: min(92vw, 440px);
+                max-height: 70vh;
+                overflow: auto;
+                padding: 16px;
+                border-radius: var(--tgs-radius, 12px);
+                background: var(--tgs-surface, #ffffff);
+                color: var(--tgs-text, #374151);
+                box-shadow: 0 16px 40px rgba(15, 23, 42, 0.24);
+            }
+            .tgs-field-close {
+                position: absolute;
+                top: 4px;
+                right: 4px;
+                width: 40px;
+                height: 40px;
+                border: 0;
+                border-radius: 50%;
+                background: transparent;
+                color: var(--tgs-text-3, #6b7280);
+                font-size: 22px;
+                line-height: 1;
+                cursor: pointer;
+            }
+            .tgs-field-close:hover { background: rgba(15, 23, 42, 0.06); }
+            .tgs-field-text {
+                padding-right: 28px;
+                font-size: 14px;
+                line-height: 1.6;
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }
+            /* 配置弹窗：桌面端用树形编辑器，移动端改显只读预览 */
+            .tgs-config-preview { display: none; }
+            /* 悬浮新增按钮：桌面端隐藏，移动端媒体查询内显示 */
+            .tgs-mobile-fab { display: none; }
+            /* 子任务明细：状态用胶囊标色，频道名最多两行，失败原因单独一行灰字 */
+            .tgs-detail-row {
+                padding: 4px 2px;
+                border-bottom: 1px dashed var(--tgs-line, #e5e7eb);
+            }
+            .tgs-detail-row:last-child { border-bottom: 0; }
+            .tgs-detail-check {
+                min-width: 44px;
+                min-height: 44px;
+                align-items: center;
+                justify-content: center;
+            }
+            .tgs-detail-main {
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+                overflow-wrap: anywhere;
+            }
+            .tgs-detail-note {
+                margin-top: 2px;
+                overflow-wrap: anywhere;
+            }
+            @media (max-width: 640px) {
+                .tgs-field-mask {
+                    align-items: flex-end;
+                    padding: 0;
+                }
+                .tgs-field-box {
+                    width: 100%;
+                    max-height: 70dvh;
+                    padding: 20px 16px calc(20px + env(safe-area-inset-bottom));
+                    border-radius: 16px 16px 0 0;
+                }
+                /* 配置管理：移动端隐藏树形编辑器，改显只读 JSON 预览；
+                   编辑走「文本编辑」全屏文本域 */
+                .tgs-config-preview {
+                    display: block;
+                    max-height: 30dvh;
+                    margin: 4px 0;
+                    padding: 8px;
+                    overflow: auto;
+                    border: 1px solid var(--tgs-line, #e5e7eb);
+                    border-radius: 10px;
+                    font-size: 11px;
+                    line-height: 1.5;
+                }
+                .q-dialog .jsoneditor { display: none !important; }
+                .tgs-json-editor { display: none !important; }
+                .q-dialog .tgs-dialog-flex { max-height: 92dvh; }
+                .tgs-json-edit-card { height: 100dvh; }
+                .tgs-json-textarea { flex: 1 1 auto; min-height: 0; }
+                .tgs-json-textarea textarea {
+                    min-height: 55dvh;
+                    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                    font-size: 12px;
+                    line-height: 1.5;
+                }
             }
             /* 桌面端（>640px）：所有列表最右的「操作」列固定在右侧（粘性列），
                横向滚动时始终可见。移动端表格整体隐藏改用卡片列表，无需生效；
@@ -1993,6 +2124,59 @@ def build_ui(auth_code: str = None) -> None:
                 .accounts-grid {
                     grid-template-columns: minmax(0, 1fr) !important;
                 }
+                /* 账户管理顶部操作：窄屏 2×2 网格，避免三个按钮挤出标题行 */
+                .tgs-account-actions {
+                    display: grid !important;
+                    width: 100%;
+                    grid-template-columns: 1fr 1fr;
+                    gap: 6px !important;
+                }
+                .tgs-account-actions .q-btn {
+                    width: 100%;
+                    min-width: 0 !important;
+                    padding: 0 4px !important;
+                    font-size: 0.75rem;
+                }
+                /* 设置弹窗：说明文字最多两行，完整内容走 title，压缩首屏高度 */
+                .tgs-settings-card .text-xs.text-gray-500 {
+                    display: -webkit-box;
+                    -webkit-line-clamp: 2;
+                    -webkit-box-orient: vertical;
+                    overflow: hidden;
+                    font-size: 11px;
+                    line-height: 1.35;
+                }
+                /* 抽奖新增表单：两列网格在手机上改单列，开关与输入不再互相错位 */
+                .tgs-form-grid {
+                    grid-template-columns: minmax(0, 1fr) !important;
+                }
+                .tgs-channel-pick-row { flex-wrap: wrap !important; }
+                .tgs-channel-pick-row > * {
+                    width: 100% !important;
+                    min-width: 0 !important;
+                }
+                .tgs-channel-pick-row .q-btn-group { width: 100%; }
+                /* 运行状态一行最多两行，避免任务名/账号把首屏顶下去 */
+                .tgs-run-status {
+                    display: -webkit-box;
+                    -webkit-line-clamp: 2;
+                    -webkit-box-orient: vertical;
+                    overflow: hidden;
+                    overflow-wrap: anywhere;
+                }
+                /* 长列表悬浮新增按钮：只在手机端出现，列表底部留出避让空间 */
+                .tgs-mobile-fab {
+                    position: fixed;
+                    right: 16px;
+                    bottom: calc(16px + env(safe-area-inset-bottom));
+                    z-index: 50;
+                    display: flex !important;
+                    width: 56px !important;
+                    height: 56px !important;
+                    border-radius: 50%;
+                    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+                }
+                .tgs-mobile-cards { padding-bottom: 76px; }
                 /* 签到实时日志区压缩高度，把屏幕优先让给任务历史表格 */
                 .sign-log-area { max-height: 220px !important; }
                 /* 页面内嵌日志区全屏态在移动端解除 sign-log-area 等限高（本查询内规则

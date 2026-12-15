@@ -34,6 +34,7 @@ from tg_signer.webui.common import (
     format_duration,
     list_field_summary,
     load_account_parallel_limit,
+    mobile_add_fab,
     mobile_card_fields,
     with_select_all,
 )
@@ -1357,19 +1358,14 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
     async def remove_task(name: str) -> None:
         engine = get_engine(name)
-        if engine is not None and engine.running:
-            if not engine.queued:
-                ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
-                return
-            # 排队中的任务还没有开始发言（无在途发送），停止等待后直接删除，
-            # 不必先手动点「停止」再删
-            await engine.stop()
-        tasks.pop(name, None)
-        deleted_names.add(str(name))
-        _GLOBAL_ENGINES.pop(engine_key(name), None)
-        _GLOBAL_STATUS_CBS.pop(engine_key(name), None)
-        _persist()
-        render_tasks()
+        if engine is not None and engine.running and not engine.queued:
+            ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
+            return
+        # 弹窗在页面级创建一次，避免卡片重绘后按钮所在 slot 被删除
+        delete_state["name"] = str(name)
+        delete_label.text = f"确认删除任务 #{name}？任务配置会被移除，且不可恢复。"
+        delete_label.update()
+        delete_dlg.open()
 
     def duplicate_task(
         name: str,
@@ -1764,19 +1760,20 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         acc_summary, acc_full = list_field_summary(row["accounts"])
                         # 群组是单个标题（可能含逗号），按单项处理避免误切分
                         chat_summary, chat_full = list_field_summary([row["chat"]])
-                        mobile_card_fields(
-                            [
-                                ("账号", acc_summary, True, True, acc_full),
-                                ("群组", chat_summary, True, True, chat_full),
-                                ("间隔", row["interval"]),
-                                ("删除延迟", row["delete_after"]),
-                                ("账号条数", row["total"]),
-                                ("语库", row["phrases"]),
-                                ("重复", row["repeat"]),
-                                ("执行时长", row["duration"]),
-                                ("执行时间", row["last_time"], True),
-                            ]
-                        )
+                        card_fields = [
+                            ("账号", acc_summary, True, True, acc_full),
+                            ("群组", chat_summary, True, True, chat_full),
+                            ("间隔", row["interval"]),
+                            ("删除延迟", row["delete_after"]),
+                            ("语库", row["phrases"]),
+                            ("重复", row["repeat"]),
+                        ]
+                        # 「账号条数」与账号摘要数量重复；空白的执行时间/时长不再占行
+                        if str(row["duration"] or "") not in ("", "—"):
+                            card_fields.append(("执行时长", row["duration"]))
+                        if str(row["last_time"] or "") not in ("", "—"):
+                            card_fields.append(("执行时间", row["last_time"], True))
+                        mobile_card_fields(card_fields)
                         with ui.row().classes("w-full mobile-card-actions"):
                             if not running:
                                 ui.button(
@@ -1838,6 +1835,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ui.button(
             "添加任务", icon="add", on_click=lambda: open_add_dialog()
         )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
+    mobile_add_fab(lambda: open_add_dialog())
 
     # —— 备忘录：纯文本记录，输入后防抖自动保存，失焦立即保存 ——
     memo_field = "random_chat_memo"
@@ -1981,6 +1979,39 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 logger.exception("随机聊天面板轮询刷新失败（连续 %s 次）", failures)
 
     create_poll_task(_poll_loop(), name="random-chat-poll", client=client)
+
+    # —— 删除任务确认：页面级弹窗，避免卡片重绘后按钮失效 ——
+    delete_state: dict = {}
+
+    async def _do_delete() -> None:
+        name = str(delete_state.pop("name", "") or "")
+        delete_dlg.close()
+        if not name or name not in tasks:
+            return
+        engine = get_engine(name)
+        if engine is not None and engine.running:
+            if not engine.queued:
+                ui.notify(f"任务 #{name} 已开始运行，请先停止再删除", type="warning")
+                return
+            # 排队中的任务还没有开始发言（无在途发送），停止等待后直接删除
+            await engine.stop()
+        tasks.pop(name, None)
+        deleted_names.add(str(name))
+        _GLOBAL_ENGINES.pop(engine_key(name), None)
+        _GLOBAL_STATUS_CBS.pop(engine_key(name), None)
+        _persist()
+        render_tasks()
+
+    with (
+        ui.dialog().props("transition-show=fade transition-hide=fade") as delete_dlg,
+        ui.card().classes("w-full max-w-sm"),
+    ):
+        add_dialog_close_button(delete_dlg)
+        ui.label("删除任务").classes("text-lg font-semibold")
+        delete_label = ui.label("").classes("text-sm text-gray-600")
+        with ui.row().classes("w-full justify-end"):
+            ui.button("取消", on_click=delete_dlg.close).props("flat")
+            ui.button("删除", color="negative", on_click=_do_delete)
 
     # —— 添加任务弹窗 ——
     with (

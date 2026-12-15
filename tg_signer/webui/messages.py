@@ -511,6 +511,14 @@ _PAGE_HEAD_STYLE = """
     .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
     .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
     .q-notifications__list--bottom { top: 72px !important; bottom: auto !important; }
+    /* 长消息默认折 4 行，点正文展开/收起 */
+    .tgs-msg-clamp {
+        display: -webkit-box;
+        -webkit-line-clamp: 4;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+    .tgs-msg-clamp.tgs-msg-open { display: block; }
 </style>
 """
 
@@ -734,10 +742,23 @@ def _build_center_page() -> None:
                     "shrink-0"
                 )
                 # 加重片段（群组/奖品）需按 HTML 渲染；ui.html 默认走 DOMPurify 消毒
-                ui.html(message_html(m)).classes(
+                msg_body = ui.html(message_html(m)).classes(
                     "tgs-msg-text text-sm flex-1 min-w-0 "
                     + ("text-gray-900" if unread else "text-gray-500")
                 )
+                # 长消息默认折 4 行：点正文展开/收起，且不触发行级「标为已读」
+                if len(str(m.get("text") or "")) > 160:
+                    msg_body.classes("tgs-msg-clamp")
+                    body_open = {"v": False}
+
+                    def _toggle_body(*_args, _el=msg_body, _st=body_open) -> None:
+                        _st["v"] = not _st["v"]
+                        if _st["v"]:
+                            _el.classes(add="tgs-msg-open")
+                        else:
+                            _el.classes(remove="tgs-msg-open")
+
+                    msg_body.on("click.stop", _toggle_body)
                 if m.get("retry"):
                     # click.stop 阻止冒泡，避免重试时把消息同时标为已读
                     async def _on_retry_click(
@@ -1095,12 +1116,6 @@ def _build_center_page() -> None:
             unread_badge = ui.badge("0").props("color=red").classes("text-[10px]")
             ui.space()
             with ui.row().classes("items-center gap-1 no-wrap tgs-page-actions"):
-                # 重发口令：先打开待发口令列表勾选，点「重试」执行并展示日志
-                retry_all_btn = (
-                    ui.button("重发口令", on_click=on_retry_all_click)
-                    .props("outline dense color=primary")
-                    .tooltip("查看待发口令并勾选重试；重发中点击查看日志")
-                )
                 ui.button("全部已读", on_click=mark_all_read).props("outline dense")
         # 恢复上次选择的过滤用户/消息类型（刷新页面、重开标签页后仍保留）
         messages = collect_messages(state.workdir)
@@ -1116,7 +1131,7 @@ def _build_center_page() -> None:
                     label="按用户过滤",
                     on_change=_on_filter_change,
                 )
-                .props("dense outlined clearable options-dense")
+                .props("dense outlined options-dense")
                 .classes("w-48")
             )
             type_sel = (
@@ -1126,8 +1141,15 @@ def _build_center_page() -> None:
                     label="按类型过滤",
                     on_change=_on_type_filter_change,
                 )
-                .props("dense outlined clearable options-dense")
+                .props("dense outlined options-dense")
                 .classes("w-48")
+            )
+        # 重发口令从页头移到筛选行下方：待发口令数量少时按需显示，不抢占标题
+        with ui.row().classes("w-full justify-end"):
+            retry_all_btn = (
+                ui.button("重发口令", on_click=on_retry_all_click)
+                .props("flat dense color=primary")
+                .tooltip("查看待发口令并勾选重试；重发中点击查看日志")
             )
         list_container = ui.column().classes("w-full gap-2")
 

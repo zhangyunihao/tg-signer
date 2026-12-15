@@ -307,11 +307,12 @@ MOBILE_DESIGN_CSS = """
         box-shadow: var(--tgs-shadow-1) !important;
         background: var(--tgs-surface);
     }
-    /* 卡片按钮行：不换行、按钮等分整行，6 个按钮（含置顶图钉）在 360px 同处一行 */
+    /* 卡片按钮行：不换行、按钮等分整行，5 个按钮 + 删除分隔线在 360px 同处一行 */
     .mobile-card-actions {
         margin-top: 0.375rem !important;
-        gap: 0.125rem !important;
+        gap: 0.25rem !important;
         flex-wrap: nowrap !important;
+        align-items: center;
     }
     /* 卡片列表与上方页头的间距收一档，页面更紧凑 */
     .tgs-mobile-cards { margin-top: 0 !important; }
@@ -327,6 +328,23 @@ MOBILE_DESIGN_CSS = """
     .tgs-field { font-size: 0.78125rem; line-height: 1.5; }
     .tgs-field-k { flex-basis: 56px; color: var(--tgs-text-3); }
     .tgs-field-v { color: var(--tgs-text); }
+    /* 卡片标题行：置顶/操作按钮 44px 触控区，标题与右侧操作不换行 */
+    .tgs-card-head { min-height: 44px; }
+    .tgs-card-pin { flex: 0 0 auto; }
+    /* 标题下的类型/重复参与说明，替代原来各占一行的两个字段 */
+    .tgs-card-meta {
+        font-size: 0.75rem;
+        color: var(--tgs-text-3);
+        margin-top: -0.125rem;
+        line-height: 1.4;
+    }
+    /* 删除按钮前的分隔线，降低与「复制」误触概率 */
+    .tgs-action-sep {
+        flex: 0 0 1px;
+        align-self: center;
+        height: 18px;
+        background: var(--tgs-line);
+    }
     /* 空状态：虚线占位块，与卡片同一圆角与底色 */
     .tgs-empty {
         display: flex !important;

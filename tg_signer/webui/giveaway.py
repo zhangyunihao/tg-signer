@@ -57,6 +57,7 @@ from tg_signer.webui.common import (
     build_debug_report,
     copy_text_to_clipboard,
     format_duration,
+    mobile_add_fab,
     mobile_card_fields,
     pretty_json,
     read_file_tail,
@@ -1783,12 +1784,10 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         if task_running(name):
             ui.notify(f"任务 #{name} 正在运行，请先停止再删除", type="warning")
             return
-        tasks.pop(name, None)
-        _GLOBAL_REMOVED.setdefault(wd_key, set()).add(str(name))
-        _GLOBAL_ENGINES.pop(engine_key(name), None)
-        _GLOBAL_STATUS_CBS.pop(engine_key(name), None)
-        _persist()
-        render_tasks()
+        delete_state["name"] = str(name)
+        delete_label.text = f"确认删除任务 #{name}？任务配置会被移除，且不可恢复。"
+        delete_label.update()
+        delete_dlg.open()
 
     def toggle_pin(name: str) -> None:
         """切换任务置顶：置顶任务在任务列表中排到最前（不影响运行状态）。"""
@@ -2662,28 +2661,33 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                     time_text = _card_time_text(n, running)
                     with ui.card().classes("w-full mobile-list-card border"):
                         with ui.row().classes(
-                            "w-full items-center gap-2 no-wrap justify-between"
+                            "w-full items-center gap-2 no-wrap justify-between tgs-card-head"
                         ):
+                            ui.label(f"任务 #{n}").classes("text-base font-semibold")
                             with ui.row().classes("items-center gap-1 no-wrap"):
-                                if row["pinned"]:
-                                    ui.icon("push_pin").classes("text-primary").props(
-                                        "size=16px"
-                                    )
-                                ui.label(f"任务 #{n}").classes(
-                                    "text-base font-semibold"
+                                # 中奖回扫进度合并进状态徽标，回扫时显示「状态 · 回扫进度」
+                                badge_text = (
+                                    f"{row['status']} · {row['sweep']}"
+                                    if row["sweep"]
+                                    else row["status"]
                                 )
-                            # 中奖回扫进度合并进状态徽标，回扫时显示「状态 · 回扫进度」
-                            badge_text = (
-                                f"{row['status']} · {row['sweep']}"
-                                if row["sweep"]
-                                else row["status"]
-                            )
-                            badge = ui.badge(badge_text).props(
-                                f"color={_badge_color(running, row['status'])}"
-                            )
-                            card_badges[n] = badge
+                                badge = ui.badge(badge_text).props(
+                                    f"color={_badge_color(running, row['status'])}"
+                                )
+                                card_badges[n] = badge
+                                # 置顶收进标题行，和「删除」拉开距离，避免误触
+                                ui.button(
+                                    icon="push_pin",
+                                    on_click=lambda nn=n: toggle_pin(nn),
+                                ).props(
+                                    "flat dense round color="
+                                    + ("primary" if row["pinned"] else "grey-7")
+                                ).classes("tgs-card-pin").tooltip(
+                                    "取消置顶" if row["pinned"] else "置顶"
+                                )
                         if row["source_type"] == SOURCE_WIN:
                             # 中奖扫描只回扫 bot 私聊：隐藏重复参与/关键词/新参加
+                            ui.label(row["task_type"]).classes("tgs-card-meta")
                             card_fields = [
                                 (
                                     "账号",
@@ -2701,9 +2705,15 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                                 ),
                             ]
                         else:
+                            repeat = (
+                                "允许重复参与"
+                                if row["ignore_hist"] == "是"
+                                else "不允许重复参与"
+                            )
+                            ui.label(f"{row['task_type']} · {repeat}").classes(
+                                "tgs-card-meta"
+                            )
                             card_fields = [
-                                ("类型", row["task_type"]),
-                                ("重复参与", row["ignore_hist"]),
                                 (
                                     "账号",
                                     row["accounts_summary"],
@@ -2718,21 +2728,30 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                                     True,
                                     row["chats_full"],
                                 ),
-                                ("关键词", row["keywords"], True),
                             ]
-                            card_fields.append(("新参加", f"{row['joined']}抽奖"))
+                            keywords = str(row["keywords"] or "")
+                            if keywords and keywords not in ("—", "全部链接"):
+                                card_fields.append(("关键词", keywords, True))
+                            try:
+                                joined = int(str(row["joined"]).strip() or 0)
+                            except (TypeError, ValueError):
+                                joined = 0
+                            if joined > 0:
+                                card_fields.append(("新参与", f"{joined} 个抽奖"))
                         mobile_card_fields(card_fields)
-                        # 中奖回扫：所有任务都显示是否开启，开启时展示回扫进度
+                        # 中奖回扫只对中奖扫描任务有意义，其余任务不再占一行「未开启」
                         sweep_text = _card_sweep_state(n)
-                        card_sweep_els[n] = ui.html(
-                            _card_sweep_html(sweep_text)
-                        ).classes("w-full")
-                        card_sweep_texts[n] = sweep_text
-                        # 执行时间单独渲染，运行中由状态回调/轮询每秒刷新耗时
-                        card_time_els[n] = ui.html(_card_time_html(time_text)).classes(
-                            "w-full"
-                        )
-                        card_time_texts[n] = time_text
+                        if row["source_type"] == SOURCE_WIN:
+                            card_sweep_els[n] = ui.html(
+                                _card_sweep_html(sweep_text)
+                            ).classes("w-full")
+                            card_sweep_texts[n] = sweep_text
+                        # 从未运行过的任务不显示空白的「执行时间 —」
+                        if time_text and time_text != "—":
+                            card_time_els[n] = ui.html(
+                                _card_time_html(time_text)
+                            ).classes("w-full")
+                            card_time_texts[n] = time_text
                         with ui.row().classes("w-full mobile-card-actions"):
                             # 启动/停止两个按钮都创建，按运行状态切换显隐（创建后自动启动也能跟着变）
                             # 直接交给 NiceGUI 调度（它会带着元素槽栈上下文 await）：
@@ -2770,17 +2789,11 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                                 "复制",
                                 on_click=lambda nn=n: duplicate_task(nn),
                             ).props("flat dense color=primary")
+                            ui.element("div").classes("tgs-action-sep")
                             ui.button(
                                 "删除",
                                 on_click=lambda nn=n: remove_task(nn),
                             ).props("flat dense color=negative")
-                            pin_color = "primary" if row["pinned"] else "grey-7"
-                            ui.button(
-                                icon="push_pin",
-                                on_click=lambda nn=n: toggle_pin(nn),
-                            ).props(f"flat dense color={pin_color}").tooltip(
-                                "取消置顶" if row["pinned"] else "置顶"
-                            )
                 limit = mobile_state["limit"]
                 if len(rows) > limit:
                     ui.button(
@@ -2841,6 +2854,32 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             ui.button("取消", on_click=copy_id_dlg.close).props("flat")
             ui.button("复制", color="primary", on_click=do_copy_by_id)
 
+    # —— 删除任务确认：弹窗在页面级创建一次，避免列表重绘后按钮失效 ——
+    delete_state: dict = {}
+
+    def _do_remove_task() -> None:
+        name = str(delete_state.pop("name", "") or "")
+        delete_dlg.close()
+        if not name or name not in tasks:
+            return
+        tasks.pop(name, None)
+        _GLOBAL_REMOVED.setdefault(wd_key, set()).add(name)
+        _GLOBAL_ENGINES.pop(engine_key(name), None)
+        _GLOBAL_STATUS_CBS.pop(engine_key(name), None)
+        _persist()
+        render_tasks()
+
+    with (
+        ui.dialog().props("transition-show=fade transition-hide=fade") as delete_dlg,
+        ui.card().classes("w-full max-w-sm"),
+    ):
+        add_dialog_close_button(delete_dlg)
+        ui.label("删除任务").classes("text-lg font-semibold")
+        delete_label = ui.label("").classes("text-sm text-gray-600")
+        with ui.row().classes("w-full justify-end"):
+            ui.button("取消", on_click=delete_dlg.close).props("flat")
+            ui.button("删除", color="negative", on_click=_do_remove_task)
+
     # 顶部操作行与其它 tab 统一：主操作在左，次要操作在右，整行两端对齐
     with ui.row().classes(
         "w-full items-center justify-between gap-2 flex-wrap tgs-tab-actions"
@@ -2851,6 +2890,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             icon="content_copy",
             on_click=open_copy_id_dlg,
         ).props("outline color=primary").tooltip("输入任务 ID，复制该任务的参数")
+    mobile_add_fab(open_add_dialog)
     task_list_container = ui.column().classes("w-full gap-2")
     mobile_state = {"limit": 5}
 
@@ -3090,7 +3130,9 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             attach_select_all(account_select)
 
         with ui.column().classes("w-full gap-2") as channel_pick_row:
-            with ui.row().classes("items-end w-full gap-2 no-wrap"):
+            with ui.row().classes(
+                "items-end w-full gap-2 no-wrap tgs-channel-pick-row"
+            ):
                 channel_select = (
                     ui.select(
                         label="监控频道/群组（可混选、可搜索）",
@@ -3124,6 +3166,7 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 value=None,
                 min=0,
                 max=10000,
+                placeholder="不限",
                 format="%d",
             ).classes("w-full")
             auto_scan_switch = ui.switch("启动时自动扫描一轮", value=True)

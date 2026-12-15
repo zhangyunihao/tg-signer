@@ -11,7 +11,12 @@ from nicegui import ui
 from tg_signer.core import get_api_config, get_proxy, safe_disconnect
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import file_snapshot
-from tg_signer.webui.common import add_dialog_close_button, pretty_json, state
+from tg_signer.webui.common import (
+    add_dialog_close_button,
+    copy_text_to_clipboard,
+    pretty_json,
+    state,
+)
 from tg_signer.webui.data import (
     account_identities,
     apply_account_order,
@@ -500,10 +505,11 @@ def user_info_block() -> Callable[[], None]:
             ui.notify("状态查询进行中，请稍候", type="warning")
             return
         names = apply_account_order(
-            sorted(p.stem for p in Path(".").glob("*.session")), state.workdir
+            sorted(p.stem for p in Path(state.workdir).glob("*.session")),
+            state.workdir,
         )
         if not names:
-            ui.notify("未发现账户（当前目录无 *.session）", type="warning")
+            ui.notify("未发现账户（工作目录无 *.session）", type="warning")
             return
         _spamb_checking[0] = True
         with (
@@ -640,6 +646,36 @@ def user_info_block() -> Callable[[], None]:
         full_labels.clear()
         full_shown.clear()
         _reload_channels_full()
+        names = sorted(p.stem for p in Path(state.workdir).glob("*.session"))
+        env_account = os.environ.get("TG_ACCOUNT")
+        if env_account and env_account not in names:
+            names.append(env_account)
+        names = apply_account_order(names, state.workdir)
+        identities = account_identities(names, workdir=state.workdir) if names else {}
+
+        def copy_accounts_info() -> (
+            None
+        ):  # tgs-io-allow: 一次性用户操作路径，非周期轮询
+            """复制全部账号：每行一个，手机号 + 系统账户名 + 飞机用户名 + 名称。"""
+            lines = []
+            for n in names:
+                info = identities.get(n) or {}
+                phone = str(info.get("phone") or "").strip()
+                username = str(info.get("username") or "").strip()
+                display = str(info.get("name") or "").strip()
+                lines.append(
+                    " ".join(
+                        [
+                            phone if phone else "未知手机号",
+                            n,
+                            f"@{username}" if username else "无用户名",
+                            display if display else "无名称",
+                        ]
+                    )
+                )
+            copy_text_to_clipboard("\n".join(lines))
+            ui.notify(f"已复制 {len(lines)} 个账号信息", type="positive")
+
         with container:
             # —— 账户管理 ——
             with ui.card().classes("w-full shadow-sm tgs-account-card"):
@@ -651,7 +687,16 @@ def user_info_block() -> Callable[[], None]:
                         ui.icon("swap_vert").classes("text-gray-400").tooltip(
                             "用上下箭头调整顺序，保存后各页面账号下拉也按此顺序显示"
                         )
-                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                    with ui.row().classes(
+                        "items-center gap-2 flex-wrap tgs-account-actions"
+                    ):
+                        ui.button(
+                            "复制账号",
+                            icon="content_copy",
+                            on_click=copy_accounts_info,
+                        ).props("outline").tooltip(
+                            "复制全部账号，一行一个：手机号 账户名 @用户名 名称"
+                        )
                         ui.button(
                             "限流记录",
                             icon="history",
@@ -672,17 +717,11 @@ def user_info_block() -> Callable[[], None]:
                                 add_dlg.open(),
                             ),  # tgs-io-allow: NiceGUI 对话框 open()，非文件 IO
                         ).props("outline")
-                names = sorted(p.stem for p in Path(".").glob("*.session"))
-                env_account = os.environ.get("TG_ACCOUNT")
-                if env_account and env_account not in names:
-                    names.append(env_account)
-                names = apply_account_order(names, state.workdir)
                 if not names:
-                    ui.label("未发现账户（当前目录无 *.session）").classes(
-                        "text-sm text-gray-500"
-                    )
+                    ui.label(
+                        f"会话目录中未找到 *.session（工作目录：{state.workdir}）"
+                    ).classes("text-sm text-gray-500")
                 else:
-                    identities = account_identities(names, workdir=state.workdir)
                     # 同一 Telegram 账号可能有多份 session，聚合用于重复标注
                     ids_by_uid: dict = {}
                     for n, info in identities.items():

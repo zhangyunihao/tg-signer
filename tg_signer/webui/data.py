@@ -452,6 +452,7 @@ def account_identities(  # tgs-io-allow: 账户身份有指纹缓存，限流刷
             "user_id": user_id,
             "name": name_full,
             "username": data.get("username") or "",
+            "phone": (data.get("phone_number") or "").strip(),
         }
     return mapping
 
