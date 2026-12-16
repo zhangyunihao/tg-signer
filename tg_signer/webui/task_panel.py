@@ -86,6 +86,14 @@ from tg_signer.webui.giveaway import (
 from tg_signer.webui.giveaway import (
     load_task_store as _load_giveaway_store,
 )
+from tg_signer.webui.sign_schedule import (
+    DEFAULT_SIGN_TIME,
+    describe_next_run,
+    due_now,
+    load_sign_schedule,
+    parse_hhmm,
+    update_sign_schedule,
+)
 from tg_signer.webui.task_history import (
     append_task_history,
     load_task_accounts,
@@ -102,6 +110,9 @@ logger = logging.getLogger(__name__)
 # 多账号错峰启动总跨度（秒）：N 个账号的签到启动时间在此跨度内按槽位递增错开，
 # 避免同一群里连续出现多个账号的签到消息；单账号不生效
 ACCOUNT_STAGGER_SPREAD = 300
+
+# 每日定时签到的检查周期（秒）：到点后由服务端后台任务拉起，不依赖浏览器会话
+DAILY_SIGN_CHECK_INTERVAL = 30.0
 
 
 def build_combo_sub_spec(
@@ -513,6 +524,8 @@ class TaskRunnerBlock:
         return list(cls.output_lines)[-n:]
 
     def __init__(self) -> None:
+        # 每日定时签到置顶：放在 tab 最上方，配置一次后到点自动执行
+        self._build_daily_sign_section()
         ui.label("选择任务类型、任务与账号启动；历史可复制参数。").classes(
             "text-sm text-gray-500 tgs-tab-intro"
         )
@@ -742,6 +755,111 @@ class TaskRunnerBlock:
             with ui.row().classes("gap-2 justify-end w-full tgs-dialog-footer"):
                 ui.button("执行", color="primary", on_click=self.start_task)
 
+    # ---- 每日定时签到（置顶卡片） ----
+
+    def _build_daily_sign_section(self) -> None:
+        cfg = load_sign_schedule()
+        options = list_task_names("signer", state.workdir)
+        task_value = str(cfg.get("task") or "")
+        account_options = self._get_account_names()
+        account_value = [
+            str(a) for a in (cfg.get("accounts") or []) if str(a) in account_options
+        ]
+        with ui.card().classes("w-full border rounded-xl tgs-daily-sign"):
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                ui.icon("alarm").classes("text-primary")
+                ui.label("每日定时签到").classes("text-base font-semibold")
+                self.daily_switch = ui.switch("启用", value=bool(cfg.get("enabled")))
+                self.daily_status = ui.label("").classes("text-xs text-gray-500")
+            with ui.row().classes("w-full items-end gap-2 flex-wrap"):
+                self.daily_time = (
+                    ui.input(
+                        label="执行时间",
+                        value=str(cfg.get("time") or DEFAULT_SIGN_TIME),
+                    )
+                    .props('mask="##:##" outlined dense')
+                    .classes("min-w-[130px]")
+                    .tooltip("HH:MM，每天到这个时间自动执行一次签到任务")
+                )
+                self.daily_task = ui.select(
+                    label="签到任务",
+                    options=options,
+                    value=task_value if task_value in options else None,
+                    with_input=True,
+                ).classes("min-w-[200px]")
+                self.daily_accounts = (
+                    ui.select(
+                        label="账号（留空＝任务绑定账号）",
+                        options=account_options,
+                        multiple=True,
+                        value=account_value,
+                    )
+                    .classes("min-w-[240px]")
+                    .props("use-chips")
+                )
+                ui.button("保存定时", color="primary", on_click=self._save_daily_sign)
+        self._refresh_daily_status()
+
+    def _refresh_daily_options(self) -> None:
+        """刷新置顶卡片的任务/账号候选（新增任务或账号变化后可见）。"""
+        options = list_task_names("signer", state.workdir)
+        self.daily_task.options = options
+        if self.daily_task.value not in options:
+            self.daily_task.value = None
+        self.daily_task.update()
+        accounts = self._get_account_names()
+        self.daily_accounts.options = accounts
+        self.daily_accounts.value = [
+            a for a in (self.daily_accounts.value or []) if a in set(accounts)
+        ]
+        self.daily_accounts.update()
+        self._refresh_daily_status()
+
+    def _refresh_daily_status(self) -> None:
+        cfg = load_sign_schedule()
+        parts = [f"下次执行：{describe_next_run(cfg)}"]
+        if cfg.get("last_run_at"):
+            parts.append(f"上次执行：{cfg['last_run_at']}")
+        if cfg.get("enabled") and not str(cfg.get("task") or ""):
+            parts.append("请先选择签到任务")
+        self.daily_status.text = " · ".join(parts)
+        self.daily_status.update()
+
+    def _save_daily_sign(self) -> None:
+        enabled = bool(self.daily_switch.value)
+        hhmm = parse_hhmm(self.daily_time.value)
+        task = str(self.daily_task.value or "").strip()
+        accounts = [str(a) for a in (self.daily_accounts.value or []) if a]
+        if hhmm is None:
+            if enabled:
+                ui.notify("执行时间格式不正确", type="warning")
+                return
+            # 仅关闭定时：时间无效时沿用已保存时间，不影响关闭操作
+            hhmm = parse_hhmm(load_sign_schedule().get("time")) or parse_hhmm(
+                DEFAULT_SIGN_TIME
+            )
+        if enabled and not task:
+            ui.notify("请选择要定时执行的签到任务", type="warning")
+            return
+        try:
+            # 读-改-写：保留后台调度写入的「上次执行」记录
+            update_sign_schedule(
+                enabled=enabled,
+                time=f"{hhmm[0]:02d}:{hhmm[1]:02d}",
+                task=task,
+                accounts=accounts,
+            )
+        except (TimeoutError, OSError) as exc:
+            notify_error(exc)
+            return
+        self._refresh_daily_status()
+        ui.notify(
+            f"已保存每日定时签到：{hhmm[0]:02d}:{hhmm[1]:02d} {task}"
+            if enabled
+            else "已关闭每日定时签到",
+            type="positive",
+        )
+
     def _get_task_names(
         self, task_type: str | None = None
     ) -> list[str]:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
@@ -946,6 +1064,9 @@ class TaskRunnerBlock:
         self.history_table.rows = rows
         self.history_table.update()
         self._render_history_cards()
+        # 定时任务到点启动会追加历史记录：顺带把置顶卡片的下次/上次执行刷新掉
+        if getattr(self, "daily_status", None) is not None:
+            self._refresh_daily_status()
 
     @staticmethod
     def _status_color(status: str) -> str:
@@ -1123,6 +1244,15 @@ class TaskRunnerBlock:
         if self._launch(self.type_select.value or "", task_name, accounts):
             self.dialog.close()
 
+    def _notify(self, message: str, notify_type: str = "positive") -> None:
+        """界面提示：定时调度等无浏览器会话的调用方直接跳过。"""
+        if not getattr(self, "_ui_alive", True):
+            return
+        try:
+            ui.notify(message, type=notify_type)
+        except RuntimeError:
+            logger.debug("无客户端会话，跳过任务启动提示: %s", message)
+
     def _launch(
         self,
         task_type: str,
@@ -1161,7 +1291,7 @@ class TaskRunnerBlock:
                 None,
             )
             if not combo or not combo.get("subs"):
-                ui.notify("组合任务不存在或没有子任务", type="warning")
+                self._notify("组合任务不存在或没有子任务", "warning")
                 return False
             combo_subs = combo["subs"]
             if sub_indexes is not None:
@@ -1169,7 +1299,7 @@ class TaskRunnerBlock:
                     sub for i, sub in enumerate(combo_subs) if i in set(sub_indexes)
                 ]
                 if not combo_subs:
-                    ui.notify("请至少勾选一个子任务", type="warning")
+                    self._notify("请至少勾选一个子任务", "warning")
                     return False
             # 抽奖子任务：附带当前全局「连续已开奖止损」值作兼容透传，
             # 实际以 giveaway_runner 启动时读取的全局设置为准
@@ -1183,7 +1313,7 @@ class TaskRunnerBlock:
                 available = set(self._get_account_names())
                 accounts = [a for a in accounts if a in available]
                 if not accounts:
-                    ui.notify("所选账号均不可用", type="warning")
+                    self._notify("所选账号均不可用", "warning")
                     return False
                 sub_account_sets = [list(accounts) for _ in combo_subs]
             else:
@@ -1199,13 +1329,13 @@ class TaskRunnerBlock:
                 available = set(self._get_account_names())
                 accounts = [a for a in accounts if a in available]
                 if not accounts:
-                    ui.notify("组合任务的子任务都没有绑定可用账号", type="warning")
+                    self._notify("组合任务的子任务都没有绑定可用账号", "warning")
                     return False
         # 全局设置「账号被占用时直接报错」：选中账号与运行中任务重叠则拒绝启动
         try:
             task_service.TaskService.ensure_available(state.workdir, accounts)
         except task_service.AccountBusyError as exc:
-            ui.notify(str(exc), type="warning")
+            self._notify(str(exc), "warning")
             return False
         # 多账号时打乱启动顺序，避免每次都按相同顺序发言
         accounts = [a for a in accounts if a]
@@ -1310,7 +1440,7 @@ class TaskRunnerBlock:
                             combo_events.append(events_path)
                         spec_subs.append(built)
                 if not spec_subs:
-                    ui.notify(f"无法构建命令: {account}", type="warning")
+                    self._notify(f"无法构建命令: {account}", "warning")
                     return None
                 spec_payload = {"subs": spec_subs}
                 if start_at:
@@ -1328,7 +1458,7 @@ class TaskRunnerBlock:
             else:
                 args = self._build_args(account, task_type, task_name)
                 if not args:
-                    ui.notify(f"无法构建命令: {account}", type="warning")
+                    self._notify(f"无法构建命令: {account}", "warning")
                     return None
                 cmd = [sys.executable, "-m", "tg_signer.task_runner"] + args
             # 每账号进程独立统计聊天级进度：started=已开始的聊天数，failed=签到失败数
@@ -1423,9 +1553,9 @@ class TaskRunnerBlock:
         probe_accounts = list(accounts[:limit]) if limit > 0 else list(accounts)
         ok, waiting, max_entries = lease.headroom(probe_accounts)
         if not ok:
-            ui.notify(
+            self._notify(
                 f"排队任务已满（{waiting}/{max_entries}），请等待运行中的任务结束",
-                type="warning",
+                "warning",
             )
             return False
         if is_combo:
@@ -1473,15 +1603,17 @@ class TaskRunnerBlock:
         if not procs and not run["pending"] and not run["waiting"]:
             self.runs.pop(record["id"], None)
             task_service.TaskService.release_all(record["id"])
-            ui.notify("未能启动任务", type="negative")
+            self._notify("未能启动任务", "negative")
             return False
         # 账号列展示本次任务的全部账号（含排队中的账号）
         record["accounts"] = ", ".join(accounts)
         append_task_history(record)
-        self._refresh_history_table()
-        self._sync_queue_status(run)
         self._poll_enabled = True
-        self._update_status()
+        # 定时调度等无界面实例只登记运行态，不触碰表格/状态控件
+        if getattr(self, "_ui_alive", True):
+            self._refresh_history_table()
+            self._sync_queue_status(run)
+            self._update_status()
         queued = len(run["pending"]) + len(run["waiting"])
         tip = "服务重启后已自动恢复" if auto else "已启动"
         tip_text = (
@@ -1489,7 +1621,7 @@ class TaskRunnerBlock:
             if queued
             else f"{tip}（{len(accounts)} 个账号）"
         )
-        ui.notify(f"{tip_text}: {task_name}", type="positive")
+        self._notify(f"{tip_text}: {task_name}")
         return True
 
     def _reader(
@@ -2423,9 +2555,7 @@ class TaskRunnerBlock:
                 list_container = ui.column().classes("w-full gap-0 p-1")
             # 底部：勾选统计 + 重试签到 / 重新加入 / 关闭
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                sel_label = ui.label("已选 0 个失败频道").classes(
-                    "text-xs text-gray-600"
-                )
+                sel_label = ui.label("已选 0").classes("text-xs text-gray-600")
                 with ui.row().classes("ml-auto gap-2 items-center"):
                     retry_btn = ui.button(
                         "重试签到", color="primary", on_click=lambda: retry_sign()
@@ -2443,7 +2573,7 @@ class TaskRunnerBlock:
 
             def refresh_selection() -> None:
                 n = len([i for i in selected if details[i].get("status") == "失败"])
-                sel_label.text = f"已选 {n} 个失败频道"
+                sel_label.text = f"已选 {n}"
                 sel_label.update()
                 retry_btn.set_enabled(n > 0)
                 join_btn.set_enabled(n > 0)
@@ -3042,8 +3172,17 @@ class TaskRunnerBlock:
 
     @classmethod
     async def _pending_scheduler_loop(cls) -> None:
+        last_daily_check = 0.0
         while True:
             await asyncio.sleep(cls.PENDING_SCHEDULER_INTERVAL)
+            now_ts = time.time()
+            # 每日定时签到：与是否有页面打开无关，到点由服务端直接拉起
+            if now_ts - last_daily_check >= DAILY_SIGN_CHECK_INTERVAL:
+                last_daily_check = now_ts
+                try:
+                    await cls._daily_sign_tick()
+                except Exception:  # noqa: BLE001 - 后台任务不能因单次失败退出
+                    logger.exception("每日定时签到调度失败")
             if not cls.runs:
                 continue
             try:
@@ -3054,6 +3193,57 @@ class TaskRunnerBlock:
                 cls.finalize_finished_runs()
             except Exception:  # noqa: BLE001 - 后台任务不能因单次失败退出
                 logger.exception("服务端补位调度失败")
+
+    @classmethod
+    async def _daily_sign_tick(cls) -> None:
+        """到点则启动一次每日定时签到；成功后记录当日已执行。"""
+        cfg = await asyncio.to_thread(load_sign_schedule)
+        now = datetime.now()
+        if not due_now(cfg, now):
+            return
+        started = await asyncio.to_thread(cls.launch_daily_sign, cfg)
+        if not started:
+            # 失败（如账号被占用）不记录执行日期，下个周期继续重试
+            logger.info("每日定时签到未能启动，稍后重试: %s", cfg.get("task"))
+            return
+        await asyncio.to_thread(
+            update_sign_schedule,
+            last_run_date=f"{now:%Y-%m-%d}",
+            last_run_at=f"{now:%Y-%m-%d %H:%M:%S}",
+        )
+        logger.info("每日定时签到已启动: %s", cfg.get("task"))
+
+    @classmethod
+    def _headless_launcher(cls) -> "TaskRunnerBlock":
+        """无浏览器会话的启动器：只复用启动逻辑，不创建任何界面元素。"""
+        inst = cls.__new__(cls)
+        inst._ui_alive = False
+        inst._poll_enabled = False
+        inst._poll_client = None
+        inst._rendered_labels = deque()
+        inst._last_render_seq = None
+        inst._last_clear_seq = 0
+        return inst
+
+    @classmethod
+    def launch_daily_sign(cls, cfg: dict) -> bool:
+        """按定时配置启动签到 (run-once)：账号留空时用任务绑定账号，再退到全部账号。"""
+        task_name = str(cfg.get("task") or "").strip()
+        if not task_name:
+            return False
+        inst = cls._headless_launcher()
+        available = inst._get_account_names()
+        wanted = [
+            str(a) for a in (cfg.get("accounts") or []) if str(a) in set(available)
+        ]
+        if not wanted:
+            bound = load_task_accounts().get(f"签到 (run-once)|{task_name}", [])
+            wanted = [str(a) for a in bound if str(a) in set(available)]
+        accounts = wanted or available
+        if not accounts:
+            logger.warning("每日定时签到跳过：%s 没有可用账号", task_name)
+            return False
+        return inst._launch("签到 (run-once)", task_name, accounts)
 
     def _check_finished_runs(self) -> None:
         finished_ids: list[str] = []
@@ -3264,6 +3454,7 @@ class TaskRunnerBlock:
             self._auto_restore()
         self._on_type_change()
         self._refresh_accounts()
+        self._refresh_daily_options()
         self._refresh_history_table()
         self._update_status()
         # 任务由其他浏览器标签页启动、或本页刷新后重新接入时，runs 里可能已有

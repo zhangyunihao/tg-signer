@@ -410,6 +410,8 @@ class RandomChatEngine:
         # 轮次等待截止时间（time.monotonic）；非 None 表示正在等待下一轮，
         # 此时所有客户端已断开，不占用 session 数据库
         self._next_round_at: Optional[float] = None
+        # 发送延迟截止时间（time.monotonic）；非 None 表示本轮尚未开始发送
+        self._delay_until: Optional[float] = None
         # 数据库被占用后的重试等待截止时间（time.monotonic）
         self._lock_wait_until: Optional[float] = None
         # 累计已发送条数（跨轮次）
@@ -617,6 +619,9 @@ class RandomChatEngine:
         if self._lock_wait_until is not None:
             remain = max(0, int(self._lock_wait_until - time.monotonic()))
             return f"运行中 (数据库占用 剩{remain}s后重试)"
+        if self._delay_until is not None:
+            remain = max(0, int(self._delay_until - time.monotonic()))
+            return f"运行中 (延迟发送 剩{remain}s)"
         if self._next_round_at is not None:
             remain = max(0, int(self._next_round_at - time.monotonic()))
             return f"运行中 (等待第{self._round + 1}轮 剩{remain}s)"
@@ -645,6 +650,7 @@ class RandomChatEngine:
         max_concurrent_accounts: int = 0,
         max_queue_entries: int = 0,
         group_exclusive: bool = False,
+        send_delay: int = 0,
     ) -> bool:
         if self.running:
             log("任务已在运行中")
@@ -656,6 +662,7 @@ class RandomChatEngine:
         self._round = 0
         self._rounds = max(1, repeat_count + 1)
         self._next_round_at = None
+        self._delay_until = None
         self._lock_wait_until = None
         self._total_sent = 0
         self.using_custom_pool = bool(phrases)
@@ -694,6 +701,7 @@ class RandomChatEngine:
                 total_count,
                 repeat_count=max(0, repeat_count),
                 repeat_interval=max(0, repeat_interval),
+                send_delay=max(0, send_delay),
             )
         )
         if on_finish is not None:
@@ -934,6 +942,27 @@ class RandomChatEngine:
         finally:
             self._lock_wait_until = None
 
+    async def _wait_send_delay(
+        self, delay: int, round_no: int, rounds: int, log
+    ) -> bool:
+        """发送延迟：本轮开始发送前等待 delay 秒；返回 True 表示等待中被停止。
+
+        等待期间还没有连接任何账号，不占用 session 数据库与发言槽位。
+        """
+        prefix = f"第 {round_no}/{rounds} 轮" if rounds > 1 else ""
+        log(
+            f"{datetime.now():%H:%M:%S} {prefix}发送延迟 {delay} 秒，等待结束后开始发送"
+        )
+        self._delay_until = time.monotonic() + delay
+        try:
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                return True
+            except TimeoutError:
+                return False
+        finally:
+            self._delay_until = None
+
     async def _wait_next_round(self, wait: int, round_no: int, log) -> bool:
         """等待下一轮（期间客户端已断开）；返回 True 表示等待中被停止"""
         if wait <= 0:
@@ -964,6 +993,7 @@ class RandomChatEngine:
         total_count,
         repeat_count: int = 0,
         repeat_interval: int = 0,
+        send_delay: int = 0,
     ) -> None:
         rounds = max(1, repeat_count + 1)
         self._rounds = rounds
@@ -986,7 +1016,12 @@ class RandomChatEngine:
                 break
             self._round = round_no
             self.progress = {}
-            # 每轮独立计算 20 分钟硬上限，轮次间隔的等待时间不计入其中
+            # 发送延迟：本轮开始前先等一段时间，期间不连接账号
+            if send_delay > 0 and await self._wait_send_delay(
+                send_delay, round_no, rounds, log
+            ):
+                break
+            # 每轮独立计算 20 分钟硬上限，轮次间隔与发送延迟都不计入其中
             self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
             # 跨任务账号排队：本轮需要的账号全部空闲后才连接，避免与其它
             # 任务同时占用同一 session
@@ -1163,6 +1198,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 旧任务没有重复字段：默认只执行一次
         cfg.setdefault("repeat_count", 0)
         cfg.setdefault("repeat_interval", 0)
+        # 旧任务没有发送延迟：默认 0（不延迟）
+        cfg.setdefault("send_delay", 0)
     store["tasks"] = {
         name: {k: v for k, v in cfg.items() if not k.startswith("_")}
         for name, cfg in tasks.items()
@@ -1187,6 +1224,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "total_count": cfg["total_count"],
                 "repeat_count": int(cfg.get("repeat_count") or 0),
                 "repeat_interval": int(cfg.get("repeat_interval") or 0),
+                "send_delay": max(0, int(cfg.get("send_delay") or 0)),
                 "session_dir": str(cfg["session_dir"]),
                 "custom_phrases": list(cfg.get("custom_phrases") or []),
                 # 上次执行的开始时间与时长（运行结束或停止时写入时长）
@@ -1237,6 +1275,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             merged = dict(cfg)
             merged.setdefault("repeat_count", 0)
             merged.setdefault("repeat_interval", 0)
+            merged.setdefault("send_delay", 0)
             tasks[name] = merged
             ensure_engine(name)
             added = True
@@ -1376,6 +1415,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         interval_input.value = cfg["interval"]
         delete_input.value = cfg["delete_after"]
         total_input.value = cfg["total_count"]
+        send_delay_input.value = int(cfg.get("send_delay") or 0)
         # 存储是额外轮数，界面按总轮数回填
         repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
@@ -1387,6 +1427,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             interval_input,
             delete_input,
             total_input,
+            send_delay_input,
             repeat_input,
             repeat_interval_input,
             phrases_input,
@@ -1437,6 +1478,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             max_concurrent_accounts=load_account_parallel_limit(workdir),
             max_queue_entries=task_service.TaskService.queue_cap(workdir),
             group_exclusive=load_random_chat_group_exclusive(workdir),
+            send_delay=int(cfg.get("send_delay") or 0),
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
@@ -1496,6 +1538,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
+            # 发送延迟：每轮开始前先等这么多秒再发第一条，0 = 不延迟
+            "send_delay": max(0, int(send_delay_input.value or 0)),
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
             ),
@@ -1549,6 +1593,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     "name": "delete_after",
                     "label": "删除延迟",
                     "field": "delete_after",
+                    "align": "left",
+                },
+                {
+                    "name": "send_delay",
+                    "label": "发送延迟",
+                    "field": "send_delay",
                     "align": "left",
                 },
                 {
@@ -1616,6 +1666,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             f"{cfg['delete_after']}s"
                             if cfg["delete_after"]
                             else "不删除"
+                        ),
+                        "send_delay": (
+                            format_wait(int(cfg.get("send_delay") or 0))
+                            if int(cfg.get("send_delay") or 0)
+                            else "不延迟"
                         ),
                         "total": str(cfg["total_count"])
                         if cfg["total_count"]
@@ -1765,6 +1820,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             ("群组", chat_summary, True, True, chat_full),
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
+                            ("发送延迟", row["send_delay"]),
                             ("语库", row["phrases"]),
                             ("重复", row["repeat"]),
                         ]
@@ -2046,6 +2102,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             interval_input = ui.number(
                 label="发送间隔（秒）", value=50, min=1, max=3600, format="%d"
             ).classes("w-36")
+            send_delay_input = ui.number(
+                label="发送延迟（秒，0或空=不延迟）",
+                value=0,
+                min=0,
+                max=86400,
+                format="%d",
+            ).classes("w-44")
             delete_input = ui.number(
                 label="删除延迟（秒，0或空=不删除）",
                 value=0,
@@ -2089,9 +2152,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             .props("outlined autogrow")
         )
 
-        ui.label("间隔建议不少于 5 秒；同一账号不可并行运行。").classes(
-            "text-xs text-amber-600"
-        )
+        ui.label(
+            "间隔建议不少于 5 秒；发送延迟为每轮开始前先等待的时长（等待期间不连接账号）；"
+            "同一账号不可并行运行。"
+        ).classes("text-xs text-amber-600")
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):
             ui.button("取消", on_click=add_dlg.close).props("flat")
             ui.button("确定添加", color="primary", on_click=on_add_task)
