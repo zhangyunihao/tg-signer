@@ -420,7 +420,7 @@ class RandomChatEngine:
         # 轮次等待截止时间（time.monotonic）；非 None 表示正在等待下一轮，
         # 此时所有客户端已断开，不占用 session 数据库
         self._next_round_at: Optional[float] = None
-        # 发送延迟截止时间（time.monotonic）；非 None 表示本轮尚未开始发送
+        # 启动前等待截止时间（time.monotonic）；非 None 表示任务尚未开始发送
         self._delay_until: Optional[float] = None
         # 数据库被占用后的重试等待截止时间（time.monotonic）
         self._lock_wait_until: Optional[float] = None
@@ -631,7 +631,7 @@ class RandomChatEngine:
             return f"运行中 (数据库占用 剩{remain}s后重试)"
         if self._delay_until is not None:
             remain = max(0, int(self._delay_until - time.monotonic()))
-            return f"运行中 (延迟发送 剩{remain}s)"
+            return f"运行中 (启动前等待 剩{remain}s)"
         if self._next_round_at is not None:
             remain = max(0, int(self._next_round_at - time.monotonic()))
             return f"运行中 (等待第{self._round + 1}轮 剩{remain}s)"
@@ -952,17 +952,12 @@ class RandomChatEngine:
         finally:
             self._lock_wait_until = None
 
-    async def _wait_send_delay(
-        self, delay: int, round_no: int, rounds: int, log
-    ) -> bool:
-        """发送延迟：本轮开始发送前等待 delay 秒；返回 True 表示等待中被停止。
+    async def _wait_start_delay(self, delay: int, log) -> bool:
+        """启动前等待：任务第一轮开始发送前等待 delay 秒；返回 True 表示等待中被停止。
 
         等待期间还没有连接任何账号，不占用 session 数据库与发言槽位。
         """
-        prefix = f"第 {round_no}/{rounds} 轮" if rounds > 1 else ""
-        log(
-            f"{datetime.now():%H:%M:%S} {prefix}发送延迟 {delay} 秒，等待结束后开始发送"
-        )
+        log(f"{datetime.now():%H:%M:%S} 启动前等待 {delay} 秒，等待结束后开始发送")
         self._delay_until = time.monotonic() + delay
         try:
             try:
@@ -1026,12 +1021,14 @@ class RandomChatEngine:
                 break
             self._round = round_no
             self.progress = {}
-            # 发送延迟：本轮开始前先等一段时间，期间不连接账号
-            if send_delay > 0 and await self._wait_send_delay(
-                send_delay, round_no, rounds, log
+            # 启动前等待：只在第一轮开始前等一次，期间不连接账号
+            if (
+                round_no == 1
+                and send_delay > 0
+                and await self._wait_start_delay(send_delay, log)
             ):
                 break
-            # 每轮独立计算 20 分钟硬上限，轮次间隔与发送延迟都不计入其中
+            # 每轮独立计算 20 分钟硬上限，轮次间隔与启动前等待都不计入其中
             self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
             # 跨任务账号排队：本轮需要的账号全部空闲后才连接，避免与其它
             # 任务同时占用同一 session
@@ -1208,7 +1205,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 旧任务没有重复字段：默认只执行一次
         cfg.setdefault("repeat_count", 0)
         cfg.setdefault("repeat_interval", 0)
-        # 旧任务没有发送延迟：默认 0（不延迟）
+        # 旧任务没有启动前等待：默认 0（立即开始）
         cfg.setdefault("send_delay", 0)
     store["tasks"] = {
         name: {k: v for k, v in cfg.items() if not k.startswith("_")}
@@ -1548,7 +1545,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
-            # 发送延迟：每轮开始前先等这么多秒再发第一条，0 = 不延迟
+            # 启动前等待：任务开始前先等这么多秒再发第一条，0 = 立即开始
             "send_delay": max(0, int(send_delay_input.value or 0)),
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
@@ -1607,7 +1604,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 },
                 {
                     "name": "send_delay",
-                    "label": "发送延迟",
+                    "label": "启动前等待",
                     "field": "send_delay",
                     "align": "left",
                 },
@@ -1680,7 +1677,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         "send_delay": (
                             format_wait(int(cfg.get("send_delay") or 0))
                             if int(cfg.get("send_delay") or 0)
-                            else "不延迟"
+                            else "立即开始"
                         ),
                         "total": str(cfg["total_count"])
                         if cfg["total_count"]
@@ -1830,7 +1827,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             ("群组", chat_summary, True, True, chat_full),
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
-                            ("发送延迟", row["send_delay"]),
+                            ("启动前等待", row["send_delay"]),
                             ("语库", row["phrases"]),
                             ("重复", row["repeat"]),
                         ]
@@ -2081,7 +2078,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     # —— 添加任务弹窗 ——
     with (
         ui.dialog().props("transition-show=fade transition-hide=fade") as add_dlg,
-        ui.card().classes("w-full max-w-3xl tgs-dialog-card"),
+        ui.card().classes("w-full max-w-3xl tgs-dialog-card tgs-rc-form"),
     ):
         add_dialog_close_button(add_dlg)
         ui.label("添加任务").classes("text-lg font-semibold")
@@ -2111,22 +2108,15 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             interval_input = ui.number(
                 label="发送间隔（秒）", value=50, min=1, max=3600, format="%d"
             ).classes("w-36")
-            send_delay_input = ui.number(
-                label="发送延迟（秒，0或空=不延迟）",
-                value=0,
-                min=0,
-                max=86400,
-                format="%d",
-            ).classes("w-44")
             delete_input = ui.number(
-                label="删除延迟（秒，0或空=不删除）",
+                label="删除延迟（秒）",
                 value=0,
                 min=0,
                 max=86400,
                 format="%d",
             ).classes("w-36")
             total_input = ui.number(
-                label="每账号发送条数（0=不限）",
+                label="每账号发送条数",
                 value=5,
                 min=0,
                 max=1000000,
@@ -2154,15 +2144,29 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
         phrases_input = (
             ui.textarea(
-                label=f"本任务语库（每行一条，留空则使用内置 {len(PHRASES)} 条语库）",
+                label="本任务语库（每行一条）",
                 placeholder="例如：\n今天天气不错\n群里挺热闹啊\n学到了学到了",
             )
             .classes("w-full")
             .props("outlined autogrow")
         )
+        # 内置语库条数独立成一行：保持在标签里会在窄屏被省略号截断
+        ui.label(f"留空则使用内置 {len(PHRASES)} 条语库").classes(
+            "text-xs text-gray-500"
+        )
+
+        # 启动前等待：与常用参数分开，放在表单最后，避免误填成发送间隔
+        send_delay_input = ui.number(
+            label="启动前等待（秒）",
+            value=0,
+            min=0,
+            max=86400,
+            format="%d",
+        ).classes("w-44")
 
         ui.label(
-            "间隔建议不少于 5 秒；发送延迟为每轮开始前先等待的时长（等待期间不连接账号）；"
+            "间隔建议不少于 5 秒；删除延迟 0=不删除，每账号条数 0=不限；"
+            "启动前等待 0 或留空=立即开始（任务启动时只等一次，等待期间不连接账号）；"
             "同一账号不可并行运行。"
         ).classes("text-xs text-amber-600")
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):

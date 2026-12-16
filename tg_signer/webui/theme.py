@@ -29,6 +29,8 @@ MOBILE_DESIGN_CSS = """
         --tgs-brand: #1976d2;
         --tgs-brand-strong: #1565c0;
         --tgs-brand-soft: #e9f1fd;
+        /* 选中态胶囊底：比 soft 深一档，浅色底在手机上看不清选中了哪个 */
+        --tgs-brand-tint: #d3e4fb;
         --tgs-bg: #f4f6fa;
         --tgs-surface: #ffffff;
         --tgs-surface-soft: #f7f9fc;
@@ -113,8 +115,8 @@ MOBILE_DESIGN_CSS = """
     .main-tabs .q-tab__content { justify-content: center; min-width: 0; }
     /* 标签字号由 ≤640px 样式段统一控制（移动端由脚本改写为短名文本） */
     .main-tabs .q-tab__label { color: var(--tgs-text-2); }
-    .main-tabs .q-tab--active { background: var(--tgs-brand-strong); }
-    .main-tabs .q-tab--active .q-tab__label { color: #fff !important; font-weight: 700; }
+    .main-tabs .q-tab--active { background: var(--tgs-brand-tint); }
+    .main-tabs .q-tab--active .q-tab__label { color: var(--tgs-brand-strong) !important; }
     .main-tabs .q-tab__indicator { display: none; }
     /* 点击/脚本聚焦时，浏览器会在 tab 内那个尺寸为 0 的 .q-focus-helper 上
        画默认聚焦描边，视觉上就是标签左侧一个空心小方块（选中态胶囊内尤其
@@ -644,6 +646,8 @@ MOBILE_DESIGN_CSS = """
         --tgs-brand: #1976d2;
         --tgs-brand-strong: #1565c0;
         --tgs-brand-soft: #e9f1fd;
+        /* 选中态胶囊底：比 soft 深一档，浅色底在手机上看不清选中了哪个 */
+        --tgs-brand-tint: #d3e4fb;
         --tgs-surface: #ffffff;
         --tgs-surface-soft: #f7f9fc;
         --tgs-line: #e3e8f0;
@@ -692,10 +696,10 @@ MOBILE_DESIGN_CSS = """
         transition: background-color 0.16s ease;
     }
     .main-tabs .q-tab:hover { background: rgba(25, 118, 210, 0.06); }
-    .main-tabs .q-tab--active { background: var(--tgs-brand-strong); }
+    .main-tabs .q-tab--active { background: var(--tgs-brand-tint); }
     .main-tabs .q-tab--active .q-tab__label {
-        color: #fff !important;
-        font-weight: 700;
+        color: var(--tgs-brand-strong) !important;
+        font-weight: 600;
     }
     .main-tabs .q-tab__label { font-size: 0.875rem; }
     .main-tabs .q-tab__indicator { display: none; }

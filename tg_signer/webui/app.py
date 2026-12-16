@@ -1800,17 +1800,16 @@ def build_ui(auth_code: str = None) -> None:
                 box-shadow: 0 0 0 2px #ffffff;
                 pointer-events: none;
             }
-            /* 选中态：整块实心主色 + 白字。原来只有一层极浅的胶囊底色，
-               有任务在跑的 tab（主色加粗 + 高亮条）反而比选中态更醒目，
-               分不清当前停在哪个 tab；这里把选中态提到最高视觉层级 */
+            /* 选中态：沿用浅色胶囊底，只把底色加深一档（--tgs-brand-tint），
+               原来那层 #e9f1fd 在白底上几乎看不出选中；文字仍用品牌主色加粗，
+               与「运行中」的底部短高亮条区分 */
             .main-tabs .q-tab.q-tab--active,
             .main-tabs .q-tab.q-tab--active:hover,
             .main-tabs .q-tab.q-tab--active:focus {
-                background: var(--tgs-brand-strong) !important;
-                box-shadow: 0 2px 6px rgba(21, 101, 192, 0.28);
+                background: var(--tgs-brand-tint) !important;
             }
             .main-tabs .q-tab.q-tab--active .q-tab__label {
-                color: #fff !important;
+                color: var(--tgs-brand-strong) !important;
                 font-weight: 700;
             }
             /* 选中态自身不需要「运行中」小高亮条 */
@@ -2104,7 +2103,7 @@ def build_ui(auth_code: str = None) -> None:
                     padding: 0 !important;
                     border-radius: 10px !important;
                 }
-                /* 选中态底色由全局样式块统一定义（实心主色 + 白字），此处不重复 */
+                /* 选中态底色由全局样式块统一定义，此处不重复 */
                 /* 浏览器会把 0 宽度的 .q-focus-helper 当作可聚焦元素画出描边，
                    安卓上表现为标签左侧的空心小方块；直接移除该元素，并禁用
                    点击高亮/伪元素内容，保证 tab 内不再出现任何方框 */
@@ -2119,6 +2118,12 @@ def build_ui(auth_code: str = None) -> None:
                 /* tab 文字由页面脚本按断点改写为两字短名（data-full 保存全名），
                    五个 tab 一屏放下；360px 下 13px 保证「退频道」不溢出 */
                 .main-tabs .q-tab .q-tab__label { font-size: 13px; }
+                /* 随机发言新增任务弹窗：字段标签放大一档并加深，避免标签明显
+                   比 16px 的输入值小一截；只作用于该弹窗，不影响其它表单 */
+                .tgs-rc-form .q-field__label { font-size: 15px; }
+                .tgs-rc-form .q-field:not(.q-field--focused) .q-field__label {
+                    color: var(--tgs-text-2);
+                }
                 /* 弹窗：利用几乎全部宽度，高度限制在可视区内（dvh 适配地址栏伸缩），
                    整卡可滚动，并预留底部手势条安全区 */
                 .q-dialog__inner { padding: 8px; }
