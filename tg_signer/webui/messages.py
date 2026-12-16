@@ -511,14 +511,6 @@ _PAGE_HEAD_STYLE = """
     .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
     .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
     .q-notifications__list--bottom { top: 72px !important; bottom: auto !important; }
-    /* 长消息默认折 4 行，点正文展开/收起 */
-    .tgs-msg-clamp {
-        display: -webkit-box;
-        -webkit-line-clamp: 4;
-        -webkit-box-orient: vertical;
-        overflow: hidden;
-    }
-    .tgs-msg-clamp.tgs-msg-open { display: block; }
 </style>
 """
 
@@ -742,23 +734,11 @@ def _build_center_page() -> None:
                     "shrink-0"
                 )
                 # 加重片段（群组/奖品）需按 HTML 渲染；ui.html 默认走 DOMPurify 消毒
-                msg_body = ui.html(message_html(m)).classes(
+                # 消息正文完整展示，不做折叠；点卡片即标为已读
+                ui.html(message_html(m)).classes(
                     "tgs-msg-text text-sm flex-1 min-w-0 "
                     + ("text-gray-900" if unread else "text-gray-500")
                 )
-                # 长消息默认折 4 行：点正文展开/收起，且不触发行级「标为已读」
-                if len(str(m.get("text") or "")) > 160:
-                    msg_body.classes("tgs-msg-clamp")
-                    body_open = {"v": False}
-
-                    def _toggle_body(*_args, _el=msg_body, _st=body_open) -> None:
-                        _st["v"] = not _st["v"]
-                        if _st["v"]:
-                            _el.classes(add="tgs-msg-open")
-                        else:
-                            _el.classes(remove="tgs-msg-open")
-
-                    msg_body.on("click.stop", _toggle_body)
                 if m.get("retry"):
                     # click.stop 阻止冒泡，避免重试时把消息同时标为已读
                     async def _on_retry_click(
