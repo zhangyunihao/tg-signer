@@ -299,13 +299,22 @@ class ResilientSQLiteStorage(SQLiteStorage):
         sqlite 句柄会长期占住 session 文件，导致该账号后续一直连接超时。
         """
         cancelled = threading.Event()
+        done = threading.Event()
+        self._open_done = done
         try:
-            await asyncio.to_thread(self._open_once_sync, cancelled)
+            await asyncio.to_thread(self._open_once_sync, cancelled, done)
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
-    def _open_once_sync(self, cancelled: threading.Event) -> None:
+    def is_opening(self) -> bool:
+        """打开线程是否仍在运行（取消后它还要等锁超时才收尾）。"""
+        done = getattr(self, "_open_done", None)
+        return done is not None and not done.is_set()
+
+    def _open_once_sync(
+        self, cancelled: threading.Event, done: threading.Event
+    ) -> None:
         """在工作线程内完成一次 session 数据库打开（纯同步 sqlite I/O）。"""
         try:
             self._open_once_sync_inner()
@@ -318,6 +327,7 @@ class ResilientSQLiteStorage(SQLiteStorage):
             # 打开期间上层已超时取消：线程无法被取消，这里主动释放句柄
             if cancelled.is_set():
                 self._discard_conn()
+            done.set()
 
     def _open_once_sync_inner(self) -> None:
         path = self.database
@@ -535,6 +545,15 @@ def get_client(
     return client
 
 
+def _storage_is_opening(storage: Any) -> bool:
+    """storage 的打开线程是否仍在运行（仅 ResilientSQLiteStorage 提供该查询）。"""
+    try:
+        checker = getattr(storage, "is_opening", None)
+        return bool(checker()) if callable(checker) else False
+    except Exception:
+        return False
+
+
 async def safe_disconnect(client: Optional[Client], timeout: float = 15.0) -> None:
     """兜底断连：优雅 disconnect 失败/超时后 terminate 重试，最后强制关闭 sqlite 存储。
 
@@ -567,7 +586,10 @@ async def safe_disconnect(client: Optional[Client], timeout: float = 15.0) -> No
             conn = getattr(storage, "conn", None)
         except Exception:
             conn = None
-        if conn is not None:
+        # 打开线程仍占用该连接时不要在主线程 close：sqlite 连接互斥会让
+        # 这里等它放锁（busy_timeout 最长 30 秒），把整个事件循环卡住；
+        # 线程收尾会按取消标记自行关闭连接。
+        if conn is not None and not _storage_is_opening(storage):
             try:
                 await storage.close()
             except Exception:

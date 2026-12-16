@@ -92,6 +92,25 @@ def test_safe_disconnect_ignores_storage_conn_before_open():
     assert client.disconnect_calls == 2
 
 
+def test_safe_disconnect_skips_close_while_storage_opening():
+    """打开线程仍占用 sqlite 连接时，主线程 close 会等到锁超时把循环卡住。"""
+
+    class OpeningStorage:
+        conn = object()
+
+        def is_opening(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            raise AssertionError("打开线程未收尾时不应在主线程 close")
+
+    client = FakeClient(fail_all=True)
+    client.storage = OpeningStorage()
+    asyncio.run(safe_disconnect(client))
+    assert client.disconnect_calls == 2
+    assert client.terminate_calls == 1
+
+
 @pytest.mark.asyncio
 async def test_safe_disconnect_within_running_loop():
     client = FakeClient(fail_graceful=True)

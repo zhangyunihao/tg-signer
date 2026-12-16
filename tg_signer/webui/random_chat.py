@@ -183,6 +183,10 @@ def recent_task_chat_ids(workdir, limit: int = 100) -> List[str]:
 _AUTHZ_CACHE: Dict[str, bool] = {}
 _AUTHZ_PENDING: set = set()
 _AUTHZ_TASK: Dict[str, Optional[asyncio.Task]] = {"task": None}
+# 检测失败（数据库被占用/网络异常）后的冷却：避免页面每次重连都重新探测，
+# 反复拿被占用的 session 数据库去 open（等待写锁会把探测拖到分钟级）。
+_AUTHZ_RETRY_AFTER: Dict[str, float] = {}
+_AUTHZ_FAILURE_COOLDOWN = 60.0
 
 
 async def _check_account_authorized(account: str, session_dir: Path) -> Optional[bool]:
@@ -224,11 +228,13 @@ def schedule_auth_checks(
 ) -> None:
     """后台逐个检测未缓存账户的授权状态，完成后回调 on_done 刷新标注"""
     session_key = str(session_dir)
+    now = time.monotonic()
     todo = [
         n
         for n in names
         if f"{session_key}|{n}" not in _AUTHZ_CACHE
         and f"{session_key}|{n}" not in _AUTHZ_PENDING
+        and _AUTHZ_RETRY_AFTER.get(f"{session_key}|{n}", 0.0) <= now
     ]
 
     async def _run() -> None:
@@ -238,9 +244,14 @@ def schedule_auth_checks(
                 _AUTHZ_PENDING.add(key)
                 try:
                     result = await _check_account_authorized(n, session_dir)
-                    # None = 检测失败（网络/占用等），不缓存，下次刷新会重试
+                    # None = 检测失败（网络/占用等），不缓存，冷却后再试
                     if result is not None:
                         _AUTHZ_CACHE[key] = result
+                        _AUTHZ_RETRY_AFTER.pop(key, None)
+                    else:
+                        _AUTHZ_RETRY_AFTER[key] = (
+                            time.monotonic() + _AUTHZ_FAILURE_COOLDOWN
+                        )
                 finally:
                     _AUTHZ_PENDING.discard(key)
         except Exception:
