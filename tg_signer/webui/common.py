@@ -250,13 +250,6 @@ def mobile_card_result(label: str, text: object, *, runres: str = "") -> None:
     ).classes("w-full tgs-result")
 
 
-def mobile_add_fab(on_click, tooltip_text: str = "新增任务") -> None:
-    """移动端右下角悬浮新增按钮；桌面端由 CSS 隐藏，不影响页面布局。"""
-    ui.button(icon="add", on_click=on_click).props(
-        "round unelevated color=primary"
-    ).classes("tgs-mobile-fab").tooltip(tooltip_text)
-
-
 # 账号多选下拉的「全选」虚拟项：出现在选项最顶部，勾选后自动展开为全部账号
 SELECT_ALL_KEY = "__select_all__"
 

@@ -57,7 +57,6 @@ from tg_signer.webui.common import (
     build_debug_report,
     copy_text_to_clipboard,
     format_duration,
-    mobile_add_fab,
     mobile_card_fields,
     pretty_json,
     read_file_tail,
@@ -2890,7 +2889,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             icon="content_copy",
             on_click=open_copy_id_dlg,
         ).props("outline color=primary").tooltip("输入任务 ID，复制该任务的参数")
-    mobile_add_fab(open_add_dialog)
     task_list_container = ui.column().classes("w-full gap-2")
     mobile_state = {"limit": 5}
 

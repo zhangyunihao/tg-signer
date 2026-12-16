@@ -510,7 +510,7 @@ _PAGE_HEAD_STYLE = """
     body { background: linear-gradient(180deg, #eef1f5 0%, #e3e7ee 100%) fixed !important; }
     .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
     .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
-    .q-notifications__list--bottom { top: 72px !important; bottom: auto !important; }
+    .q-notifications__list--bottom { top: 8px !important; bottom: auto !important; }
 </style>
 """
 

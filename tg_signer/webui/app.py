@@ -1671,12 +1671,24 @@ def build_ui(auth_code: str = None) -> None:
                 right: 16px;
                 z-index: 9001;
             }
-            /* 全局通知消息固定在顶部 tab 栏下方：默认底部弹出会遮挡弹窗底部的「确定」按钮；
-               tab 栏底部位置 = 页面内容内边距（桌面 16px / 移动端 8px）+ tab 高度 48px，
-               取 72px 保证两端都在 tab 下方且留出间距，不再遮挡 tab */
+            /* 全局通知消息回到页面最顶部（最早的摆放位置）：默认底部弹出会遮挡
+               弹窗底部的「确定」按钮；贴顶弹出不压任何操作栏，点右上角 × 即可关闭 */
             .q-notifications__list--bottom {
-                top: 72px !important;
+                top: 8px !important;
                 bottom: auto !important;
+            }
+            /* 提示条关闭按钮：默认「关闭」文字在绿色底上对比度很低，改成灰色 ×
+               并加浅色胶囊底，一眼就能看到关闭入口；文案由调用方传入 "×" */
+            .q-notification__actions .q-btn {
+                color: #374151 !important;
+                background: rgba(255, 255, 255, 0.92) !important;
+                border-radius: 999px !important;
+                min-width: 28px !important;
+                min-height: 28px !important;
+                padding: 0 8px !important;
+                font-size: 18px !important;
+                font-weight: 700 !important;
+                line-height: 1 !important;
             }
             /* 弹窗整卡限高可滚动：桌面端内容超高的弹窗（如签到配置管理里的
                JSON 编辑器）会溢出视口且无法滚动，统一限高在视口内并允许滚动；
@@ -1743,10 +1755,23 @@ def build_ui(auth_code: str = None) -> None:
                 line-height: 1.5;
                 margin: 2px 0;
             }
-            /* 该 tab 有任务正在执行：主色加粗 + 底部高亮条。
-               与选中态的胶囊底色区分，即使没停在这个 tab 也能一眼看出 */
+            /* 该 tab 有任务正在执行：主色加粗 + 底部居中的短高亮条。
+               用短条而不是通栏色带，相邻两个运行中的 tab 不会连成一条长线，
+               与选中态的整块实心底色也能一眼分开 */
             .main-tabs .q-tab.tgs-tab-running {
-                box-shadow: inset 0 -3px 0 0 var(--tgs-brand-strong);
+                position: relative;
+            }
+            .main-tabs .q-tab.tgs-tab-running::before {
+                content: "";
+                position: absolute;
+                left: 50%;
+                bottom: 5px;
+                width: 16px;
+                height: 3px;
+                margin-left: -8px;
+                border-radius: 2px;
+                background: var(--tgs-brand-strong);
+                pointer-events: none;
             }
             .main-tabs .q-tab.tgs-tab-running .q-tab__label {
                 color: var(--tgs-brand-strong) !important;
@@ -1775,6 +1800,21 @@ def build_ui(auth_code: str = None) -> None:
                 box-shadow: 0 0 0 2px #ffffff;
                 pointer-events: none;
             }
+            /* 选中态：整块实心主色 + 白字。原来只有一层极浅的胶囊底色，
+               有任务在跑的 tab（主色加粗 + 高亮条）反而比选中态更醒目，
+               分不清当前停在哪个 tab；这里把选中态提到最高视觉层级 */
+            .main-tabs .q-tab.q-tab--active,
+            .main-tabs .q-tab.q-tab--active:hover,
+            .main-tabs .q-tab.q-tab--active:focus {
+                background: var(--tgs-brand-strong) !important;
+                box-shadow: 0 2px 6px rgba(21, 101, 192, 0.28);
+            }
+            .main-tabs .q-tab.q-tab--active .q-tab__label {
+                color: #fff !important;
+                font-weight: 700;
+            }
+            /* 选中态自身不需要「运行中」小高亮条 */
+            .main-tabs .q-tab.q-tab--active::before { display: none; }
             /* 卡片字段「查看全文」弹层：与全站卡片同一套变量与圆角，
                移动端为底部抽屉，桌面端为居中弹窗 */
             .tgs-field-one .tgs-field-v[data-more] {
@@ -1830,8 +1870,6 @@ def build_ui(auth_code: str = None) -> None:
             }
             /* 配置弹窗：桌面端用树形编辑器，移动端改显只读预览 */
             .tgs-config-preview { display: none; }
-            /* 悬浮新增按钮：桌面端隐藏，移动端媒体查询内显示 */
-            .tgs-mobile-fab { display: none; }
             /* 子任务明细：状态用胶囊标色，频道名最多两行，失败原因单独一行灰字 */
             .tgs-detail-row {
                 padding: 4px 2px;
@@ -2066,7 +2104,7 @@ def build_ui(auth_code: str = None) -> None:
                     padding: 0 !important;
                     border-radius: 10px !important;
                 }
-                .main-tabs .q-tab--active { background: var(--tgs-brand-soft); }
+                /* 选中态底色由全局样式块统一定义（实心主色 + 白字），此处不重复 */
                 /* 浏览器会把 0 宽度的 .q-focus-helper 当作可聚焦元素画出描边，
                    安卓上表现为标签左侧的空心小方块；直接移除该元素，并禁用
                    点击高亮/伪元素内容，保证 tab 内不再出现任何方框 */
@@ -2164,19 +2202,6 @@ def build_ui(auth_code: str = None) -> None:
                     overflow: hidden;
                     overflow-wrap: anywhere;
                 }
-                /* 长列表悬浮新增按钮：只在手机端出现，列表底部留出避让空间 */
-                .tgs-mobile-fab {
-                    position: fixed;
-                    right: 16px;
-                    bottom: calc(16px + env(safe-area-inset-bottom));
-                    z-index: 50;
-                    display: flex !important;
-                    width: 56px !important;
-                    height: 56px !important;
-                    border-radius: 50%;
-                    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
-                }
-                .tgs-mobile-cards { padding-bottom: 76px; }
                 /* 签到实时日志区压缩高度，把屏幕优先让给任务历史表格 */
                 .sign-log-area { max-height: 220px !important; }
                 /* 页面内嵌日志区全屏态在移动端解除 sign-log-area 等限高（本查询内规则

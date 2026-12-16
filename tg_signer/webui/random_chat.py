@@ -34,7 +34,6 @@ from tg_signer.webui.common import (
     format_duration,
     list_field_summary,
     load_account_parallel_limit,
-    mobile_add_fab,
     mobile_card_fields,
     with_select_all,
 )
@@ -1503,7 +1502,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             _persist()
             set_status(True)
             # 带关闭按钮：手机上弹窗内容常被提示遮挡，可点 × 立即隐藏
-            ui.notify(f"任务 #{name} 已启动", type="positive", close_button=True)
+            ui.notify(f"任务 #{name} 已启动", type="positive", close_button="×")
         else:
             ui.notify(f"任务 #{name} 正在运行或收尾中，请稍后再试", type="warning")
 
@@ -1902,7 +1901,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ui.button(
             "添加任务", icon="add", on_click=lambda: open_add_dialog()
         )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
-    mobile_add_fab(lambda: open_add_dialog())
 
     # —— 备忘录：纯文本记录，输入后防抖自动保存，失焦立即保存 ——
     memo_field = "random_chat_memo"

@@ -4587,7 +4587,7 @@ _PROGRESS_PAGE_STYLE = """
     body { background: linear-gradient(180deg, #eef1f5 0%, #e3e7ee 100%) fixed !important; }
     .q-layout, .q-page, .q-page-container, .nicegui-content { background: transparent !important; }
     .q-card { background: #ffffff; border-radius: 12px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08); }
-    .q-notifications__list--bottom { top: 72px !important; bottom: auto !important; }
+    .q-notifications__list--bottom { top: 8px !important; bottom: auto !important; }
     /* 子任务卡片：桌面端自适应多列，参数值单行省略，悬停/长按看完整内容 */
     .tgs-combo-sub-grid {
         display: grid;

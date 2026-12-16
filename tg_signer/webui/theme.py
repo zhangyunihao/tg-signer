@@ -113,8 +113,8 @@ MOBILE_DESIGN_CSS = """
     .main-tabs .q-tab__content { justify-content: center; min-width: 0; }
     /* 标签字号由 ≤640px 样式段统一控制（移动端由脚本改写为短名文本） */
     .main-tabs .q-tab__label { color: var(--tgs-text-2); }
-    .main-tabs .q-tab--active { background: var(--tgs-brand-soft); }
-    .main-tabs .q-tab--active .q-tab__label { color: var(--tgs-brand-strong) !important; }
+    .main-tabs .q-tab--active { background: var(--tgs-brand-strong); }
+    .main-tabs .q-tab--active .q-tab__label { color: #fff !important; font-weight: 700; }
     .main-tabs .q-tab__indicator { display: none; }
     /* 点击/脚本聚焦时，浏览器会在 tab 内那个尺寸为 0 的 .q-focus-helper 上
        画默认聚焦描边，视觉上就是标签左侧一个空心小方块（选中态胶囊内尤其
@@ -456,14 +456,17 @@ MOBILE_DESIGN_CSS = """
     }
     .q-menu .q-item { min-height: 46px; }
     .q-menu .q-item__label { font-size: var(--tgs-fs-body); }
-    /* Toast 提示条：不遮挡 tab 与底栏，胶囊圆角 */
+    /* Toast 提示条：贴页面最顶部弹出，胶囊圆角 */
     .q-notification {
         border-radius: var(--tgs-radius-md) !important;
         box-shadow: var(--tgs-shadow-2) !important;
         font-size: var(--tgs-fs-aux) !important;
         max-width: calc(100vw - 1.5rem);
     }
-    .q-notifications__list--bottom { top: 84px !important; }
+    .q-notifications__list--bottom {
+        top: calc(env(safe-area-inset-top, 0px) + 8px) !important;
+        bottom: auto !important;
+    }
     /* 日志区：浅色卡片 + 等宽字体，超长行继续自动折行 */
     .tgs-log-area {
         border: 1px solid var(--tgs-line);
@@ -689,10 +692,10 @@ MOBILE_DESIGN_CSS = """
         transition: background-color 0.16s ease;
     }
     .main-tabs .q-tab:hover { background: rgba(25, 118, 210, 0.06); }
-    .main-tabs .q-tab--active { background: var(--tgs-brand-soft); }
+    .main-tabs .q-tab--active { background: var(--tgs-brand-strong); }
     .main-tabs .q-tab--active .q-tab__label {
-        color: var(--tgs-brand-strong) !important;
-        font-weight: 600;
+        color: #fff !important;
+        font-weight: 700;
     }
     .main-tabs .q-tab__label { font-size: 0.875rem; }
     .main-tabs .q-tab__indicator { display: none; }
@@ -937,8 +940,8 @@ MOBILE_DESIGN_CSS = """
     }
     .q-spinner { color: var(--tgs-brand); }
     .q-separator { background: var(--tgs-line) !important; }
-    /* 提示条：主控台把 bottom 列表移到页头下方，桌面页头 56px 后再留 12px */
-    .q-notifications__list--bottom { top: 88px !important; }
+    /* 提示条：贴页面最顶部弹出（最早的位置），不压底部操作栏 */
+    .q-notifications__list--bottom { top: 8px !important; bottom: auto !important; }
     .q-notification {
         border-radius: var(--tgs-radius-sm) !important;
         box-shadow: var(--tgs-shadow-2) !important;
