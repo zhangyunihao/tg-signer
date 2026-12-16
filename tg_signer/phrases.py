@@ -1,9 +1,4 @@
-"""随机发言功能的内置语库（固定 120 条真人水群话，取自真实群聊：水群冒泡、围观群况、搭话闲聊、收尾、生活流、群味；无时间指向、无饭点、无针对个人的回应）。
-
-另提供任务级自定义语库的解析与展示辅助函数，供 WebUI 随机发言任务使用。
-"""
-
-from typing import List, Optional
+"""随机发言功能的内置语库（固定 120 条真人水群话，取自真实群聊：水群冒泡、围观群况、搭话闲聊、收尾、生活流、群味；无时间指向、无饭点、无针对个人的回应）。"""
 
 PHRASES = [
     # 水群 · 冒泡（25 条）
@@ -137,16 +132,3 @@ PHRASES = [
 assert len(PHRASES) == 120, f"语库数量应为 120，实际 {len(PHRASES)}"
 assert len(set(PHRASES)) == 120, "语库存在重复条目"
 assert all(5 <= len(p) <= 14 for p in PHRASES), "存在长度超出 5-14 字范围的条目"
-
-
-def parse_custom_phrases(raw: Optional[str]) -> List[str]:
-    """把任务语库文本按行解析为列表：逐行去空白、丢弃空行；全空时返回 []（表示用内置语库）"""
-    if not raw:
-        return []
-    return [line.strip() for line in raw.splitlines() if line.strip()]
-
-
-def phrase_pool_label(cfg: dict) -> str:
-    """任务表格中展示的语库来源：任务配置了非空 custom_phrases 时显示自定义条数"""
-    custom = cfg.get("custom_phrases") or []
-    return f"自定义 {len(custom)} 条" if custom else f"内置 {len(PHRASES)} 条"

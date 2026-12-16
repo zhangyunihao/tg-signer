@@ -17,7 +17,6 @@ def _cfg(name: str) -> dict:
         "repeat_count": 0,
         "repeat_interval": 0,
         "session_dir": ".",
-        "custom_phrases": [],
     }
 
 
@@ -65,7 +64,7 @@ def test_merge_on_missing_store_creates_file(tmp_path):
 
 
 def test_recent_task_chat_ids_order_limit_and_dedupe(tmp_path):
-    """按任务由近及远返回 chat_id，仅统计最近 100 个任务并去重。"""
+    """按任务由近及远返回 chat_id，传入 limit 时仅统计最近 limit 个任务并去重。"""
     tasks = {str(i): _cfg(str(i)) for i in range(1, 106)}
     tasks["105"]["chat_id"] = -1000000000001
     tasks["104"]["chat_id"] = -1000000000002
@@ -80,3 +79,21 @@ def test_recent_task_chat_ids_order_limit_and_dedupe(tmp_path):
     assert "-1000000000003" not in ids
     assert len(ids) == len(set(ids))
     assert len(ids) == 99  # 100 个任务中有 1 个群组重复
+
+
+def test_recent_task_chat_ids_default_covers_all_tasks(tmp_path):
+    """默认不限条数：超出最近 100 个的更早任务同样参与置顶排序。"""
+    tasks = {str(i): _cfg(str(i)) for i in range(1, 106)}
+    tasks["105"]["chat_id"] = -1000000000001
+    tasks["104"]["chat_id"] = -1000000000002
+    tasks["103"]["chat_id"] = -1000000000001
+    tasks["5"]["chat_id"] = -1000000000003
+    random_chat.save_task_store(tmp_path, {"seq": 106, "tasks": tasks})
+
+    ids = random_chat.recent_task_chat_ids(tmp_path)
+
+    assert ids[0] == "-1000000000001"
+    assert ids[1] == "-1000000000002"
+    assert ids[99] == "-1000000000003"  # 最老任务用过的群组也纳入，排在最后
+    assert len(ids) == len(set(ids))
+    assert len(ids) == 104  # 105 个任务中有 1 个群组重复

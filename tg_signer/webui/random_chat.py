@@ -1,6 +1,6 @@
-"""随机发言：选择多个账号，按固定间隔向指定群组随机发送语库中的消息。
+"""随机发言：选择多个账号，按固定间隔向指定群组随机发送内置语库中的消息。
 
-语库来源：任务配置 custom_phrases 非空时使用任务专属语库，否则使用内置 PHRASES。
+语库来源：统一使用内置 PHRASES。
 """
 
 import asyncio
@@ -19,7 +19,7 @@ from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.locks import file_lock
-from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
+from tg_signer.phrases import PHRASES
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import state_cache, task_service
 from tg_signer.webui.activity import (
@@ -144,11 +144,11 @@ def chat_titles(workdir) -> Dict[str, str]:
     return mapping
 
 
-def recent_task_chat_ids(workdir, limit: int = 100) -> List[str]:
-    """按任务创建时间由近及远返回 chat_id（去重，仅统计最近 limit 个任务）。
+def recent_task_chat_ids(workdir, limit: Optional[int] = None) -> List[str]:
+    """按任务创建时间由近及远返回 chat_id（去重，默认统计全部历史任务）。
 
-    任务名即创建时的自增序号，数值越大越新；非数值任务名排在数值任务之后。
-    同一群组被多个任务使用时只保留最近一次任务的位置。
+    limit 为 None 表示不限条数；任务名即创建时的自增序号，数值越大越新，
+    非数值任务名排在数值任务之后。同一群组被多个任务使用时只保留最近一次的位置。
     """
     store = load_task_store(workdir)
     tasks = store.get("tasks") if isinstance(store, dict) else None
@@ -164,7 +164,10 @@ def recent_task_chat_ids(workdir, limit: int = 100) -> List[str]:
 
     seen = set()
     result: List[str] = []
-    for _name, cfg in sorted(tasks.items(), key=_rank)[:limit]:
+    ordered = sorted(tasks.items(), key=_rank)
+    if limit is not None:
+        ordered = ordered[: max(0, int(limit))]
+    for _name, cfg in ordered:
         if not isinstance(cfg, dict):
             continue
         raw = cfg.get("chat_id")
@@ -426,9 +429,8 @@ class RandomChatEngine:
         self._lock_wait_until: Optional[float] = None
         # 累计已发送条数（跨轮次）
         self._total_sent: int = 0
-        # 本任务实际使用的语库：任务自定义语库非空时用自定义，否则用内置语库
+        # 本任务使用的语库：固定为内置语库
         self.pool: List[str] = list(PHRASES)
-        self.using_custom_pool: bool = False
         # 最近抽到的语料（按抽取顺序），窗口内的条目不再重复抽取
         self._recent: Deque[str] = deque(maxlen=self.RECENT_WINDOW)
         # 未落盘的抽取条数与落盘在途标记：攒够一批再统一写盘
@@ -652,7 +654,6 @@ class RandomChatEngine:
         delete_after: int = 20,
         total_count: int = 50,
         on_finish: Optional[Callable[[], None]] = None,
-        phrases: Optional[List[str]] = None,
         repeat_count: int = 0,
         repeat_interval: int = 0,
         recent_path: Optional[Path] = None,
@@ -675,8 +676,7 @@ class RandomChatEngine:
         self._delay_until = None
         self._lock_wait_until = None
         self._total_sent = 0
-        self.using_custom_pool = bool(phrases)
-        self.pool = list(phrases) if phrases else list(PHRASES)
+        self.pool = list(PHRASES)
         # 最近窗口落盘：按任务键读写，任务重启后继续沿用
         self._recent_path = Path(recent_path) if recent_path else None
         self._recent_key = recent_key
@@ -957,7 +957,9 @@ class RandomChatEngine:
 
         等待期间还没有连接任何账号，不占用 session 数据库与发言槽位。
         """
-        log(f"{datetime.now():%H:%M:%S} 启动前等待 {delay} 秒，等待结束后开始发送")
+        log(
+            f"{datetime.now():%H:%M:%S} 启动前等待 {format_wait(delay)}，等待结束后开始发送"
+        )
         self._delay_until = time.monotonic() + delay
         try:
             try:
@@ -1004,11 +1006,7 @@ class RandomChatEngine:
         self._rounds = rounds
         self._lease_session()
         count_label = f"每账号 {total_count} 条" if total_count else "不限条数"
-        pool_label = (
-            f"任务自定义语库 {len(self.pool)} 条"
-            if self.using_custom_pool
-            else f"内置语库 {len(self.pool)} 条"
-        )
+        pool_label = f"内置语库 {len(self.pool)} 条"
         if rounds > 1:
             log(
                 f"任务共 {rounds} 轮，每轮结束断开全部账号，"
@@ -1233,7 +1231,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "repeat_interval": int(cfg.get("repeat_interval") or 0),
                 "send_delay": max(0, int(cfg.get("send_delay") or 0)),
                 "session_dir": str(cfg["session_dir"]),
-                "custom_phrases": list(cfg.get("custom_phrases") or []),
                 # 上次执行的开始时间与时长（运行结束或停止时写入时长）
                 "last_start_time": str(cfg.get("last_start_time") or ""),
                 "last_duration": str(cfg.get("last_duration") or ""),
@@ -1334,16 +1331,23 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 后台懒检测未授权账户，完成后刷新 ⚠️ 标注
         schedule_auth_checks(session_dir, names, on_done=_set_account_options)
         chat_options_map.clear()
-        # 目标群组选项按之前创建任务的由近及远排序（仅统计最近 100 个任务），
-        # 未被这些任务使用过的群组保持原有顺序排在后面
-        recent_ids = recent_task_chat_ids(workdir, limit=100)
-        recent_rank = {cid: i for i, cid in enumerate(recent_ids)}
-        chat_options_map.update(
-            sorted(
-                list_known_chats(workdir).items(),
-                key=lambda kv: recent_rank.get(str(kv[1]), len(recent_rank)),
-            )
-        )
+        # 目标群组选项按全部历史任务的由近及远置顶：先把历史任务用过的群组
+        # （含已不在最近聊天缓存里的）排在最前，其余最近聊天保持原有顺序
+        recent_ids = recent_task_chat_ids(workdir)
+        known = list_known_chats(workdir)
+        known_labels = {str(cid): label for label, cid in known.items()}
+        ordered_ids: List[str] = []
+        seen_ids = set()
+        for cid in recent_ids:
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                ordered_ids.append(cid)
+        for cid in known_labels:
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                ordered_ids.append(cid)
+        for cid in ordered_ids:
+            chat_options_map[known_labels.get(cid, cid)] = cid
         chat_select.options = list(chat_options_map.keys())
         chat_select.update()
         chat_title_map.clear()
@@ -1354,14 +1358,29 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         resolved = chat_options_map.get(value, value)
         chat_input.value = resolved
         chat_input.update()
-        # 调试：确认最近聊天选择事件是否触发及解析结果
-        try:
-            log_buf.append(
-                f"{datetime.now():%H:%M:%S} [调试] 最近聊天选择 value={value!r} "
-                f"解析={resolved!r} map大小={len(chat_options_map)}"
+        # 回显：保持下拉框显示所选项的群名，避免只回填 chat_id 后下拉框变空
+        if value and chat_select.value != value:
+            chat_select.value = value
+            chat_select.update()
+
+    def _sync_chat_select(text) -> None:
+        """把 chat_id 或群名回显到「或从群组选择」的选中项。"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        label = text if text in chat_options_map else ""
+        if not label:
+            label = next(
+                (k for k, cid in chat_options_map.items() if str(cid) == text),
+                "",
             )
-        except Exception:
-            logger.debug("追加最近聊天选择调试日志失败", exc_info=True)
+        if label and chat_select.value != label:
+            chat_select.value = label
+            chat_select.update()
+
+    def _on_chat_input(e) -> None:
+        """手动输入/粘贴 chat_id 或群名时，同步回显群组下拉的选中项。"""
+        _sync_chat_select(e.value)
 
     def task_running(name: str) -> bool:
         engine = get_engine(name)
@@ -1422,12 +1441,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         interval_input.value = cfg["interval"]
         delete_input.value = cfg["delete_after"]
         total_input.value = cfg["total_count"]
-        send_delay_input.value = int(cfg.get("send_delay") or 0)
+        # 存储单位是秒，界面按分钟填写
+        send_delay_input.value = int(cfg.get("send_delay") or 0) // 60
         # 存储是额外轮数，界面按总轮数回填
         repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
         repeat_interval_input.value = int(cfg.get("repeat_interval") or 0) // 60
-        phrases_input.value = "\n".join(cfg.get("custom_phrases") or [])
         for el in (
             account_select,
             chat_input,
@@ -1437,11 +1456,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             send_delay_input,
             repeat_input,
             repeat_interval_input,
-            phrases_input,
         ):
             el.update()
         # 参数已回填到弹窗，弹窗本身就是"复制成功"的反馈，不再额外弹提示
         open_add_dialog()
+        # 复制回填后同步群组下拉框，避免只显示 chat_id、下拉框为空
+        _sync_chat_select(chat_input.value)
 
     async def start_task(name: str, set_status: Callable[[bool], None]) -> None:
         cfg = tasks[name]
@@ -1477,7 +1497,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             delete_after=cfg["delete_after"],
             total_count=cfg["total_count"],
             on_finish=_on_finish,
-            phrases=list(cfg.get("custom_phrases") or []),
             repeat_count=int(cfg.get("repeat_count") or 0),
             repeat_interval=int(cfg.get("repeat_interval") or 0),
             recent_path=Path(workdir) / "random_chat_recent.json",
@@ -1528,7 +1547,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             return
         chat_raw = (chat_input.value or "").strip()
         if not chat_raw and chat_select.value:
-            # 目标群组框为空但最近聊天已选中：直接用下拉选中值（容错回填）
+            # 目标群组框为空但群组下拉已选中：直接用下拉选中值（容错回填）
             chat_raw = str(chat_select.value)
             chat_input.value = chat_raw
             chat_input.update()
@@ -1536,7 +1555,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         if chat_id is None:
             ui.notify("请填写目标群组 chat_id 或 @username", type="warning")
             return
-        custom_phrases = parse_custom_phrases(phrases_input.value)
         name = str(store["seq"])
         store["seq"] += 1
         tasks[name] = {
@@ -1545,8 +1563,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
-            # 启动前等待：任务开始前先等这么多秒再发第一条，0 = 立即开始
-            "send_delay": max(0, int(send_delay_input.value or 0)),
+            # 启动前等待：界面按分钟填写，落盘统一存秒，0 = 立即开始
+            "send_delay": max(0, int(send_delay_input.value or 0)) * 60,
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
             ),
@@ -1556,8 +1574,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             # （等待期间全部账号已断开，不占用数据库）
             "repeat_interval": max(0, int(repeat_interval_input.value or 0)) * 60,
             "session_dir": str(Path(default_session_dir or ".")),
-            # 空列表 = 发送时使用内置语库
-            "custom_phrases": custom_phrases,
         }
         ensure_engine(name)
         _persist()
@@ -1618,12 +1634,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     "name": "repeat",
                     "label": "重复",
                     "field": "repeat",
-                    "align": "left",
-                },
-                {
-                    "name": "phrases",
-                    "label": "语库",
-                    "field": "phrases",
                     "align": "left",
                 },
                 {
@@ -1688,7 +1698,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             if int(cfg.get("repeat_count") or 0)
                             else "单次"
                         ),
-                        "phrases": phrase_pool_label(cfg),
                         "last_time": str(cfg.get("last_start_time") or "") or "—",
                         "duration": duration_text,
                         "status": _status_text(name),
@@ -1828,7 +1837,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
                             ("启动前等待", row["send_delay"]),
-                            ("语库", row["phrases"]),
                             ("重复", row["repeat"]),
                         ]
                         # 「账号条数」与账号摘要数量重复；空白的执行时间/时长不再占行
@@ -2098,9 +2106,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             chat_input = ui.input(
                 label="目标群组（chat_id 或 @username）",
                 placeholder="-1001234567890 或 @groupname",
+                on_change=_on_chat_input,
             ).classes("min-w-[320px]")
             chat_select = ui.select(
-                label="或从最近聊天选择",
+                label="或从群组选择",
                 options=[],
                 with_input=True,
                 on_change=_on_chat_pick,
@@ -2142,31 +2151,18 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "text-xs text-gray-500 flex-1 min-w-[240px]"
             )
 
-        phrases_input = (
-            ui.textarea(
-                label="本任务语库（每行一条）",
-                placeholder="例如：\n今天天气不错\n群里挺热闹啊\n学到了学到了",
-            )
-            .classes("w-full")
-            .props("outlined autogrow")
-        )
-        # 内置语库条数独立成一行：保持在标签里会在窄屏被省略号截断
-        ui.label(f"留空则使用内置 {len(PHRASES)} 条语库").classes(
-            "text-xs text-gray-500"
-        )
-
         # 启动前等待：与常用参数分开，放在表单最后，避免误填成发送间隔
         send_delay_input = ui.number(
-            label="启动前等待（秒）",
+            label="启动前等待（分钟）",
             value=0,
             min=0,
-            max=86400,
+            max=1440,
             format="%d",
         ).classes("w-44")
 
         ui.label(
             "间隔建议不少于 5 秒；删除延迟 0=不删除，每账号条数 0=不限；"
-            "启动前等待 0 或留空=立即开始（任务启动时只等一次，等待期间不连接账号）；"
+            "启动前等待（分钟）0 或留空=立即开始（任务启动时只等一次，等待期间不连接账号）；"
             "同一账号不可并行运行。"
         ).classes("text-xs text-amber-600")
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):

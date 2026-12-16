@@ -1364,7 +1364,6 @@ _CFG_FIELDS = {
     "confirm_wait": lambda: 8,
     "max_joins": lambda: None,
     "win_detect": lambda: True,  # 中奖识别：bot 私聊命中关键词时转发提醒
-    "pinned": lambda: False,  # 列表置顶：仅影响任务展示顺序
     # —— 限流保护（任务级）——
     "join_pace_min": lambda: int(JOIN_PACE_RANGE[0]),  # 相邻两次加入最小间隔（秒）
     "join_pace_max": lambda: int(JOIN_PACE_RANGE[1]),
@@ -1563,8 +1562,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 "max_joins": (int(cfg["max_joins"]) if cfg.get("max_joins") else None),
                 # 中奖识别配置（转发目标/Server酱为消息中心全局设置）
                 "win_detect": bool(cfg.get("win_detect", True)),
-                # 列表置顶（仅影响任务展示顺序）
-                "pinned": bool(cfg.get("pinned")),
                 # 累计启动次数：反复启动时给每次运行分段标记日志
                 "run_count": int(cfg.get("run_count") or 0),
                 # 限流保护：加入/解析节奏与配额（0=不限制，缺省用常量默认值）
@@ -1733,13 +1730,12 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         return 2
 
     def _ordered_task_names() -> List[str]:
-        """运行中/排队中的任务永远置顶；其余置顶任务在前，再按编号大（新建）在前。"""
+        """运行中/排队中的任务永远在最前，其余按编号大（新建）在前。"""
         statuses = {name: _status_text(name) for name in tasks}
         return sorted(
             tasks,
             key=lambda n: (
                 _status_rank(n, statuses[n]),
-                0 if (tasks.get(n) or {}).get("pinned") else 1,
                 -(int(n) if str(n).isdigit() else 0),
             ),
         )
@@ -1787,21 +1783,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
         delete_label.text = f"确认删除任务 #{name}？任务配置会被移除，且不可恢复。"
         delete_label.update()
         delete_dlg.open()
-
-    def toggle_pin(name: str) -> None:
-        """切换任务置顶：置顶任务在任务列表中排到最前（不影响运行状态）。"""
-        cfg = tasks.get(name)
-        if cfg is None:
-            return
-        cfg["pinned"] = not bool(cfg.get("pinned"))
-        # 先通知再重渲染：render_tasks 会清空任务列表，当前点击按钮的 slot 随之删除，
-        # 之后再 ui.notify 会抛「The parent element this slot belongs to has been deleted」
-        ui.notify(
-            f"任务 #{name} 已{'置顶' if cfg['pinned'] else '取消置顶'}",
-            type="positive",
-        )
-        _persist()
-        render_tasks()
 
     def _fill_form(cfg: dict) -> None:
         """把任务配置回填到「添加任务」弹窗表单（复制、编辑共用）。"""
@@ -2200,7 +2181,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             "delay_max": delay_max,
             "confirm_wait": 8,
             "win_detect": True if is_win else bool(win_switch.value),
-            "pinned": False,
             "join_pace_min": join_pace_min,
             "join_pace_max": join_pace_max,
             "join_hourly_cap": join_hourly_cap,
@@ -2219,12 +2199,11 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
             return
         edit = editing_name.get("name")
         if edit and edit in tasks:
-            # 编辑模式：保留会话目录、置顶与上次运行统计等非表单字段，
+            # 编辑模式：保留会话目录与上次运行统计等非表单字段，
             # 就地覆盖原任务，编号不变，也不自动启动（改完可反复点「启动」运行）
             old = tasks[edit]
             for key in (
                 "session_dir",
-                "pinned",
                 "run_count",
                 "last_start_time",
                 "last_duration",
@@ -2441,7 +2420,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 rows.append(
                     {
                         "name": str(name),
-                        "pinned": bool(cfg.get("pinned")),
                         "source_type": source_type,
                         "task_type": giveaway_type_label(cfg),
                         "accounts": ", ".join(cfg["accounts"]),
@@ -2498,13 +2476,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 " || props.row.status.startsWith('排队中')"
             )
             table.add_slot(
-                "body-cell-name",
-                '<q-td :props="props">'
-                '<q-icon v-if="props.row.pinned" name="push_pin" color="primary" '
-                'size="16px" class="q-mr-xs" />'
-                "{{ props.row.name }}</q-td>",
-            )
-            table.add_slot(
                 "body-cell-status",
                 '<q-td :props="props">'
                 f"<q-badge :color=\"props.row.status.startsWith('排队中') ? 'warning' : "
@@ -2519,12 +2490,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 'label="启动" @click="$parent.$emit(\'startTask\', props.row)" />'
                 f'<q-btn v-if="({running_expr})" flat dense color="negative" '
                 'label="停止" @click="$parent.$emit(\'stopTask\', props.row)" />'
-                '<q-btn flat dense icon="push_pin" '
-                ":color=\"props.row.pinned ? 'primary' : 'grey-7'\" "
-                ":aria-label=\"props.row.pinned ? '取消置顶' : '置顶'\" "
-                "@click=\"$parent.$emit('pinTask', props.row)\">"
-                "<q-tooltip>{{ props.row.pinned ? '取消置顶' : '置顶' }}"
-                "</q-tooltip></q-btn>"
                 '<q-btn flat dense color="primary" '
                 'label="编辑" @click="$parent.$emit(\'editTask\', props.row)" />'
                 '<q-btn flat dense color="primary" '
@@ -2627,18 +2592,12 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                 if isinstance(row, dict) and row.get("name"):
                     remove_task(str(row["name"]))
 
-            def on_pin_event(e) -> None:
-                row = e.args
-                if isinstance(row, dict) and row.get("name"):
-                    toggle_pin(str(row["name"]))
-
             table.on("startTask", on_start_event)
             table.on("stopTask", on_stop_event)
             table.on("copyTask", on_copy_event)
             table.on("editTask", on_edit_event)
             table.on("detailTask", on_detail_event)
             table.on("deleteTask", on_delete_event)
-            table.on("pinTask", on_pin_event)
 
             # —— 移动端卡片列表 ——
             mobile_cards = ui.column().classes("w-full gap-2 tgs-mobile-cards")
@@ -2674,16 +2633,6 @@ def giveaway_block(workdir, default_session_dir: str = ".") -> Callable[[], None
                                     f"color={_badge_color(running, row['status'])}"
                                 )
                                 card_badges[n] = badge
-                                # 置顶收进标题行，和「删除」拉开距离，避免误触
-                                ui.button(
-                                    icon="push_pin",
-                                    on_click=lambda nn=n: toggle_pin(nn),
-                                ).props(
-                                    "flat dense round color="
-                                    + ("primary" if row["pinned"] else "grey-7")
-                                ).classes("tgs-card-pin").tooltip(
-                                    "取消置顶" if row["pinned"] else "置顶"
-                                )
                         if row["source_type"] == SOURCE_WIN:
                             # 中奖扫描只回扫 bot 私聊：隐藏重复参与/关键词/新参加
                             ui.label(row["task_type"]).classes("tgs-card-meta")

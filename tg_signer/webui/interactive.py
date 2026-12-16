@@ -201,12 +201,12 @@ class InteractiveSignerConfig:
 
                 group_select = ui.select(
                     options=build_group_options(),
-                    label="或从最近聊天选择",
+                    label="或从群组选择",
                     on_change=on_group_pick,
                     with_input=True,
                 ).classes("w-full")
                 if not group_select.options:
-                    group_select.props('label="或从最近聊天选择（无记录）"')
+                    group_select.props('label="或从群组选择（无记录）"')
                     group_select.disable()
 
             with ui.grid(columns=2).classes("w-full gap-4 mb-4"):

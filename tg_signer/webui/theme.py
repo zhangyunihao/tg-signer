@@ -330,9 +330,8 @@ MOBILE_DESIGN_CSS = """
     .tgs-field { font-size: 0.78125rem; line-height: 1.5; }
     .tgs-field-k { flex-basis: 56px; color: var(--tgs-text-3); }
     .tgs-field-v { color: var(--tgs-text); }
-    /* 卡片标题行：置顶/操作按钮 44px 触控区，标题与右侧操作不换行 */
+    /* 卡片标题行：操作按钮 44px 触控区，标题与右侧操作不换行 */
     .tgs-card-head { min-height: 44px; }
-    .tgs-card-pin { flex: 0 0 auto; }
     /* 标题下的类型/重复参与说明，替代原来各占一行的两个字段 */
     .tgs-card-meta {
         font-size: 0.75rem;

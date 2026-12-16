@@ -1755,23 +1755,11 @@ def build_ui(auth_code: str = None) -> None:
                 line-height: 1.5;
                 margin: 2px 0;
             }
-            /* 该 tab 有任务正在执行：主色加粗 + 底部居中的短高亮条。
-               用短条而不是通栏色带，相邻两个运行中的 tab 不会连成一条长线，
-               与选中态的整块实心底色也能一眼分开 */
+            /* 该 tab 有任务正在执行：主色加粗 + 底部通栏高亮条。
+               高亮条与选中态的胶囊底色是两种不同标记，且选中 tab 也保留高亮条，
+               这样停在运行中的 tab 上时仍能看出它正在执行 */
             .main-tabs .q-tab.tgs-tab-running {
-                position: relative;
-            }
-            .main-tabs .q-tab.tgs-tab-running::before {
-                content: "";
-                position: absolute;
-                left: 50%;
-                bottom: 5px;
-                width: 16px;
-                height: 3px;
-                margin-left: -8px;
-                border-radius: 2px;
-                background: var(--tgs-brand-strong);
-                pointer-events: none;
+                box-shadow: inset 0 -3px 0 0 var(--tgs-brand-strong);
             }
             .main-tabs .q-tab.tgs-tab-running .q-tab__label {
                 color: var(--tgs-brand-strong) !important;
@@ -1801,8 +1789,8 @@ def build_ui(auth_code: str = None) -> None:
                 pointer-events: none;
             }
             /* 选中态：沿用浅色胶囊底，只把底色加深一档（--tgs-brand-tint），
-               原来那层 #e9f1fd 在白底上几乎看不出选中；文字仍用品牌主色加粗，
-               与「运行中」的底部短高亮条区分 */
+               原来那层 #e9f1fd 在白底上几乎看不出选中；文字仍用品牌主色加粗。
+               选中的 tab 若有任务在跑，底部通栏高亮条照常保留，两者不互相遮挡 */
             .main-tabs .q-tab.q-tab--active,
             .main-tabs .q-tab.q-tab--active:hover,
             .main-tabs .q-tab.q-tab--active:focus {
@@ -1812,8 +1800,6 @@ def build_ui(auth_code: str = None) -> None:
                 color: var(--tgs-brand-strong) !important;
                 font-weight: 700;
             }
-            /* 选中态自身不需要「运行中」小高亮条 */
-            .main-tabs .q-tab.q-tab--active::before { display: none; }
             /* 卡片字段「查看全文」弹层：与全站卡片同一套变量与圆角，
                移动端为底部抽屉，桌面端为居中弹窗 */
             .tgs-field-one .tgs-field-v[data-more] {
