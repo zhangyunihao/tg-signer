@@ -9,6 +9,7 @@
   追加，消息中心「显示日志」弹窗查看；刷新页面、重启服务后仍保留）
 - 批量重发日志：webui_speak_retry_batch.log（顶部「重发中 x/y」点击查看）
 - 报名成功后仍未达标的发言数任务（还需发言 N 条）：webui_speech_alerts.json
+  （抽奖开奖后自动清理，不再提示已结束的抽奖）
 - 置顶抽奖帖点击参与被弹窗拦下（发言数不够）：webui_speech_insufficient_alerts.json
 - 账号频道/群组已满（自动触发退频道任务）：webui_channels_full_alerts.json
 - bot 加入清单只有名称、没有可加入链接（无法自动加入）：webui_checklist_unactionable_alerts.json
@@ -67,6 +68,7 @@ from tg_signer.webui.giveaway import (
     retry_all_speak_alerts,
     retry_speak_alert,
     speak_retry_log_key,
+    speech_alert_expired,
 )
 from tg_signer.webui.store import runtime as store_runtime
 from tg_signer.webui.theme import MOBILE_DESIGN_CSS
@@ -358,9 +360,12 @@ def collect_messages(workdir) -> List[dict]:
         )
     # 3) 报名成功后仍未达标的发言数任务（还需发言 N 条）
     # 同账号 + 同频道的提醒全部合并为一条（不区分已读状态），其余提醒把抽奖标题
-    # 追加到已有消息；合并消息记录全部原始键，点击一次即全部标记已读
+    # 追加到已有消息；合并消息记录全部原始键，点击一次即全部标记已读。
+    # 抽奖已开奖（expire 已过）或提醒过旧的直接跳过：抽奖结束后再提醒发言没有意义。
     speech: dict[tuple[str, str], dict] = {}
     for a in load_speech_alerts(wd):
+        if speech_alert_expired(a):
+            continue
         acct = str(a.get("account") or "")
         bot = str(a.get("bot") or "")
         group = str(a.get("group") or "")

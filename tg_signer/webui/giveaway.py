@@ -176,6 +176,9 @@ SPEAK_RETRY_BATCH_LOG_KEEP_LINES = 1000
 # 报名成功后仍未达标的发言数任务（持久化，消息中心提示还需发言条数）
 SPEECH_ALERTS_FILE = "webui_speech_alerts.json"
 SPEECH_ALERTS_MAX = 200
+# 发言提醒兜底有效期（天）：既没有开奖时间、又没等到「已结束」信号的旧提醒
+# 超过该天数后不再展示，避免早已结束的抽奖一直提示「还需发言 N 条」
+SPEECH_ALERT_TTL_DAYS = 30
 # 置顶抽奖帖点击「参与抽奖」弹窗提示发言数不够（参与失败）的提醒
 SPEECH_INSUFFICIENT_ALERTS_FILE = "webui_speech_insufficient_alerts.json"
 SPEECH_INSUFFICIENT_ALERTS_MAX = 200
@@ -569,6 +572,31 @@ def save_speech_alerts(workdir, alerts: List[dict]) -> None:
     _SPEECH_ALERTS.save(workdir, alerts)
 
 
+def speech_alert_expired(a: dict, now: Optional[datetime] = None) -> bool:
+    """发言提醒是否已失效：抽奖已开奖（expire 已过）或提醒存在超过兜底天数。
+
+    开奖时间来自推送提醒时解析出的原帖/回复开奖日期；旧提醒没有该字段时
+    按提醒时间（月-日）判断，跨年按上一年理解。
+    """
+    now = now or datetime.now()
+    raw = str(a.get("expire") or "")
+    if raw:
+        try:
+            return datetime.fromisoformat(raw) < now
+        except ValueError:
+            pass
+    parts = re.findall(r"\d+", str(a.get("time") or ""))
+    if len(parts) != 5:
+        return False
+    month, day, hour, minute, second = (int(part) for part in parts)
+    year = now.year - 1 if (month, day) > (now.month, now.day) else now.year
+    try:
+        created = datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return False
+    return (now - created).days >= SPEECH_ALERT_TTL_DAYS
+
+
 def format_speech_alert(a: dict) -> str:
     title = str(a.get("title") or "")
     title_part = f"抽奖「{title}」" if title else "抽奖"
@@ -896,11 +924,17 @@ def _handle_speak_event(client, workdir, ev: dict) -> None:
 
 
 def _handle_speech_event(client, workdir, ev: dict) -> None:
-    """报名成功后仍需发言 N 条：同一抽奖/群组/要求只提醒一次。"""
+    """报名成功后仍需发言 N 条：同一抽奖/群组/要求只提醒一次。
+
+    提醒带上开奖时间（expire）与标题快照（match）：开奖后消息中心自动丢弃，
+    后续收到「已结束」信号时也能精确清理对应抽奖的提醒。
+    """
     acct = str(ev.get("account") or "")
     bot = str(ev.get("bot") or "")
     group = str(ev.get("group") or "")
     title = str(ev.get("title") or "")
+    match = str(ev.get("match") or "")
+    expire = str(ev.get("expire") or "")
     try:
         required = int(ev.get("required"))
     except (TypeError, ValueError):
@@ -908,8 +942,20 @@ def _handle_speech_event(client, workdir, ev: dict) -> None:
     if not acct or not group:
         return
     key = f"{acct}|{bot}|{group}|{required}|{title}"
-    alerts = load_speech_alerts(workdir)
-    if any(_alert_key(a, SPEECH_ALERT_KEY) == key for a in alerts):
+    alerts = [a for a in load_speech_alerts(workdir) if not speech_alert_expired(a)]
+    for existing in alerts:
+        if _alert_key(existing, SPEECH_ALERT_KEY) != key:
+            continue
+        # 同一条提醒已存在：旧提醒可能没有开奖时间/标题快照，补齐以便结束后清理
+        changed = False
+        if match and not existing.get("match"):
+            existing["match"] = match
+            changed = True
+        if expire and not existing.get("expire"):
+            existing["expire"] = expire
+            changed = True
+        if changed:
+            save_speech_alerts(workdir, alerts)
         return
     alerts.insert(
         0,
@@ -917,6 +963,8 @@ def _handle_speech_event(client, workdir, ev: dict) -> None:
             "account": acct,
             "bot": bot,
             "title": title,
+            "match": match,
+            "expire": expire,
             "group": group,
             "required": required,
             "time": _alert_time(),
@@ -926,6 +974,33 @@ def _handle_speech_event(client, workdir, ev: dict) -> None:
     _notify_alert(
         client, format_speech_alert(alerts[0]), "warning", "推送发言数任务通知失败"
     )
+
+
+def _handle_giveaway_ended_event(client, workdir, ev: dict) -> None:
+    """抽奖已结束/已开奖：清掉该抽奖此前推送的发言数提醒（不再提示发言）。
+
+    只按账号 + 标题快照（match/title）精确匹配，不按 bot 批量清理——
+    同一个 bot 通常挂多个抽奖，按 bot 清理会误删仍有效的提醒。
+    """
+    acct = str(ev.get("account") or "")
+    match = str(ev.get("match") or "")
+    title = str(ev.get("title") or "")
+    if not acct or not (match or title):
+        return
+    alerts = load_speech_alerts(workdir)
+    kept = [
+        a
+        for a in alerts
+        if not (
+            str(a.get("account") or "") == acct
+            and (
+                (match and str(a.get("match") or "") == match)
+                or (title and str(a.get("title") or "") == title)
+            )
+        )
+    ]
+    if len(kept) != len(alerts):
+        save_speech_alerts(workdir, kept)
 
 
 def _handle_speech_insufficient_event(client, workdir, ev: dict) -> None:
@@ -1002,8 +1077,8 @@ def _handle_checklist_unactionable_event(client, workdir, ev: dict) -> None:
 
 
 def handle_giveaway_event(client, workdir, ev: dict) -> None:
-    """引擎事件分发：中奖 / 加入失败或解除 / 口令 / 发言数 / 发言数不够 /
-    频道已满 / 扫描上限 / 清单不可解析。
+    """引擎事件分发：中奖 / 加入失败或解除 / 口令 / 发言数 / 抽奖已结束 /
+    发言数不够 / 频道已满 / 扫描上限 / 清单不可解析。
     """
     etype = ev.get("type")
     if etype == "win":
@@ -1014,6 +1089,8 @@ def handle_giveaway_event(client, workdir, ev: dict) -> None:
         _handle_speak_event(client, workdir, ev)
     elif etype == "speech_required":
         _handle_speech_event(client, workdir, ev)
+    elif etype == "giveaway_ended":
+        _handle_giveaway_ended_event(client, workdir, ev)
     elif etype == "speech_insufficient":
         _handle_speech_insufficient_event(client, workdir, ev)
     elif etype == "channels_full":

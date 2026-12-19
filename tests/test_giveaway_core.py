@@ -7,6 +7,7 @@ import pytest
 
 from tg_signer.giveaway_core import GiveawayEngine
 from tg_signer.giveaway_parsing import (
+    _giveaway_title,
     extract_bot_links,
     extract_channel_targets,
     message_matches_keywords,
@@ -4351,7 +4352,7 @@ ACTIVATION_REPLY = (
     "🔋 人品加成：6票\n"
     "\n"
     "📅 开奖日期：(北京时间)\n"
-    "2026年10月21日 13时00分00秒"
+    "2099年10月21日 13时00分00秒"
 )
 
 
@@ -4423,6 +4424,8 @@ def test_verify_after_click_emits_speech_required(tmp_path, monkeypatch):
             "account": "acc",
             "bot": "LotteryBestBot",
             "title": "上海雾织星半价券",
+            "match": _giveaway_title(activation),
+            "expire": "2099-10-21T13:00:00",
             "group": "野寻·上海学生交流群",
             "required": 6,
         }
@@ -4467,6 +4470,8 @@ def test_verify_after_click_emits_speech_when_not_latest_message(tmp_path, monke
             "account": "acc",
             "bot": "LotteryBestBot",
             "title": "上海雾织星半价券",
+            "match": _giveaway_title(activation),
+            "expire": "2099-10-21T13:00:00",
             "group": "野寻·上海学生交流群",
             "required": 6,
         }
@@ -4507,6 +4512,8 @@ def test_scan_source_post_emits_speech_required(tmp_path):
             "account": "acc",
             "bot": "LotteryBot",
             "title": "宝山【慧慧 @xiaoguoer7】P五折卷",
+            "match": _giveaway_title(msg),
+            "expire": "",
             "group": "上海修车协会",
             "required": 10,
         }
@@ -4524,6 +4531,76 @@ def test_scan_source_post_speech_skipped_for_two_way_account(tmp_path):
     msg = _msg(text=SOURCE_SPEECH_POST, id=778)
 
     asyncio.run(engine._process_message("acc", None, msg))
+
+    assert not [e for e in events if e.get("type") == "speech_required"]
+
+
+EXPIRED_SPEECH_POST = """🎰 上海茶百道双11抽奖活动
+
+📮 参与条件
+🎫 加入-上海茶颜悦色交流群
+└  🎟️ 发言数大于 99 条
+
+📅 开奖时间：2020年11月11日 20:00
+参与抽奖 https://t.me/LotteryBot?start=tea11
+"""
+
+
+def test_expired_post_with_speech_emits_giveaway_ended(tmp_path):
+    """已开奖的原帖带发言数要求：推 giveaway_ended，让消息中心清掉失效提醒。"""
+    engine, _state = _engine(tmp_path)
+    events: list = []
+    engine.on_event = events.append
+    msg = _msg(text=EXPIRED_SPEECH_POST, id=901)
+
+    assert engine._expired_draw_status("acc", msg, "消息 901") == "expired"
+
+    assert [e for e in events if e.get("type") == "giveaway_ended"] == [
+        {
+            "type": "giveaway_ended",
+            "account": "acc",
+            "title": "上海茶百道双11抽奖活动",
+            "match": _giveaway_title(msg),
+        }
+    ]
+
+
+def test_expired_post_without_speech_emits_no_event(tmp_path):
+    """没有发言数要求的已开奖帖不推清理事件，避免每轮扫描刷事件。"""
+    engine, _state = _engine(tmp_path)
+    events: list = []
+    engine.on_event = events.append
+    msg = _msg(text="🎰 旧抽奖\n\n📅 开奖时间：2020年11月11日 20:00", id=902)
+
+    assert engine._expired_draw_status("acc", msg, "消息 902") == "expired"
+    assert not [e for e in events if e.get("type") == "giveaway_ended"]
+
+
+def test_verify_after_click_skips_speech_when_draw_passed(tmp_path, monkeypatch):
+    """报名回复自带开奖时间且已过＝抽奖结束：不再推「还需发言 N 条」提醒。"""
+    import asyncio
+
+    import tg_signer.giveaway_core as gc
+
+    async def _nosleep(*a, **k):
+        pass
+
+    monkeypatch.setattr(gc.asyncio, "sleep", _nosleep)
+    engine, _state = _engine(tmp_path)
+    events: list = []
+    engine.on_event = events.append
+    client = FakeClient(bot_users={"LotteryBestBot"})
+    activation = _status_message(
+        ACTIVATION_REPLY.replace("2099年", "2020年"),
+        {
+            "已加入-野寻·上海学生交流群": "https://t.me/xuesheng_group",
+            "已加入-野寻·上海打卡通告群": "https://t.me/daka_group2",
+        },
+    )
+    client.history = [activation]
+    asyncio.run(
+        engine._verify_after_click("acc", client, "LotteryBestBot", [activation])
+    )
 
     assert not [e for e in events if e.get("type") == "speech_required"]
 

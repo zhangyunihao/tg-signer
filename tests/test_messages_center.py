@@ -1,5 +1,7 @@
 """消息中心：同账号 + 同频道的「发言数未达标」提醒合并后一次点击即可全部已读。"""
 
+from datetime import datetime, timedelta
+
 from tg_signer.webui import giveaway
 from tg_signer.webui.messages import (
     collect_messages,
@@ -11,14 +13,15 @@ from tg_signer.webui.messages import (
 )
 
 
-def _speech_alert(title, required, time_str):
+def _speech_alert(title, required, time_str=None):
+    # 默认用当前时间：提醒超过兜底有效期（30 天）会被消息中心过滤
     return {
         "account": "alice",
         "bot": "giveaway_bot",
         "group": "上海艺术展览会交流群",
         "title": title,
         "required": required,
-        "time": time_str,
+        "time": time_str or datetime.now().strftime("%m-%d %H:%M:%S"),
     }
 
 
@@ -30,8 +33,8 @@ def test_speech_alerts_merge_and_read_at_once(tmp_path):
     giveaway.save_speech_alerts(
         tmp_path,
         [
-            _speech_alert("抽奖A", 3, "11-02 03:03:28"),
-            _speech_alert("抽奖B", 5, "11-02 02:03:28"),
+            _speech_alert("抽奖A", 3),
+            _speech_alert("抽奖B", 5),
         ],
     )
 
@@ -54,9 +57,9 @@ def test_speech_alerts_in_different_groups_stay_separate(tmp_path):
     giveaway.save_speech_alerts(
         tmp_path,
         [
-            _speech_alert("抽奖A", 3, "11-02 03:03:28"),
+            _speech_alert("抽奖A", 3),
             {
-                **_speech_alert("抽奖B", 5, "11-02 02:03:28"),
+                **_speech_alert("抽奖B", 5),
                 "group": "另一个群",
             },
         ],
@@ -67,9 +70,109 @@ def test_speech_alerts_in_different_groups_stay_separate(tmp_path):
     assert all(len(message_keys(m)) == 1 for m in msgs)
 
 
+def test_speech_alert_expired_by_draw_time_hidden(tmp_path):
+    """抽奖开奖时间已过：该条发言提醒不再出现在消息中心。"""
+    giveaway.save_speech_alerts(
+        tmp_path,
+        [
+            {
+                **_speech_alert("上海茶百道双11抽奖活动", 99),
+                "expire": "2020-11-11T20:00:00",
+            },
+            _speech_alert("仍在进行中的抽奖", 5),
+        ],
+    )
+
+    msgs = _speech_messages(tmp_path)
+    assert len(msgs) == 1
+    assert "仍在进行中的抽奖" in msgs[0]["text"]
+    assert "茶百道" not in msgs[0]["text"]
+
+
+def test_speech_alert_older_than_ttl_hidden(tmp_path):
+    """没有开奖时间的旧提醒：超过兜底有效期后不再提示（抽奖早已结束）。"""
+    old = (datetime.now() - timedelta(days=40)).strftime("%m-%d %H:%M:%S")
+    giveaway.save_speech_alerts(tmp_path, [_speech_alert("旧抽奖", 10, old)])
+
+    assert _speech_messages(tmp_path) == []
+
+
+def test_giveaway_ended_event_clears_matching_speech_alert(tmp_path):
+    """已结束/已开奖事件按账号 + 标题清掉对应提醒，不影响其他抽奖。"""
+    giveaway.save_speech_alerts(
+        tmp_path,
+        [
+            {
+                **_speech_alert("上海茶百道双11抽奖活动", 99),
+                "match": "🎰 上海茶百道双11抽奖活动 …",
+            },
+            {**_speech_alert("仍在进行的抽奖", 5), "match": "🎰 仍在进行的抽奖 …"},
+        ],
+    )
+
+    giveaway.handle_giveaway_event(
+        None,
+        tmp_path,
+        {
+            "type": "giveaway_ended",
+            "account": "alice",
+            "title": "上海茶百道双11抽奖活动",
+            "match": "🎰 上海茶百道双11抽奖活动 …",
+        },
+    )
+
+    assert [a["title"] for a in giveaway.load_speech_alerts(tmp_path)] == [
+        "仍在进行的抽奖"
+    ]
+    (msg,) = _speech_messages(tmp_path)
+    assert "茶百道" not in msg["text"]
+
+
+def test_giveaway_ended_matches_legacy_alert_by_title(tmp_path):
+    """旧提醒没有 match 字段：按展示标题（标题行）清理。"""
+    giveaway.save_speech_alerts(tmp_path, [_speech_alert("上海茶百道双11抽奖活动", 99)])
+
+    giveaway.handle_giveaway_event(
+        None,
+        tmp_path,
+        {
+            "type": "giveaway_ended",
+            "account": "alice",
+            "title": "上海茶百道双11抽奖活动",
+            "match": "🎰 上海茶百道双11抽奖活动 旧帖首段",
+        },
+    )
+
+    assert giveaway.load_speech_alerts(tmp_path) == []
+    assert _speech_messages(tmp_path) == []
+
+
+def test_speech_required_event_keeps_draw_expiry(tmp_path):
+    """speech_required 事件带的开奖时间/标题快照落到提醒里，供开奖后清理。"""
+    giveaway.handle_giveaway_event(
+        None,
+        tmp_path,
+        {
+            "type": "speech_required",
+            "account": "alice",
+            "bot": "giveaway_bot",
+            "title": "上海茶百道双11抽奖活动",
+            "match": "🎰 上海茶百道双11抽奖活动 …",
+            "expire": "2099-11-11T20:00:00",
+            "group": "上海艺术展览会交流群",
+            "required": 99,
+        },
+    )
+
+    (alert,) = giveaway.load_speech_alerts(tmp_path)
+    assert alert["expire"] == "2099-11-11T20:00:00"
+    assert alert["match"] == "🎰 上海茶百道双11抽奖活动 …"
+    assert len(_speech_messages(tmp_path)) == 1
+
+
 def test_group_reference_bolded_in_message_html(tmp_path):
     """所有消息渲染 HTML 时，群组引用整体加重展示。"""
-    giveaway.save_speech_alerts(tmp_path, [_speech_alert("抽奖A", 3, "11-02 03:03:28")])
+    giveaway.save_speech_alerts(tmp_path, [_speech_alert("抽奖A", 3)])
 
     (msg,) = _speech_messages(tmp_path)
     html = message_html(msg)
@@ -355,7 +458,7 @@ def test_message_html_escapes_untrusted_text(tmp_path):
         tmp_path,
         [
             {
-                **_speech_alert("抽奖A", 3, "11-02 03:03:28"),
+                **_speech_alert("抽奖A", 3),
                 "group": "<img src=x>",
             }
         ],

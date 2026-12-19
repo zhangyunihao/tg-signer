@@ -1981,6 +1981,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             logger.debug("回放历史日志到界面日志区失败", exc_info=True)
 
     client = ui.context.client
+    # 添加任务弹窗引用：弹窗创建在下方，轮询循环通过它判断当前是否要暂停重绘
+    add_dlg_ref: Dict[str, object] = {"dlg": None}
 
     async def _poll_loop() -> None:
         failures = 0
@@ -1992,6 +1994,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             try:
                 if not should_poll(client, "random"):
                     # 页面不可见/不在该 tab 时跳过刷新，仅推进日志游标（保留最近 200 行）
+                    _seen["n"] = max(_seen["n"], len(log_buf) - 200)
+                    continue
+                open_dlg = add_dlg_ref.get("dlg")
+                if open_dlg is not None and bool(getattr(open_dlg, "value", False)):
+                    # 添加任务弹窗打开期间暂停列表/日志重绘：手机端每轮重绘都会和
+                    # 用户填表抢主线程，表现为弹窗内操作发卡。日志继续累积在
+                    # log_buf，弹窗关闭后由下一次轮询补渲染最近 200 行
                     _seen["n"] = max(_seen["n"], len(log_buf) - 200)
                     continue
                 # 别的会话新建的任务（含正在运行的）不会自动出现在列表里，
@@ -2173,6 +2182,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 打开弹窗前重读本地账号/群组缓存，替代原来的「刷新账号/群组」按钮
         refresh_options()
         add_dlg.open()
+
+    add_dlg_ref["dlg"] = add_dlg
 
     refresh_options()
     # 页面重建时也把其它会话新建/配置被写丢的运行中任务补回来

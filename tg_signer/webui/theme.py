@@ -396,9 +396,10 @@ MOBILE_DESIGN_CSS = """
         font-size: var(--tgs-fs-cap) !important;
     }
     /* 弹窗：底部抽屉式，整卡可滚动，底栏吸底并适配手势安全区 */
+    /* 遮罩不用 backdrop-filter：全屏毛玻璃在低端手机上每帧都要重算整屏模糊，
+       弹窗打开后任何内容变化（轮询刷新、打字）都会掉帧；改用略深的纯色蒙层 */
     .q-dialog__backdrop {
-        background: rgba(15, 23, 42, 0.42) !important;
-        backdrop-filter: blur(2px);
+        background: rgba(15, 23, 42, 0.52) !important;
     }
     .q-dialog__inner {
         padding: 0 !important;
@@ -436,8 +437,9 @@ MOBILE_DESIGN_CSS = """
         width: calc(100% + 2rem) !important;
         margin: 0 -1rem !important;
         padding: 0.75rem 1rem calc(0.75rem + env(safe-area-inset-bottom)) !important;
-        background: rgba(255, 255, 255, 0.94);
-        backdrop-filter: blur(10px);
+        /* 吸底栏同样不做毛玻璃：sticky 元素上的 backdrop-filter 会在滚动每一帧
+           重新计算模糊，是安卓端长弹窗滚动的常见卡顿源；改用纯色底 */
+        background: #ffffff;
         border-top: 1px solid var(--tgs-line) !important;
         box-shadow: 0 -6px 16px rgba(16, 24, 40, 0.06) !important;
     }

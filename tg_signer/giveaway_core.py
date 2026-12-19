@@ -421,6 +421,14 @@ def _is_win_text(text: str) -> bool:
     return not WIN_IGNORE_PRIZE_RE.search(text)
 
 
+def _draw_expire_iso(draw: Optional[datetime]) -> str:
+    """开奖时间 → 发言提醒的过期时间（ISO 字符串）；未解析出开奖时间时为空串。
+
+    消息中心据此丢弃「抽奖早已开奖」的发言数提醒，避免过期任务一直提示。
+    """
+    return draw.isoformat(timespec="seconds") if draw is not None else ""
+
+
 def _join_kind(chat: Any) -> str:
     """加入成功目标的类型：channel / supergroup / group（供统计 +1 用）。"""
     ctype = str(getattr(chat, "type", "")).upper().replace("CHATTYPE.", "")
@@ -2156,7 +2164,7 @@ class GiveawayEngine:
         if popup is None:
             return
         if self._source_btn_popup_blocked(
-            account, btn, popup, state_key, channel, reserved, title
+            account, btn, popup, state_key, channel, reserved, title, message
         ):
             return
         self._record_source_btn_join(
@@ -2196,6 +2204,7 @@ class GiveawayEngine:
         channel: str,
         reserved: bool,
         title: str = "",
+        source_message: Any = None,
     ) -> bool:
         """终态/条件未满足弹窗处理：归还名额并记录，返回 True 表示终止参与。"""
         if popup and _POPUP_ENDED_RE.search(popup):
@@ -2209,6 +2218,22 @@ class GiveawayEngine:
             self.log(
                 f"[{account}] 置顶抽奖帖「{btn.text}」弹窗提示「{popup[:40]}」，"
                 "抽奖已结束，跳过"
+            )
+            # 抽奖结束：通知消息中心清理该帖此前推送的「还需发言 N 条」提醒
+            display_title = (
+                extract_giveaway_title(source_message)
+                if source_message is not None
+                else ""
+            )
+            self._emit(
+                {
+                    "type": "giveaway_ended",
+                    "account": account,
+                    "bot": "source_button",
+                    "channel": channel,
+                    "title": display_title or title,
+                    "match": title,
+                }
             )
             return True
         # 「参与失败」类弹窗（如「您的发言数:0 反馈数:0 参与失败」）：点击发生了
@@ -3177,6 +3202,20 @@ class GiveawayEngine:
                 f"[{account}] {tag} 开奖时间已过"
                 f"（{draw_dt.strftime('%Y-%m-%d %H:%M')}），跳过"
             )
+            # 该帖曾推送过「发言数大于 N 条」提醒：抽奖已开奖，提醒作废，
+            # 通知消息中心清理（按标题快照匹配，不影响其他抽奖的提醒）。
+            # title 用展示标题（旧提醒只有该字段），match 用原帖首段快照
+            # （新提醒额外记录，标题行缺失时也能匹配）。
+            if extract_speech_tasks(message):
+                match = _giveaway_title(message)
+                self._emit(
+                    {
+                        "type": "giveaway_ended",
+                        "account": account,
+                        "title": extract_giveaway_title(message) or match,
+                        "match": match,
+                    }
+                )
             return "expired"
         return None
 
@@ -4170,7 +4209,9 @@ class GiveawayEngine:
         # "The event has ended or does not exist"）＝终态：归还名额、
         # 不记已参与，持久化标记防止今后重试，并累计 bot 熔断计数
         if reply_says_ended(start_msg):
-            self._handle_start_ended(account, username, param, channel, title, reserved)
+            self._handle_start_ended(
+                account, username, param, channel, title, reserved, source_message
+            )
             return
         completed, fail_reason = await self._click_confirm(
             account, client, username, start_msg, param, source_message=source_message
@@ -4179,7 +4220,13 @@ class GiveawayEngine:
             if fail_reason == CONFIRM_REASON_ENDED:
                 # 确认按钮弹窗报「已结束」＝终态：按已结束处理，不能记「已参与」
                 self._handle_start_ended(
-                    account, username, param, channel, title, reserved
+                    account,
+                    username,
+                    param,
+                    channel,
+                    title,
+                    reserved,
+                    source_message,
                 )
                 return
             if fail_reason == CONFIRM_REASON_UNACTIONABLE:
@@ -4261,6 +4308,7 @@ class GiveawayEngine:
         channel: str,
         title: str,
         reserved: bool,
+        source_message: Any = None,
     ) -> None:
         """start 回复「已结束」终态处理：归还名额、持久化标记并累计熔断计数。"""
         if reserved:
@@ -4276,11 +4324,18 @@ class GiveawayEngine:
             f"{datetime.now():%H:%M:%S} [已结束] {account} -> @{username} "
             f"回复抽奖已结束，跳过（{from_part}）"
         )
+        display_title = (
+            extract_giveaway_title(source_message) if source_message is not None else ""
+        )
         self._emit(
             {
+                "type": "giveaway_ended",
                 "account": account,
                 "bot": username,
                 "channel": channel,
+                # title 用展示标题（旧提醒只有该字段），match 用原帖首段快照
+                "title": display_title or title,
+                "match": title,
                 "ok": False,
                 "error": "抽奖已结束",
             }
@@ -6081,11 +6136,20 @@ class GiveawayEngine:
         return f"已点击 @{username} 的确认按钮「{text}」"
 
     def _emit_speech_tasks(self, account: str, bot_username: str, message: Any) -> None:
-        """报名成功回复中的发言数任务 → 消息中心提醒（还需发言条数）。"""
+        """报名成功回复中的发言数任务 → 消息中心提醒（还需发言条数）。
+
+        回复里写明开奖时间且已过＝抽奖结束，再提醒发言已无意义，直接跳过；
+        未过期时把开奖时间与标题快照一并带上，消息中心据此在开奖后自动清理。
+        """
         tasks = extract_speech_tasks(message)
         if not tasks:
             return
+        draw = parse_draw_date(_message_text(message))
+        if draw is not None and draw < datetime.now():
+            return
         title = extract_giveaway_title(message)
+        match = _giveaway_title(message)
+        expire = _draw_expire_iso(draw)
         for group, required in tasks:
             self._emit(
                 {
@@ -6093,6 +6157,8 @@ class GiveawayEngine:
                     "account": account,
                     "bot": bot_username,
                     "title": title,
+                    "match": match,
+                    "expire": expire,
                     "group": group,
                     "required": required,
                 }
@@ -6105,14 +6171,21 @@ class GiveawayEngine:
 
         双向账号无法在群里发言，不建任务；title/bot 口径与报名成功清单
         的 _emit_speech_tasks 一致，消息中心按同键去重不重复弹窗。
+        原帖已过开奖时间时不再建提醒（置顶路径此前没有过期检查，会留下
+        永远无法完成的发言任务）。
         """
         if account in self.two_way_accounts:
             return
         tasks = extract_speech_tasks(message)
         if not tasks:
             return
+        draw = parse_draw_date(_message_text(message))
+        if draw is not None and draw < datetime.now():
+            return
         title = extract_giveaway_title(message)
+        match = _giveaway_title(message)
         bot = str(links[0][0]) if links else ""
+        expire = _draw_expire_iso(draw)
         for group, required in tasks:
             self._emit(
                 {
@@ -6120,6 +6193,8 @@ class GiveawayEngine:
                     "account": account,
                     "bot": bot,
                     "title": title,
+                    "match": match,
+                    "expire": expire,
                     "group": group,
                     "required": required,
                 }
