@@ -40,7 +40,6 @@ from tg_signer.giveaway_parsing import (
     SCORE_BUTTON_RE,
     SCORE_SPEND_RE,
     WIN_ANNOUNCE_RE,
-    WIN_IGNORE_PRIZE_RE,
     WIN_MESSAGE_RE,
     WIN_PERSONAL_RE,
     _extract_emoji_order,
@@ -74,6 +73,7 @@ from tg_signer.giveaway_parsing import (
     reply_says_ended,
     reply_says_signup_success,
     win_alert_text,
+    win_prize_is_virtual,
 )
 from tg_signer.giveaway_state import (
     JOIN_LOG_WINDOW,
@@ -417,8 +417,9 @@ def _is_win_text(text: str) -> bool:
     # 开奖结果公告（含防伪编号但恭喜的是别人）：跳过，不按中奖处理
     if WIN_ANNOUNCE_RE.search(text) and not WIN_PERSONAL_RE.search(text):
         return False
-    # 奖品为站内虚拟积分「嫩妹币」：不转发、不推送
-    return not WIN_IGNORE_PRIZE_RE.search(text)
+    # 奖品为站内虚拟积分「嫩妹币」「花币」：不转发、不推送
+    # （奖品值换行写在下一行的写法同样识别）
+    return not win_prize_is_virtual(text)
 
 
 def _draw_expire_iso(draw: Optional[datetime]) -> str:

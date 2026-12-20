@@ -413,9 +413,11 @@ def _chart_options(rows: List[tuple]) -> Dict:
     }
 
 
-def channel_stats_block(workdir) -> None:
+def channel_stats_block(workdir, default_session_dir: str = ".") -> None:
     """构建频道统计区块：柱形图 + 更新按钮 + 更新进度 + 更新日志。"""
-    session_dir = Path(workdir)
+    # 会话目录必须与其它页面一致（启动目录）；用工作目录会在这里就地新建
+    # 空 session 文件，打开后 user_id 为空，连接即报「会话未授权」
+    session_dir = Path(default_session_dir or ".")
     _stats_path = Path(workdir) / STATS_FILE
     store = load_stats(workdir)
     # 页面构建时读一次作为首份快照；之后跨进程变化由后台线程 stat 后订阅通知

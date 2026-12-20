@@ -4905,7 +4905,41 @@ def test_check_win_message_ignores_huabi_prize(tmp_path):
     assert events == []
 
 
-def test_check_win_message_keeps_prize_after_long_rules(tmp_path):
+def test_check_win_message_ignores_virtual_prize_on_next_line(tmp_path):
+    """奖品值换行写在下一行时也要过滤花币/嫩妹币（真实格式容易漏匹配）。"""
+    import asyncio
+
+    from tg_signer.giveaway_core import _is_win_text
+    from tg_signer.giveaway_parsing import WIN_IGNORE_PRIZE_RE, win_prize_is_virtual
+
+    # @Lottery8Bot 写法：标签行结尾没有奖品值，下一行才是「🎁 300花币」
+    next_line = "恭喜您中奖了\n\n您赢得了奖品:\n🎁 300花币\n🎯 抽奖活动：某活动"
+    assert not WIN_IGNORE_PRIZE_RE.search(next_line)  # 旧规则按同行匹配会漏
+    assert win_prize_is_virtual(next_line)
+    assert not _is_win_text(next_line)
+
+    # 奖品值内部带空格（「100 花 币」）同样过滤
+    spaced = "恭喜您中奖了\n\n💰 奖品：100 花 币\n🎯 抽奖活动：某活动"
+    assert win_prize_is_virtual(spaced)
+    assert not _is_win_text(spaced)
+
+    # 下一行是普通奖品：仍按中奖处理，不能误杀伤
+    real = "恭喜您中奖了\n\n您赢得了奖品:\n🎁 500元优惠券\n🎯 抽奖活动：某活动"
+    assert not win_prize_is_virtual(real)
+    assert _is_win_text(real)
+
+    engine, _state = _engine(tmp_path)
+    client = FakeClient(bot_users={"LotteryBestBot"})
+    events: list = []
+    engine.on_event = events.append
+    asyncio.run(
+        engine._check_win_message(
+            "acc", client, "LotteryBestBot", _msg(text=next_line, id=24)
+        )
+    )
+    assert client.forwarded == []
+    assert events == []
+
     """中奖私信前半段是长段抽奖说明：事件正文不能被截断丢掉奖品行。
 
     奖品行常写在「抽奖说明」之后（真实样本 @db197460 中奖品在第 347 字），

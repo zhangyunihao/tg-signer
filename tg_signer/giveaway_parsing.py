@@ -219,6 +219,40 @@ def extract_win_prize(raw: str) -> str:
     return label
 
 
+# 站内虚拟积分奖品（用户明确不关注）：中奖消息不转发、不推送
+VIRTUAL_PRIZE_TOKENS = ("嫩妹币", "花币")
+
+
+def win_prize_is_virtual(raw: str) -> bool:
+    """奖品行是否为站内虚拟积分（嫩妹币/花币）。
+
+    与 extract_win_prize 共用「同行优先、为空取下一行」的解析口径：
+    @Lottery8Bot 等把奖品值换行写在下一行（「您赢得了奖品:」换行后
+    「🎁 300花币」），只按同行匹配会漏过滤；奖品值内部的空格也忽略。
+    """
+    raw = raw or ""
+    values: List[str] = []
+    for match in WIN_PRIZE_RE.finditer(raw):
+        value = match.group("value").strip()
+        if not value:
+            for line in raw[match.end() :].splitlines():
+                line = line.strip()
+                if line:
+                    value = line
+                    break
+        if value:
+            values.append(value)
+    for match in WIN_PRIZE_IS_RE.finditer(raw):
+        value = match.group("value").strip()
+        if value:
+            values.append(value)
+    for value in values:
+        compact = re.sub(r"\s+", "", value)
+        if any(token in compact for token in VIRTUAL_PRIZE_TOKENS):
+            return True
+    return False
+
+
 # 中奖提醒入库正文的长度上限：中奖私信前半段常是「抽奖说明」等长文案，
 # 奖品行往往落在 300 字之后，直接按 300 字截断会把奖品整段丢掉
 # （消息中心只看到规则说明、看不到中了什么）。
