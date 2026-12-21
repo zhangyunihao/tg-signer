@@ -321,6 +321,12 @@ def _run_sub(sub: dict, pos: str, capture: list[str] | None = None) -> int:
 
 
 def main() -> None:
+    # 主进程退出时本进程一起退出，避免残留进程（连同它拉起的子任务）继续
+    # 扫描并占着 session 文件
+    from tg_signer.procs import install_parent_death_signal
+
+    install_parent_death_signal()
+
     # 子进程输出改由本进程逐行转写，stdout 必须是 UTF-8，否则中文/表情在
     # WebUI 侧解码为乱码（Windows 管道默认 GBK）
     for _stream in (sys.stdout, sys.stderr):

@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -1360,6 +1361,24 @@ class GiveawayEngine:
             except Exception:
                 logger.debug("事件回调 on_event 执行失败", exc_info=True)
 
+    def _session_lock_holder(self, account: str) -> str:
+        """占用该账号 session 文件的进程描述（找不到或平台不支持返回空串）。
+
+        「界面上没有任务却在报占用」多半是上次没退出的残留任务进程，
+        日志里直接给出 PID 与命令行，便于确认到底是谁占着文件。
+        """
+        if os.name == "nt":
+            return ""
+        try:
+            from tg_signer import procs
+
+            path = Path(self.session_dir or ".") / f"{account}.session"
+            holders = procs.find_session_holders(path, self_pid=os.getpid())
+            return "；".join(procs.describe_proc(item) for item in holders[:2])
+        except Exception:
+            logger.debug("查找 session 占用进程失败", exc_info=True)
+            return ""
+
     async def _connect_accounts(self, accounts: List[str]) -> None:
         """多账号并行连接（各账号客户端相互独立，连接超时互不拖累）。"""
         # 协议层 429 只写日志不抛异常，先装上探针才能同步到账号限流状态
@@ -1421,8 +1440,10 @@ class GiveawayEngine:
                         await safe_disconnect(client)
                     if _is_db_locked_error(exc) and attempt <= CONNECT_LOCK_RETRIES:
                         delay = random.uniform(*CONNECT_LOCK_RETRY_RANGE)
+                        holder = self._session_lock_holder(account)
                         self.log(
-                            f"「{account}」session 数据库被其他任务占用，"
+                            f"「{account}」session 数据库被其他进程占用"
+                            f"{'（占用者：' + holder + '）' if holder else ''}，"
                             f"{delay:.0f} 秒后重连"
                             f"（第 {attempt}/{CONNECT_LOCK_RETRIES} 次）"
                         )

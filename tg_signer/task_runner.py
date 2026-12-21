@@ -54,6 +54,12 @@ def _worker_kwargs(workdir: str, account: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     from tg_signer.logger import configure_logger
 
+    # 主进程退出（崩溃/关终端/被系统杀后台）时本进程一起退出，避免残留进程
+    # 继续扫描并长期占着 session 文件（Linux 生效，其它平台无操作）
+    from tg_signer.procs import install_parent_death_signal
+
+    install_parent_death_signal()
+
     # Windows 控制台默认 GBK，打印含 emoji/特殊符号的日志会直接崩溃，改为 UTF-8 并容错
     for _stream in (sys.stdout, sys.stderr):
         try:

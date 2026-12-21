@@ -2366,6 +2366,21 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
             f"已清理 {removed} 个过期会话缓存文件（保留 {_SESSION_CLEANUP_DAYS} 天内）"
         )
 
+    # 上次 WebUI 退出（崩溃/关终端/被系统杀后台）时 Linux 上的任务子进程不会
+    # 跟着结束：它们继续扫描 Telegram 并长期占着 session 文件，界面上一没有
+    # 任务就跑出「session 数据库被其他进程占用」。启动时先把这些残留进程回收。
+    try:
+        from tg_signer import procs
+
+        reaped = procs.reap_orphan_task_processes(state.workdir)
+        if reaped:
+            print(
+                f"已结束 {len(reaped)} 个上次未退出的任务进程，"
+                "释放被占用的 session 文件"
+            )
+    except Exception:
+        logging.getLogger(__name__).debug("回收残留任务进程失败", exc_info=True)
+
     # 存储层只在 ui.run 之前打开/迁移一次；失败降级为旧文件路径，UI 继续可用
     store = store_runtime.open_at_startup(state.workdir)
     attach_store(store)
@@ -2393,6 +2408,14 @@ def main(host: str = None, port: int = None, storage_secret: str = None) -> None
 
     @app.on_shutdown
     async def _flush_pending_writes() -> None:
+        # 退出前先停掉全部任务：Linux 上子进程不会随主进程退出，残留进程会
+        # 继续扫描并占着 session，下次启动就会看着「没有任务却被占用」
+        try:
+            from tg_signer.webui.stop_all import stop_all_tasks
+
+            await stop_all_tasks(state.workdir)
+        except Exception:
+            logging.getLogger(__name__).debug("退出前停止任务失败", exc_info=True)
         # 任务历史/组合进度为防抖写盘，退出前强制落盘，避免最后一条记录丢失
         await asyncio.to_thread(flush_task_history)
         await asyncio.to_thread(flush_combo_progress)

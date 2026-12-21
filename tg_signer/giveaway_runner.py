@@ -367,6 +367,11 @@ async def run_giveaway(spec: dict) -> int:
 
 
 def main() -> None:
+    # 主进程退出时本进程一起退出，避免残留进程继续扫描并占着 session 文件
+    from tg_signer.procs import install_parent_death_signal
+
+    install_parent_death_signal()
+
     # Windows 下 stdout 为管道时默认按 GBK 编码，WebUI 侧按 UTF-8 解码会导致中文日志乱码
     for _stream in (sys.stdout, sys.stderr):
         try:

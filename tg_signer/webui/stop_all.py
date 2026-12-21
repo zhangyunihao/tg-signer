@@ -28,6 +28,13 @@ async def stop_all_tasks(workdir) -> Dict[str, int]:
     counts["自动抽奖"] = await asyncio.to_thread(stop_all_giveaway_tasks, workdir)
     counts["随机发言"] = await stop_all_random_chat_tasks(workdir)
     counts["批量退频道"] = stop_all_leave_tasks(workdir)
+    # 面板外无人管理的任务进程（上次 WebUI 退出后残留）仍在占着 session，
+    # 一键停止时一并回收，否则界面清空后照样报「database is locked」
+    from tg_signer import procs
+
+    counts["残留任务进程"] = len(
+        await asyncio.to_thread(procs.reap_orphan_task_processes, workdir)
+    )
     return counts
 
 

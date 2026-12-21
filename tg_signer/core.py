@@ -250,6 +250,24 @@ def _is_session_db_locked(exc: BaseException) -> bool:
     )
 
 
+def _session_lock_holder_hint(database) -> str:
+    """占用该 session 文件的进程描述（找不到占用者或平台不支持返回空串）。
+
+    日志直接写「被其他任务占用」时，界面上可能一个任务都没在跑（占用者是
+    上次没退出的残留进程），因此这里给出确切的 PID 与命令行。
+    """
+    if not database or os.name == "nt":
+        return ""
+    try:
+        from tg_signer import procs
+
+        holders = procs.find_session_holders(database, self_pid=os.getpid())
+        return "；".join(procs.describe_proc(item) for item in holders[:2])
+    except Exception:
+        logger.debug("查找 session 占用进程失败", exc_info=True)
+        return ""
+
+
 class ResilientSQLiteStorage(SQLiteStorage):
     """session 数据库：WAL + 长等待，避免并发任务互相报 "database is locked"。
 
@@ -276,13 +294,28 @@ class ResilientSQLiteStorage(SQLiteStorage):
                     raise
                 self._discard_conn()
                 delay = delays[attempt]
-                logger.warning(
-                    "「%s」session 数据库被其他任务占用（%s），%.0f 秒后重试"
-                    f"（第 {attempt + 1}/{len(delays)} 次）",
-                    self.name,
-                    exc,
-                    delay,
-                )
+                holder = _session_lock_holder_hint(self.database)
+                if holder:
+                    logger.warning(
+                        "「%s」session 数据库被其他进程占用（%s）；占用者：%s；"
+                        "%.0f 秒后重试（第 %d/%d 次）",
+                        self.name,
+                        exc,
+                        holder,
+                        delay,
+                        attempt + 1,
+                        len(delays),
+                    )
+                else:
+                    logger.warning(
+                        "「%s」session 数据库被其他进程占用（%s），"
+                        "%.0f 秒后重试（第 %d/%d 次）",
+                        self.name,
+                        exc,
+                        delay,
+                        attempt + 1,
+                        len(delays),
+                    )
                 await asyncio.sleep(delay)
 
     async def _open_once(self) -> None:

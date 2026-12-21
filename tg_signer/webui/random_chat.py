@@ -633,7 +633,7 @@ class RandomChatEngine:
             return f"运行中 (数据库占用 剩{remain}s后重试)"
         if self._delay_until is not None:
             remain = max(0, int(self._delay_until - time.monotonic()))
-            return f"运行中 (启动前等待 剩{remain}s)"
+            return f"运行中 (启动前等待 剩{format_hms(remain)})"
         if self._next_round_at is not None:
             remain = max(0, int(self._next_round_at - time.monotonic()))
             return f"运行中 (等待第{self._round + 1}轮 剩{remain}s)"
@@ -958,7 +958,7 @@ class RandomChatEngine:
         等待期间还没有连接任何账号，不占用 session 数据库与发言槽位。
         """
         log(
-            f"{datetime.now():%H:%M:%S} 启动前等待 {format_wait(delay)}，等待结束后开始发送"
+            f"{datetime.now():%H:%M:%S} 启动前等待 {format_hms(delay)}，等待结束后开始发送"
         )
         self._delay_until = time.monotonic() + delay
         try:
@@ -1187,6 +1187,14 @@ def format_wait(seconds: int) -> str:
         return f"{seconds // 60}分钟"
     hours, remain = divmod(seconds, 3600)
     return f"{hours}小时{remain // 60}分钟" if remain >= 60 else f"{hours}小时"
+
+
+def format_hms(seconds: int) -> str:
+    """把秒数转换成「时/分/秒」三段（如 1时0分30秒），用于启动前等待"""
+    seconds = max(0, int(seconds))
+    hours, remain = divmod(seconds, 3600)
+    minutes, secs = divmod(remain, 60)
+    return f"{hours}时{minutes}分{secs}秒"
 
 
 def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], None]:
@@ -1441,8 +1449,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         interval_input.value = cfg["interval"]
         delete_input.value = cfg["delete_after"]
         total_input.value = cfg["total_count"]
-        # 存储单位是秒，界面按分钟填写
-        send_delay_input.value = int(cfg.get("send_delay") or 0) // 60
+        # 存储单位是秒，界面按时/分/秒回填
+        delay_seconds = int(cfg.get("send_delay") or 0)
+        send_delay_hour_input.value = (delay_seconds // 3600) % 24
+        send_delay_minute_input.value = (delay_seconds % 3600) // 60
+        send_delay_second_input.value = delay_seconds % 60
         # 存储是额外轮数，界面按总轮数回填
         repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
@@ -1453,7 +1464,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             interval_input,
             delete_input,
             total_input,
-            send_delay_input,
+            send_delay_hour_input,
+            send_delay_minute_input,
+            send_delay_second_input,
             repeat_input,
             repeat_interval_input,
         ):
@@ -1563,8 +1576,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
-            # 启动前等待：界面按分钟填写，落盘统一存秒，0 = 立即开始
-            "send_delay": max(0, int(send_delay_input.value or 0)) * 60,
+            # 启动前等待：界面按时/分/秒填写，落盘统一存秒，0 = 立即开始
+            "send_delay": max(
+                0,
+                int(send_delay_hour_input.value or 0) * 3600
+                + int(send_delay_minute_input.value or 0) * 60
+                + int(send_delay_second_input.value or 0),
+            ),
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
             ),
@@ -1685,7 +1703,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             else "不删除"
                         ),
                         "send_delay": (
-                            format_wait(int(cfg.get("send_delay") or 0))
+                            format_hms(int(cfg.get("send_delay") or 0))
                             if int(cfg.get("send_delay") or 0)
                             else "立即开始"
                         ),
@@ -2161,17 +2179,23 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             )
 
         # 启动前等待：与常用参数分开，放在表单最后，避免误填成发送间隔
-        send_delay_input = ui.number(
-            label="启动前等待（分钟）",
-            value=0,
-            min=0,
-            max=1440,
-            format="%d",
-        ).classes("w-44")
+        # 界面按时/分/秒三段填写，落盘统一存秒
+        with ui.row().classes("items-center w-full gap-2 flex-wrap"):
+            ui.label("启动前等待").classes("text-sm text-gray-600")
+            send_delay_hour_input = ui.number(
+                label="时", value=0, min=0, max=23, format="%d"
+            ).classes("w-24")
+            send_delay_minute_input = ui.number(
+                label="分", value=0, min=0, max=59, format="%d"
+            ).classes("w-24")
+            send_delay_second_input = ui.number(
+                label="秒", value=0, min=0, max=59, format="%d"
+            ).classes("w-24")
 
         ui.label(
             "间隔建议不少于 5 秒；删除延迟 0=不删除，每账号条数 0=不限；"
-            "启动前等待（分钟）0 或留空=立即开始（任务启动时只等一次，等待期间不连接账号）；"
+            "启动前等待（时/分/秒）全为 0 或留空=立即开始"
+            "（任务启动时只等一次，等待期间不连接账号）；"
             "同一账号不可并行运行。"
         ).classes("text-xs text-amber-600")
         with ui.row().classes("w-full justify-end tgs-dialog-footer"):
