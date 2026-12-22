@@ -605,6 +605,31 @@ def _build_center_page() -> None:
         render_list()
         refresh_unread_badge()
 
+    def unread_visible_summary() -> tuple[int, bool]:
+        """当前筛选下仍未读的消息条数与是否含待重发口令：用于二次确认文案。"""
+        pending = 0
+        has_retry = False
+        for m in visible_messages(collect_messages(state.workdir)):
+            if any(key not in read_keys for key in message_keys(m)):
+                pending += 1
+                if m.get("retry"):
+                    has_retry = True
+        return pending, has_retry
+
+    def open_mark_all_read() -> None:
+        """「全部已读」先弹二次确认，避免误触把未读提醒与待重发口令一起清掉。"""
+        pending, has_retry = unread_visible_summary()
+        if pending <= 0:
+            ui.notify("当前没有未读消息", type="info")
+            return
+        filtered = bool(filter_sel.value or type_sel.value)
+        scope = "当前筛选下的" if filtered else "全部"
+        text = f"确认把{scope} {pending} 条未读消息标为已读？标记后未读徽标会同步清除"
+        text += "，待重发的口令提醒也会一并移除。" if has_retry else "。"
+        mark_all_read_label.text = text
+        mark_all_read_label.update()
+        mark_all_read_dlg.open()
+
     def _on_filter_change(_e) -> None:
         # 持久化过滤选择：刷新页面、重开标签页后仍保留（clearable 清空存为「全部」）
         app.storage.user[FILTER_STORAGE_KEY] = str(filter_sel.value or "")
@@ -1092,6 +1117,23 @@ def _build_center_page() -> None:
                 "unelevated color=primary dense"
             )
 
+    # —— 全部已读确认：页面级弹窗，避免误触一次清掉全部未读与待重发口令 ——
+    with (
+        ui.dialog().props(
+            "transition-show=fade transition-hide=fade"
+        ) as mark_all_read_dlg,
+        ui.card().classes("w-full max-w-sm"),
+    ):
+        add_dialog_close_button(mark_all_read_dlg)
+        ui.label("全部已读").classes("text-lg font-semibold")
+        mark_all_read_label = ui.label("").classes("text-sm text-gray-600")
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("取消", on_click=mark_all_read_dlg.close).props("flat")
+            ui.button(
+                "标为已读",
+                on_click=lambda: (mark_all_read_dlg.close(), mark_all_read()),
+            ).props("unelevated color=primary dense")
+
     with ui.column().classes("w-full gap-3"):
         with ui.row().classes("w-full items-center gap-2 no-wrap tgs-page-head"):
             ui.button(icon="arrow_back").props("flat round dense").on_click(
@@ -1101,7 +1143,9 @@ def _build_center_page() -> None:
             unread_badge = ui.badge("0").props("color=red").classes("text-[10px]")
             ui.space()
             with ui.row().classes("items-center gap-1 no-wrap tgs-page-actions"):
-                ui.button("全部已读", on_click=mark_all_read).props("outline dense")
+                ui.button("全部已读", on_click=open_mark_all_read).props(
+                    "outline dense"
+                )
         # 恢复上次选择的过滤用户/消息类型（刷新页面、重开标签页后仍保留）
         messages = collect_messages(state.workdir)
         options = _filter_options(read_keys, messages)

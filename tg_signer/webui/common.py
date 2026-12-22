@@ -202,7 +202,8 @@ def mobile_card_fields(fields: list[tuple]) -> None:
     内容按纯文本转义，None/空串显示为「—」。单行省略用于账号/监控对象
     等长列表：超出行宽以省略号收尾，悬停 title、点击弹层看完整内容。
     第 6 项为运行中任务的记录 id 时，内容节点带 data-rundur，轮询可按 id
-    直接改写执行时长，避免整卡重渲染。
+    直接改写执行时长，避免整卡重渲染；第 7 项为额外 HTML 属性（如
+    ``data-sent="12"``），供轮询按属性直接改写数值类文本。
     """
     from html import escape
 
@@ -227,6 +228,9 @@ def mobile_card_fields(fields: list[tuple]) -> None:
         rundur = str(item[5] or "") if len(item) > 5 else ""
         if rundur:
             attrs += f' data-rundur="{escape(rundur, quote=True)}"'
+        extra_attrs = str(item[6] or "").strip() if len(item) > 6 else ""
+        if extra_attrs:
+            attrs += f" {extra_attrs}"
         cells.append(
             f'<div class="{cls}">'
             f'<span class="tgs-field-k">{escape(str(label))}</span>'

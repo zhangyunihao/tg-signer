@@ -544,6 +544,11 @@ class RandomChatEngine:
         return self._task is not None and not self._task.done()
 
     @property
+    def sent_count(self) -> int:
+        """本次运行已成功发送的条数：已完成轮次累计 + 当前轮已发。"""
+        return self._total_sent + sum(self.progress.values())
+
+    @property
     def queued(self) -> bool:
         """排队等待账号中（尚未开始本轮发言），可直接停止并删除任务。"""
         return self.running and bool(self._queue_text)
@@ -1163,6 +1168,8 @@ class RandomChatEngine:
                 for client in clients.values():
                     await safe_disconnect(client)
                 self._total_sent += sum(self.progress.values())
+                # 累加进累计值后清空本轮进度，避免 sent_count 重复计算同一轮
+                self.progress = {}
                 # 释放跨任务账号租约，让排队中的任务可以开始
                 self._lease_session().release_all()
             if round_timed_out or self._stop.is_set():
@@ -1244,6 +1251,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "last_duration": str(cfg.get("last_duration") or ""),
                 # 上次运行结果：已完成（自然跑完）/ 已停止（手动或超时停止）
                 "last_outcome": str(cfg.get("last_outcome") or ""),
+                # 上次运行已成功发送的条数（卡片「已发送」在结束后取值）
+                "last_sent": max(0, int(cfg.get("last_sent") or 0)),
             }
         saved = merge_task_store(
             workdir,
@@ -1412,6 +1421,30 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             return _ended_status(tasks.get(name))
         return engine.progress_text() or "运行中"
 
+    def _planned_total(cfg: dict) -> int:
+        """本次计划发送的总条数（账号数 × 每账号条数 × 轮数）；0 表示不限条数。"""
+        per_account = int(cfg.get("total_count") or 0)
+        if per_account <= 0:
+            return 0
+        accounts = cfg.get("accounts")
+        account_count = len(accounts) if isinstance(accounts, (list, tuple, set)) else 0
+        rounds = max(1, int(cfg.get("repeat_count") or 0) + 1)
+        return per_account * max(1, account_count) * rounds
+
+    def _sent_text(name: str) -> str:
+        """卡片「已发送/总条数」：运行中取引擎实时计数，结束后取上次落盘计数。"""
+        cfg = tasks.get(name) or {}
+        engine = get_engine(name)
+        if engine is not None and engine.running:
+            sent = engine.sent_count
+        else:
+            try:
+                sent = max(0, int(cfg.get("last_sent") or 0))
+            except (TypeError, ValueError):
+                sent = 0
+        total = _planned_total(cfg)
+        return f"{sent}/{total}" if total else f"{sent} 条"
+
     def _status_rank(name: str, status: str) -> int:
         """列表排序权重：运行中最前，排队中次之，其余按编号排序。"""
         if task_running(name):
@@ -1492,6 +1525,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 cfg_done["last_outcome"] = (
                     "已停止" if cfg_done.pop("_stop_requested", None) else "已完成"
                 )
+                # 落盘本次已成功发送的条数，卡片「已发送」在结束后继续显示
+                engine_done = get_engine(_n)
+                if engine_done is not None:
+                    cfg_done["last_sent"] = engine_done.sent_count
                 _persist()
             cb = _GLOBAL_STATUS_CBS.get(engine_key(_n)) or tasks.get(_n, {}).get(
                 "_set_status"
@@ -1522,6 +1559,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
             cfg["last_duration"] = ""
+            cfg["last_sent"] = 0  # 新一轮从 0 开始计数
             cfg["_start_ts"] = start_ts
             cfg.pop("last_outcome", None)  # 重新跑：清掉上一轮的结束结果
             # 留一份干净配置：任务配置文件被其它会话写丢时用于兜底展示
@@ -1609,6 +1647,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     def render_tasks() -> None:
         task_list_container.clear()
         table_ref["table"] = None
+        # 卡片按当前计数重新渲染，清空缓存的「已发送」文本避免轮询跳过改写
+        sent_texts.clear()
         with task_list_container:
             if not tasks:
                 ui.label("暂无任务，点击「添加任务」创建。").classes(
@@ -1847,15 +1887,26 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             )
                             card_badges[n] = badge
                         acc_summary, acc_full = list_field_summary(row["accounts"])
-                        # 群组是单个标题（可能含逗号），按单项处理避免误切分
+                        # 群组是单个标题（可能含逗号），按单项处理避免误切分；
+                        # 过长时单行省略，悬停看全名、点击弹出完整内容
                         chat_summary, chat_full = list_field_summary([row["chat"]])
+                        # 「已发送」数值由轮询按 data-sent 直接改写，不重绘整卡
                         card_fields = [
                             ("账号", acc_summary, True, True, acc_full),
                             ("群组", chat_summary, True, True, chat_full),
+                            (
+                                "已发送",
+                                _sent_text(n),
+                                False,
+                                False,
+                                None,
+                                None,
+                                f'data-sent="{n}"',
+                            ),
+                            ("重复", row["repeat"]),
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
-                            ("启动前等待", row["send_delay"]),
-                            ("重复", row["repeat"]),
+                            ("等待", row["send_delay"]),
                         ]
                         # 「账号条数」与账号摘要数量重复；空白的执行时间/时长不再占行
                         if str(row["duration"] or "") not in ("", "—"):
@@ -1968,6 +2019,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
     mobile_state = {"show_all": False}
+    # 卡片「已发送」文本缓存：轮询只在数值变化时改写 DOM，避免每 2s 重绘卡片
+    sent_texts: Dict[str, str] = {}
 
     # —— 共用日志 ——
     ui.separator()
@@ -2059,6 +2112,31 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             table.update()
                     except Exception:
                         logger.debug("轮询刷新任务表格 UI 失败", exc_info=True)
+                # 卡片「已发送」实时刷新：按 data-sent 属性直接改写文本，
+                # 不重建卡片，避免每 2s 重绘打断滚动与点击
+                try:
+                    sent_updates = []
+                    for n in list(tasks):
+                        text = _sent_text(n)
+                        if sent_texts.get(n) == text:
+                            continue
+                        sent_texts[n] = text
+                        sent_updates.append((str(n), text))
+                    if sent_updates:
+                        with client:
+                            for n, text in sent_updates:
+                                safe_name = n.replace("\\", "\\\\").replace('"', '\\"')
+                                safe_text = text.replace("\\", "\\\\").replace(
+                                    "'", "\\'"
+                                )
+                                ui.run_javascript(
+                                    "document.querySelectorAll("
+                                    f"'[data-sent=\"{safe_name}\"]')"
+                                    ".forEach(el => { el.textContent = "
+                                    f"'{safe_text}'; }});"
+                                )
+                except Exception:
+                    logger.debug("刷新卡片已发送条数失败", exc_info=True)
                 if _seen["n"] > len(log_buf):
                     _seen["n"] = len(log_buf)
                 new_lines = log_buf[_seen["n"] :]
