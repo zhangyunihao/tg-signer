@@ -1183,6 +1183,50 @@ def test_combo_start_forwards_concurrency_and_qps_overrides(tmp_path, monkeypatc
     assert calls[-1]["account_qps"] is None
 
 
+def test_combo_max_qps_capped_by_selected_accounts(tmp_path, monkeypatch):
+    """选了账号时最大 QPS 不超过 账号数×4；账号多或配置 0=不限时沿用原值。"""
+    from tg_signer.webui import combo as combo_mod
+    from tg_signer.webui.giveaway import save_giveaway_global_qps
+
+    save_giveaway_global_qps(tmp_path, 8)
+    assert combo_mod._effective_global_qps(None, 1, tmp_path) == 4
+    assert combo_mod._effective_global_qps(None, 2, tmp_path) is None
+    assert combo_mod._effective_global_qps(20, 2, tmp_path) == 8
+    assert combo_mod._effective_global_qps(3, 2, tmp_path) == 3
+    assert combo_mod._effective_global_qps(20, 0, tmp_path) == 20
+    save_giveaway_global_qps(tmp_path, 0)
+    assert combo_mod._effective_global_qps(None, 1, tmp_path) is None
+
+    # 启动时按所选账号数收紧后再透传给 _launch（覆盖值 12.5 → 1 个账号 4）
+    view = combo_mod.ComboTaskBlock.headless(tmp_path)
+    monkeypatch.setattr(combo_mod.ui, "notify", lambda m, **k: None)
+
+    class _Val:
+        def __init__(self, value):
+            self.value = value
+
+    calls: list[dict] = []
+    view.new_task_dialog = type("D", (), {"close": lambda s: None})()
+    view.new_task_template = _Val("tpl")
+    view._new_task_checks = {}
+    view.new_task_start_time = _Val("")
+    view.new_task_accounts = _Val(["alice"])
+    view.new_task_retry_interval = _Val(30)
+    view.new_task_retry_times = _Val(3)
+    view.new_task_max_accounts = _Val(None)
+    view.new_task_qps = _Val(12.5)
+    view.new_task_account_qps = _Val(None)
+    view._render_history = lambda: None
+    view.runner = type(
+        "R",
+        (),
+        {"_launch": staticmethod(lambda *a, **k: calls.append(k) or True)},
+    )()
+
+    assert view._start_new_task_now() is True
+    assert calls[-1]["global_qps"] == 4
+
+
 def test_combo_start_reenables_on_validation_failure(tmp_path, monkeypatch):
     """校验未通过（如未选模板）时恢复按钮，不能把入口锁死。"""
     from tg_signer.webui import combo as combo_mod

@@ -397,6 +397,35 @@ def _optional_override(widget) -> float | None:
     return float(raw)
 
 
+# 组合任务启动页「最大 QPS」的收紧规则：每个账号最多 4 次/秒。
+# 选中的账号少时（如只选 2 个账号 → 8 QPS）全局值开得再大也用不上，
+# 直接按 账号数×4 收紧；账号多到 账号数×4 已不低于全局值（或启动页填写
+# 的覆盖值）时，仍以该值为准。配置值 0（不限）不收紧。
+ACCOUNT_QPS_CEILING = 4.0
+
+
+def _effective_global_qps(
+    requested: float | None, account_count: int, workdir
+) -> float | None:
+    """按所选账号数收紧最大 QPS：N 个账号最多 N×4 次/秒。
+
+    ``requested`` 为启动页填写的覆盖值（None 表示沿用全局设置）。
+    未选账号或配置值为 0（不限）时不收紧，原样返回 ``requested``。
+    """
+    if account_count <= 0:
+        return requested
+    base = requested if requested is not None else load_giveaway_global_qps(workdir)
+    if base <= 0:
+        return requested
+    cap = account_count * ACCOUNT_QPS_CEILING
+    if cap >= base:
+        return requested
+    logger.info(
+        "组合任务所选账号 %d 个，最大 QPS 由 %g 收紧为 %g", account_count, base, cap
+    )
+    return cap
+
+
 _RETRY_NOTE_MAX = 180
 # 失败项重试的输出日志：任务结束后共享缓冲可能被清理或服务重启，
 # 单独按记录缓存一份，进度页在任务结束后仍能继续展示重试日志。
@@ -4349,7 +4378,8 @@ class ComboTaskBlock:
                 )
             ui.label(
                 "并发与限速留空沿用右上角「设置」的全局值（0=不限），"
-                "填写后仅对本次组合任务生效。"
+                "填写后仅对本次组合任务生效；选择账号后最大 QPS 不超过"
+                "「账号数×4」。"
             ).classes("text-xs text-gray-500")
             # 只保留主操作：关闭走右上角 X，底部不再重复「取消」
             with ui.row().classes("gap-2 justify-end w-full"):
@@ -4493,6 +4523,9 @@ class ComboTaskBlock:
             ui.notify("单账号 QPS 需不小于 0", type="warning")
             return False
         accounts = [a for a in (self.new_task_accounts.value or []) if a]
+        # 所选账号少时全局限速开得再大也用不上：按 账号数×4 收紧最大 QPS，
+        # 账号数×4 不低于全局值时仍用全局值。收紧结果随记录保存，重试沿用。
+        effective_qps = _effective_global_qps(global_qps, len(accounts), self.workdir)
         if self.runner._launch(
             "组合任务",
             str(name),
@@ -4502,7 +4535,7 @@ class ComboTaskBlock:
             retry_interval_seconds=retry_minutes * 60,
             max_retries=retry_times,
             max_accounts=(int(max_accounts) if max_accounts is not None else None),
-            global_qps=global_qps,
+            global_qps=effective_qps,
             account_qps=account_qps,
         ):
             self.new_task_dialog.close()

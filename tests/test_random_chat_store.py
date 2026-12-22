@@ -63,6 +63,66 @@ def test_merge_on_missing_store_creates_file(tmp_path):
     assert random_chat.load_task_store(tmp_path)["tasks"]
 
 
+def test_merge_keeps_finished_result_over_stale_snapshot(tmp_path):
+    """旧页面快照（启动时的 0 条/空结果）不能覆盖别的会话已写入的结束结果。"""
+    ran = _cfg("1")
+    ran.update(
+        {
+            "last_start_time": "2026-12-23 01:34:42",
+            "last_sent": 5,
+            "last_outcome": "已停止",
+            "last_duration": "4分10秒",
+        }
+    )
+    random_chat.save_task_store(tmp_path, {"seq": 2, "tasks": {"1": ran}})
+    # 旧会话的内存快照：同一次启动时间，计数仍停在启动时的 0
+    stale = _cfg("1")
+    stale.update(
+        {
+            "last_start_time": "2026-12-23 01:34:42",
+            "last_sent": 0,
+            "last_outcome": "",
+            "last_duration": "",
+        }
+    )
+
+    saved = random_chat.merge_task_store(tmp_path, {"1": stale}, seq=2)
+
+    task = saved["tasks"]["1"]
+    assert task["last_sent"] == 5
+    assert task["last_outcome"] == "已停止"
+    assert task["last_duration"] == "4分10秒"
+
+
+def test_merge_allows_new_run_to_reset_result(tmp_path):
+    """重新启动（启动时间更新）时允许把上一次的结束结果重置为 0/空。"""
+    old = _cfg("1")
+    old.update(
+        {
+            "last_start_time": "2026-12-23 01:00:00",
+            "last_sent": 5,
+            "last_outcome": "已完成",
+            "last_duration": "4分10秒",
+        }
+    )
+    random_chat.save_task_store(tmp_path, {"seq": 2, "tasks": {"1": old}})
+    new = _cfg("1")
+    new.update(
+        {
+            "last_start_time": "2026-12-23 02:00:00",
+            "last_sent": 0,
+            "last_outcome": "",
+            "last_duration": "",
+        }
+    )
+
+    saved = random_chat.merge_task_store(tmp_path, {"1": new}, seq=2)
+
+    task = saved["tasks"]["1"]
+    assert task["last_sent"] == 0
+    assert task["last_outcome"] == ""
+
+
 def test_recent_task_chat_ids_order_limit_and_dedupe(tmp_path):
     """按任务由近及远返回 chat_id，传入 limit 时仅统计最近 limit 个任务并去重。"""
     tasks = {str(i): _cfg(str(i)) for i in range(1, 106)}

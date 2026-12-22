@@ -298,6 +298,49 @@ def save_task_store(
     atomic_write_json(_store_path(workdir), store)
 
 
+def _runtime_int(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+# 运行态字段：只描述「上一次运行」的结果，不属于任务定义
+_RUNTIME_KEYS = ("last_start_time", "last_duration", "last_outcome", "last_sent")
+
+
+def _merge_task_runtime(disk_cfg: dict, mem_cfg: dict) -> dict:
+    """合并同一任务的运行态字段，避免旧页面快照覆盖较新的运行结果。
+
+    每个浏览器会话各持一份内存快照，旧快照里的 last_sent/last_outcome 还
+    停留在任务启动时的值（0 / 空），直接整条覆盖会把别的会话已经写好的
+    「已发送条数 / 已完成 / 已停止」抹回 0。这里按启动时间判断新旧：磁盘更新
+    时保留磁盘结果；同一次运行则取两者中更完整的一份。
+    """
+    disk_start = str(disk_cfg.get("last_start_time") or "")
+    mem_start = str(mem_cfg.get("last_start_time") or "")
+    if mem_start > disk_start:
+        # 内存里是新一次运行（启动时已重置计数与结果），以内存为准
+        return mem_cfg
+    merged = dict(mem_cfg)
+    if disk_start > mem_start:
+        for key in _RUNTIME_KEYS:
+            if key in disk_cfg:
+                merged[key] = disk_cfg[key]
+        return merged
+    # 同一次运行：条数取大值，结束结果与时长优先取非空的一份
+    merged["last_sent"] = max(
+        _runtime_int(disk_cfg.get("last_sent")), _runtime_int(mem_cfg.get("last_sent"))
+    )
+    merged["last_duration"] = str(
+        mem_cfg.get("last_duration") or disk_cfg.get("last_duration") or ""
+    )
+    merged["last_outcome"] = str(
+        mem_cfg.get("last_outcome") or disk_cfg.get("last_outcome") or ""
+    )
+    return merged
+
+
 def merge_task_store(
     workdir,
     tasks: Dict[str, dict],
@@ -324,7 +367,13 @@ def merge_task_store(
         }
         for name in deleted:
             merged.pop(str(name), None)
-        merged.update({str(k): v for k, v in tasks.items()})
+        for name, cfg in tasks.items():
+            key = str(name)
+            existing = merged.get(key)
+            if isinstance(existing, dict) and isinstance(cfg, dict):
+                merged[key] = _merge_task_runtime(existing, cfg)
+            else:
+                merged[key] = cfg
         try:
             next_seq = max(int(disk.get("seq") or 1), int(seq or 1))
         except (TypeError, ValueError):
@@ -429,6 +478,14 @@ class RandomChatEngine:
         self._lock_wait_until: Optional[float] = None
         # 累计已发送条数（跨轮次）
         self._total_sent: int = 0
+        # 本次运行的共享状态：页面重连/换会话后仍能读到真实结果
+        # （发起任务的页面会话可能已被重建，不能只依赖它内存里的配置）
+        self.stop_requested: bool = False
+        self.started_at: float = 0.0
+        self.outcome: str = ""
+        self.duration_text: str = ""
+        # 每条发送成功后的回调：调用方据此增量落盘已发送条数
+        self._on_sent: Optional[Callable[[int], None]] = None
         # 本任务使用的语库：固定为内置语库
         self.pool: List[str] = list(PHRASES)
         # 最近抽到的语料（按抽取顺序），窗口内的条目不再重复抽取
@@ -667,12 +724,18 @@ class RandomChatEngine:
         max_queue_entries: int = 0,
         group_exclusive: bool = False,
         send_delay: int = 0,
+        on_sent: Optional[Callable[[int], None]] = None,
     ) -> bool:
         if self.running:
             log("任务已在运行中")
             return False
         self.progress = {}
         self._stopping = False
+        self.stop_requested = False
+        self.started_at = time.time()
+        self.outcome = ""
+        self.duration_text = ""
+        self._on_sent = on_sent
         self._total_accounts = len(accounts)
         self._total_count = total_count
         self._round = 0
@@ -729,6 +792,7 @@ class RandomChatEngine:
     async def stop(self) -> None:
         """立即返回，不阻塞界面；发送循环可能在网络请求中卡住，由后台任务收尾"""
         self._stopping = True
+        self.stop_requested = True
         if self._stop is not None:
             self._stop.set()
         task = self._task
@@ -796,6 +860,12 @@ class RandomChatEngine:
                     )
                     sent += 1
                     self.progress[account] = sent
+                    if self._on_sent is not None:
+                        # 通知调用方增量落盘：进程/页面意外中断也不会把已发送条数丢成 0
+                        try:
+                            self._on_sent(self.sent_count)
+                        except Exception:
+                            logger.debug("回调已发送条数失败", exc_info=True)
                     undelivered.add(message.id)
                     done = f"{sent}/{total_count}" if total_count else str(sent)
                     chat_title = getattr(getattr(message, "chat", None), "title", None)
@@ -1403,11 +1473,36 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         engine = get_engine(name)
         return engine is not None and engine.running
 
-    def _ended_status(cfg: dict | None) -> str:
-        """未结束态文案：从未启动过=未运行，跑过的按结果展示（已完成/已停止）。"""
+    def _ended_status(name: str) -> str:
+        """未结束态文案：从未启动过=未运行，跑过的按结果展示（已完成/已停止）。
+
+        结束结果优先取引擎上的共享状态：页面重连后当前会话的配置快照可能
+        还停留在「启动时落盘」的值，直接读配置会把停止的任务显示成 0 条/已完成。
+        """
+        cfg = tasks.get(name)
+        engine = get_engine(name)
+        if engine is not None and engine.outcome:
+            return engine.outcome
         if not cfg or not str(cfg.get("last_start_time") or ""):
             return "未运行"
-        return str(cfg.get("last_outcome") or "已完成")
+        # 配置里有启动时间却没有结束结果：说明上次运行被进程中断，按已停止展示
+        return str(cfg.get("last_outcome") or "已停止")
+
+    def _last_duration(name: str) -> str:
+        """上次运行的执行时长：优先取引擎共享状态，其次取落盘配置。"""
+        engine = get_engine(name)
+        if engine is not None and engine.duration_text:
+            return engine.duration_text
+        return str((tasks.get(name) or {}).get("last_duration") or "")
+
+    def _running_start_ts(name: str) -> float | None:
+        """运行中任务的启动时间：页面重连后配置里没有 _start_ts，取引擎记录。"""
+        engine = get_engine(name)
+        if engine is not None and engine.running and engine.started_at:
+            return engine.started_at
+        cfg = tasks.get(name) or {}
+        ts = cfg.get("_start_ts")
+        return float(ts) if ts else None
 
     def _badge_color(running: bool, text: str) -> str:
         """状态徽标配色：排队中=橙，运行中=蓝，已完成=绿，其余=灰。"""
@@ -1418,8 +1513,21 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     def _status_text(name: str) -> str:
         engine = get_engine(name)
         if engine is None or not engine.running:
-            return _ended_status(tasks.get(name))
+            return _ended_status(name)
         return engine.progress_text() or "运行中"
+
+    def _split_status(text: str) -> tuple[str, str]:
+        """把「运行中（等待第2轮 剩538s）」拆成短状态与细节。
+
+        移动端卡片头部只放短状态徽章，细节单独一行浅灰展示，
+        避免长进度文案把标题行挤满。
+        """
+        raw = str(text or "")
+        for head in ("运行中", "排队中"):
+            if raw.startswith(head):
+                rest = raw[len(head) :].strip()
+                return head, rest.strip("()（）").strip()
+        return raw, ""
 
     def _planned_total(cfg: dict) -> int:
         """本次计划发送的总条数（账号数 × 每账号条数 × 轮数）；0 表示不限条数。"""
@@ -1432,10 +1540,14 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         return per_account * max(1, account_count) * rounds
 
     def _sent_text(name: str) -> str:
-        """卡片「已发送/总条数」：运行中取引擎实时计数，结束后取上次落盘计数。"""
+        """卡片「已发送/总条数」：引擎跑过本次进程就用它的实时/最终计数。
+
+        引擎状态是进程内共享的，页面重连后新会话也能读到真实条数；
+        只有进程重启（引擎已丢失）时才回退到落盘的计数。
+        """
         cfg = tasks.get(name) or {}
         engine = get_engine(name)
-        if engine is not None and engine.running:
+        if engine is not None and (engine.running or engine.started_at):
             sent = engine.sent_count
         else:
             try:
@@ -1514,27 +1626,50 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         # 账号被其它任务占用时不报错：由引擎登记等待条目，状态显示「排队中」
 
         def _on_finish(_n: str = name) -> None:
-            # 运行结束/停止：按启动时间计算执行时长并持久化，
-            # 同时记录结束结果（自然跑完=已完成，手动/超时停止=已停止）
+            # 运行结束/停止：结束结果优先写到引擎（进程内共享），
+            # 再回写配置落盘，保证页面重连后的新会话也能看到真实结果
+            engine_done = get_engine(_n)
             cfg_done = tasks.get(_n)
+            if engine_done is not None:
+                engine_done.outcome = (
+                    "已停止" if engine_done.stop_requested else "已完成"
+                )
+                if engine_done.started_at:
+                    engine_done.duration_text = format_duration(
+                        time.time() - engine_done.started_at
+                    )
             if cfg_done is not None and cfg_done.get("last_start_time"):
-                if cfg_done.get("_start_ts"):
+                if engine_done is not None:
+                    cfg_done["last_outcome"] = engine_done.outcome
+                    cfg_done["last_duration"] = engine_done.duration_text
+                    # 落盘本次已成功发送的条数，卡片「已发送」在结束后继续显示
+                    cfg_done["last_sent"] = engine_done.sent_count
+                elif cfg_done.get("_start_ts"):
                     cfg_done["last_duration"] = format_duration(
                         time.time() - cfg_done["_start_ts"]
                     )
-                cfg_done["last_outcome"] = (
-                    "已停止" if cfg_done.pop("_stop_requested", None) else "已完成"
-                )
-                # 落盘本次已成功发送的条数，卡片「已发送」在结束后继续显示
-                engine_done = get_engine(_n)
-                if engine_done is not None:
-                    cfg_done["last_sent"] = engine_done.sent_count
+                cfg_done.pop("_stop_requested", None)
                 _persist()
             cb = _GLOBAL_STATUS_CBS.get(engine_key(_n)) or tasks.get(_n, {}).get(
                 "_set_status"
             )
             if cb is not None:
                 _apply_status(cb, False)
+
+        # 每条发送成功后增量更新内存配置，最多每 15 秒落盘一次：
+        # 进程/页面意外中断时，已发送条数不会退回到启动时的 0
+        progress_persist = {"ts": 0.0}
+
+        def _on_sent(count: int) -> None:
+            cfg_now = tasks.get(name)
+            if cfg_now is None:
+                return
+            cfg_now["last_sent"] = int(count)
+            now = time.monotonic()
+            if now - progress_persist["ts"] < 15:
+                return
+            progress_persist["ts"] = now
+            _persist()
 
         engine = ensure_engine(name)
         start_ts = time.time()
@@ -1555,6 +1690,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             max_queue_entries=task_service.TaskService.queue_cap(workdir),
             group_exclusive=load_random_chat_group_exclusive(workdir),
             send_delay=int(cfg.get("send_delay") or 0),
+            on_sent=_on_sent,
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
@@ -1576,11 +1712,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     async def stop_task(name: str, set_status: Callable[[bool], None]) -> None:
         engine = get_engine(name)
         if engine is not None and engine.running:
-            # 标记停止原因，结束回调据此写入「已停止」而不是「已完成」；
+            # 停止原因随引擎共享（页面重连后由新会话停止也能正确记为「已停止」）；
             # 停止后由状态定时器显示「停止中」，收尾完成经 on_finish 回调置为结束结果
-            cfg = tasks.get(name)
-            if cfg is not None:
-                cfg["_stop_requested"] = True
             await engine.stop()
         else:
             set_status(False)
@@ -1725,11 +1858,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             for name in _ordered_task_names():
                 cfg = tasks[name]
                 running_now = task_running(name)
-                start_ts = cfg.get("_start_ts")
+                start_ts = _running_start_ts(name)
                 duration_text = (
                     format_duration(time.time() - start_ts)
                     if running_now and start_ts
-                    else (str(cfg.get("last_duration") or "") or "—")
+                    else (_last_duration(name) or "—")
                 )
                 rows.append(
                     {
@@ -1774,6 +1907,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             table_ref["table"] = table
             # 移动端卡片上的状态徽章（按任务名），状态回调同时更新表格行与卡片徽章
             card_badges: dict[str, ui.badge] = {}
+            # 卡片头部状态细节（如「等待第2轮 剩538s」），随徽章一起刷新
+            card_details: dict[str, ui.label] = {}
             # 状态列渲染为彩色徽章：排队中=橙、运行中=蓝、已完成=绿、其余=灰
             # （状态文本可能带进度，用 startsWith 匹配）
             table.add_slot(
@@ -1803,13 +1938,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
             def make_set_status(n: str) -> Callable[[bool], None]:
                 def _set(running: bool) -> None:
-                    cfg_now = tasks.get(n) or {}
-                    text = "运行中" if running else _ended_status(cfg_now)
-                    start_ts = cfg_now.get("_start_ts")
+                    text = "运行中" if running else _ended_status(n)
+                    start_ts = _running_start_ts(n)
                     dur = (
                         format_duration(time.time() - start_ts)
                         if running and start_ts
-                        else (str(cfg_now.get("last_duration") or "") or "—")
+                        else (_last_duration(n) or "—")
                     )
                     for r in table.rows:
                         if r["name"] == str(n):
@@ -1823,9 +1957,15 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     badge = card_badges.get(str(n))
                     if badge is not None:
                         try:
-                            badge.props(f"color={_badge_color(running, text)}")
-                            badge.text = text
+                            short, detail = _split_status(text)
+                            badge.props(f"color={_badge_color(running, short)}")
+                            badge.text = short
                             badge.update()
+                            detail_lbl = card_details.get(str(n))
+                            if detail_lbl is not None:
+                                detail_lbl.text = detail
+                                detail_lbl.set_visibility(bool(detail))
+                                detail_lbl.update()
                         except Exception:
                             logger.debug("刷新任务状态徽标 UI 失败", exc_info=True)
 
@@ -1862,7 +2002,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
             # —— 移动端（<=640px）卡片列表：信息竖排、操作按钮直接绑定 Python ——
             mobile_cards = ui.column().classes("w-full gap-2 tgs-mobile-cards")
-            shown_rows = rows if mobile_state["show_all"] else rows[:5]
+            shown_rows = rows[: mobile_state["limit"]]
 
             async def _card_start(nn: str, cb) -> None:
                 await start_task(nn, cb)
@@ -1877,15 +2017,21 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     n = str(row["name"])
                     running = row["status"].startswith("运行中")
                     set_status = make_set_status(n)
+                    short0, detail0 = _split_status(row["status"])
                     with ui.card().classes("w-full mobile-list-card border"):
                         with ui.row().classes(
                             "w-full items-center gap-2 no-wrap justify-between"
                         ):
                             ui.label(f"任务 #{n}").classes("text-base font-semibold")
-                            badge = ui.badge(row["status"]).props(
-                                f"color={_badge_color(running, row['status'])}"
+                            badge = ui.badge(short0).props(
+                                f"color={_badge_color(running, short0)}"
                             )
                             card_badges[n] = badge
+                        # 进度细节单列一行，避免长文案把标题行挤满
+                        detail_lbl = ui.label(detail0).classes("tgs-card-meta")
+                        if not detail0:
+                            detail_lbl.set_visibility(False)
+                        card_details[n] = detail_lbl
                         acc_summary, acc_full = list_field_summary(row["accounts"])
                         # 群组是单个标题（可能含逗号），按单项处理避免误切分；
                         # 过长时单行省略，悬停看全名、点击弹出完整内容
@@ -1903,14 +2049,17 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 None,
                                 f'data-sent="{n}"',
                             ),
-                            ("重复", row["repeat"]),
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
-                            ("等待", row["send_delay"]),
+                            ("重复", row["repeat"]),
                         ]
-                        # 「账号条数」与账号摘要数量重复；空白的执行时间/时长不再占行
+                        # 「立即开始」是默认值、无信息量，不再单独占一格；
+                        # 配置了启动前等待的任务才展示这一项
+                        if row["send_delay"] != "立即开始":
+                            card_fields.append(("等待", row["send_delay"]))
+                        # 运行时指标成对占一行：「已发送 + 执行时长」紧邻展示
                         if str(row["duration"] or "") not in ("", "—"):
-                            card_fields.append(("执行时长", row["duration"]))
+                            card_fields.insert(3, ("执行时长", row["duration"]))
                         if str(row["last_time"] or "") not in ("", "—"):
                             card_fields.append(("执行时间", row["last_time"], True))
                         mobile_card_fields(card_fields)
@@ -1942,19 +2091,22 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 ),
                             ).props("flat dense color=negative")
                 if len(rows) > 5:
-                    if mobile_state["show_all"]:
+                    visible = mobile_state["limit"]
+                    if visible < len(rows):
+                        # 每次点击只多展示 10 条，避免一次性铺开全部任务
+                        next_limit = min(visible + 10, len(rows))
                         ui.button(
-                            "收起",
-                            on_click=lambda: (
-                                mobile_state.update(show_all=False),
+                            f"展开更多（共 {len(rows)} 条）",
+                            on_click=lambda lim=next_limit: (
+                                mobile_state.update(limit=lim),
                                 render_tasks(),
                             ),
                         ).props("flat dense").classes("w-full")
-                    else:
+                    if visible > 5:
                         ui.button(
-                            f"展开更多（共 {len(rows)} 条）",
+                            "收起",
                             on_click=lambda: (
-                                mobile_state.update(show_all=True),
+                                mobile_state.update(limit=5),
                                 render_tasks(),
                             ),
                         ).props("flat dense").classes("w-full")
@@ -2017,10 +2169,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ).on("blur", lambda _e: _flush_memo())
 
     task_list_container = ui.column().classes("w-full gap-2")
-    # 移动端卡片列表的展开状态（render_tasks 每次全量重建）
-    mobile_state = {"show_all": False}
+    # 移动端卡片列表的展示条数（render_tasks 每次全量重建，默认 5 条，每次展开 +10）
+    mobile_state = {"limit": 5}
     # 卡片「已发送」文本缓存：轮询只在数值变化时改写 DOM，避免每 2s 重绘卡片
     sent_texts: Dict[str, str] = {}
+    # 上轮运行状态快照：启动→结束/停止的切换需要整页重绘，刷新终态字段
+    run_state: Dict[str, bool] = {}
 
     # —— 共用日志 ——
     ui.separator()
@@ -2056,6 +2210,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     add_dlg_ref: Dict[str, object] = {"dlg": None}
 
     async def _poll_loop() -> None:
+        nonlocal run_state
         failures = 0
         while True:
             await asyncio.sleep(poll_delay(2.0, failures))
@@ -2076,9 +2231,23 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     continue
                 # 别的会话新建的任务（含正在运行的）不会自动出现在列表里，
                 # 发现增量时重绘一次任务列表
+                rendered = False
                 if _sync_tasks_from_disk():
                     with client:
                         render_tasks()
+                    rendered = True
+                # 任务启动/结束/停止时整页重绘一次：
+                # 「已发送」「执行时长」「已完成/已停止」等终态字段随重绘刷新，
+                # 否则卡片会停留在启动时的旧数值（如停止后仍显示 0/8）
+                run_state_now = {n: task_running(n) for n in tasks}
+                if not rendered and any(
+                    run_state_now[n] != run_state[n]
+                    for n in run_state_now
+                    if n in run_state
+                ):
+                    with client:
+                        render_tasks()
+                run_state = run_state_now
                 # 运行中/排队中的任务需始终置顶：顺序变化（如排队转运行）时整表重绘
                 table = table_ref["table"]
                 if table is not None:
@@ -2101,8 +2270,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 if r.get("status") != new_status:
                                     r["status"] = new_status
                                     changed = True
-                                cfg_now = tasks[n]
-                                start_ts = cfg_now.get("_start_ts")
+                                start_ts = _running_start_ts(n)
                                 if start_ts and task_running(n):
                                     dur = format_duration(time.time() - start_ts)
                                     if r.get("duration") != dur:

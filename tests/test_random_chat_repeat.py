@@ -222,6 +222,42 @@ def test_session_db_locked_probe_detects_writer(tmp_path):
         writer.close()
 
 
+@pytest.mark.asyncio
+async def test_send_progress_callback_reports_running_count(monkeypatch):
+    """每条发送成功都回调累计条数，供界面增量落盘（进程/页面中断也不丢计数）。"""
+    counts: list[int] = []
+
+    class SendClient(FakeClient):
+        async def send_message(self, chat_id, text):
+            self.sent.append(text)
+            if len(self.sent) >= 2:
+                engine._stop.set()
+            return type("Msg", (), {"id": len(self.sent), "chat": None})()
+
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+    engine.pool = ["hi"]
+    engine._on_sent = counts.append
+    monkeypatch.setattr(random_chat.random, "uniform", lambda _a, _b: 0.0)
+
+    await engine._account_loop(SendClient("acc"), "acc", 123, 0, lambda _m: None, 0, 0)
+
+    assert counts == [1, 2]
+    assert engine.sent_count == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_marks_run_as_stopped():
+    """停止请求记录在引擎上：页面重连后新会话再停止也能判为「已停止」。"""
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+    assert engine.stop_requested is False
+
+    await engine.stop()
+
+    assert engine.stop_requested is True
+
+
 def test_format_wait():
     assert random_chat.format_wait(0) == "0秒"
     assert random_chat.format_wait(30) == "30秒"
