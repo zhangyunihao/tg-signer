@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import time
@@ -35,6 +36,38 @@ from tg_signer.webui.data import (
 from tg_signer.webui.health import reload_page
 
 logger = logging.getLogger(__name__)
+
+
+def _sync_me_phone(me) -> None:
+    """用在线会话返回的真实手机号修正 me.json。
+
+    pyrogram 把 User 转成 JSON 文本时会把 phone_number 掩码成 *********，
+    历史 me.json 里存的可能是掩码值，这里只补 phone_number 字段，不动其他内容。
+    """
+    phone = str(getattr(me, "phone_number", "") or "").strip()
+    user_id = getattr(me, "id", None)
+    if not phone or not user_id:
+        return
+    me_file = get_workdir(state.workdir) / "users" / str(user_id) / "me.json"
+    data: dict = {}
+    if me_file.is_file():
+        try:
+            loaded = json.loads(me_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 旧格式/半截文件按空字典处理
+            loaded = None
+        if isinstance(loaded, dict):
+            data = loaded
+    if str(data.get("phone_number") or "").strip() == phone:
+        return
+    data["phone_number"] = phone
+    data.setdefault("id", user_id)
+    try:
+        me_file.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(me_file, data)
+    except OSError:
+        logger.debug("写入 me.json 手机号失败", exc_info=True)
+        return
+    invalidate_user_infos(state.workdir)
 
 
 class AccountLoginSession:
@@ -488,6 +521,11 @@ def user_info_block() -> Callable[[], None]:
         client = get_client(name, reuse=False)
         try:
             await client.start()
+            # 顺手把 me.json 里被掩码的手机号换成真实号码（同样是一次连接，不额外开销）
+            try:
+                _sync_me_phone(await client.get_me())
+            except Exception:  # noqa: BLE001 - 修手机号失败不影响状态查询
+                logger.debug("刷新账户手机号失败: %s", name, exc_info=True)
             await client.send_message("spambot", "/start")
             await asyncio.sleep(6)
             async for m in client.get_chat_history("spambot", limit=3):
@@ -505,11 +543,11 @@ def user_info_block() -> Callable[[], None]:
             ui.notify("状态查询进行中，请稍候", type="warning")
             return
         names = apply_account_order(
-            sorted(p.stem for p in Path(state.workdir).glob("*.session")),
+            sorted(p.stem for p in Path(".").glob("*.session")),
             state.workdir,
         )
         if not names:
-            ui.notify("未发现账户（工作目录无 *.session）", type="warning")
+            ui.notify("未发现账户（当前目录无 *.session）", type="warning")
             return
         _spamb_checking[0] = True
         with (
@@ -646,7 +684,7 @@ def user_info_block() -> Callable[[], None]:
         full_labels.clear()
         full_shown.clear()
         _reload_channels_full()
-        names = sorted(p.stem for p in Path(state.workdir).glob("*.session"))
+        names = sorted(p.stem for p in Path(".").glob("*.session"))
         env_account = os.environ.get("TG_ACCOUNT")
         if env_account and env_account not in names:
             names.append(env_account)
@@ -661,6 +699,9 @@ def user_info_block() -> Callable[[], None]:
             for n in names:
                 info = identities.get(n) or {}
                 phone = str(info.get("phone") or "").strip()
+                if phone and set(phone) == {"*"}:
+                    # 旧 me.json 里 pyrogram 写入的掩码值，视为未记录手机号
+                    phone = ""
                 username = str(info.get("username") or "").strip()
                 display = str(info.get("name") or "").strip()
                 lines.append(
@@ -719,7 +760,7 @@ def user_info_block() -> Callable[[], None]:
                         ).props("outline")
                 if not names:
                     ui.label(
-                        f"会话目录中未找到 *.session（工作目录：{state.workdir}）"
+                        f"会话目录中未找到 *.session（当前目录：{Path('.').resolve()}）"
                     ).classes("text-sm text-gray-500")
                 else:
                     # 同一 Telegram 账号可能有多份 session，聚合用于重复标注

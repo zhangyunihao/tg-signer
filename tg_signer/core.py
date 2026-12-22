@@ -857,8 +857,25 @@ class BaseUserWorker(Generic[ConfigT]):
 
     def set_me(self, user: User):
         self.user = user
+        # pyrogram 的 __str__ 会把 phone_number 掩码成 *********，先解析成 dict
+        # 再写回真实号码，否则账户页「复制账号」拿到的手机号是掩码
+        try:
+            data = json.loads(str(user))
+        except (TypeError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        phone = getattr(user, "phone_number", None)
+        if phone:
+            data["phone_number"] = phone
+        data.setdefault("id", user.id)
         # 原子写：WebUI 轮询会并发读取 me.json，半截内容会解析失败
-        atomic_write_text(self.get_user_dir(user).joinpath("me.json"), str(user))
+        atomic_write_json(
+            self.get_user_dir(user).joinpath("me.json"),
+            data,
+            indent=4,
+            default=Object.default,
+        )
 
     async def login(
         self,

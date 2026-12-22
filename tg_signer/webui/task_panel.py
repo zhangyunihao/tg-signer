@@ -978,9 +978,9 @@ class TaskRunnerBlock:
     def _get_account_names(
         self,
     ) -> list[str]:  # tgs-io-allow: 用户打开详情/复制任务时一次性读取
-        """账号来自工作目录下的 session 文件，另附加 TG_ACCOUNT 环境变量；
-        排除停用账户，按账户管理中拖动的顺序排列。"""
-        names = sorted(p.stem for p in Path(state.workdir).glob("*.session"))
+        """账号来自启动目录下的 session 文件（与任务子进程 session_dir='.' 一致），
+        另附加 TG_ACCOUNT 环境变量；排除停用账户，按账户管理中拖动的顺序排列。"""
+        names = sorted(p.stem for p in Path(".").glob("*.session"))
         env_account = os.environ.get("TG_ACCOUNT")
         if env_account and env_account not in names:
             names.append(env_account)
