@@ -1301,6 +1301,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     chat_title_map: Dict[str, str] = {}
     # 当前渲染的任务表格引用，供轮询循环更新进度状态列
     table_ref: Dict[str, object] = {"table": None}
+    # 移动端卡片状态徽章 / 细节引用：轮询循环据此刷新运行中进度，
+    # 避免启动后卡片只显示「运行中」、进度细节滞后到下次整页重绘
+    card_badges: Dict[str, object] = {}
+    card_details: Dict[str, object] = {}
     # 本会话显式删除的任务名：持久化时从磁盘配置里移除，
     # 否则合并写入会把它们保留下来
     deleted_names: set[str] = set()
@@ -1781,6 +1785,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         table_ref["table"] = None
         # 卡片按当前计数重新渲染，清空缓存的「已发送」文本避免轮询跳过改写
         sent_texts.clear()
+        # 卡片状态引用也要清空：旧卡片已销毁，避免轮询写到已失效的组件
+        card_badges.clear()
+        card_details.clear()
         with task_list_container:
             if not tasks:
                 ui.label("暂无任务，点击「添加任务」创建。").classes(
@@ -1909,24 +1916,20 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 .props("flat dense")
             )
             table_ref["table"] = table
-            # 移动端卡片上的状态徽章（按任务名），状态回调同时更新表格行与卡片徽章
-            card_badges: dict[str, ui.badge] = {}
-            # 卡片头部状态细节（如「等待第2轮 剩538s」），随徽章一起刷新
-            card_details: dict[str, ui.label] = {}
             # 状态列渲染为彩色徽章：排队中=橙、运行中=蓝、已完成=绿、其余=灰
             # （状态文本可能带进度，用 startsWith 匹配）
             table.add_slot(
                 "body-cell-status",
                 '<q-td :props="props">'
-                '<div class="column items-start" style="gap: 2px;">'
+                '<div class="row items-center no-wrap" style="gap: 6px;">'
                 "<q-badge :color=\"props.row.status_short.startsWith('排队中') "
                 "? 'warning' : "
                 "(props.row.status_short.startsWith('运行中') ? 'info' : "
                 "(props.row.status_short.startsWith('已完成') ? 'positive' "
                 ": 'grey-6'))\">"
                 "{{ props.row.status_short }}</q-badge>"
-                '<div v-if="props.row.status_detail" class="text-xs text-grey-6">'
-                "{{ props.row.status_detail }}</div></div></q-td>",
+                '<span v-if="props.row.status_detail" class="text-xs text-grey-6">'
+                "{{ props.row.status_detail }}</span></div></q-td>",
             )
             # 操作列：结束态显示「启动」，运行中/排队中显示「停止」，另附「复制」「删除」
             table.add_slot(
@@ -1947,7 +1950,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
             def make_set_status(n: str) -> Callable[[bool], None]:
                 def _set(running: bool) -> None:
-                    text = "运行中" if running else _ended_status(n)
+                    text = _status_text(n) if running else _ended_status(n)
                     short, detail = _split_status(text)
                     start_ts = _running_start_ts(n)
                     dur = (
@@ -2034,15 +2037,17 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             "w-full items-center gap-2 no-wrap justify-between"
                         ):
                             ui.label(f"任务 #{n}").classes("text-base font-semibold")
-                            badge = ui.badge(short0).props(
-                                f"color={_badge_color(running, short0)}"
-                            )
-                            card_badges[n] = badge
-                        # 进度细节单列一行，避免长文案把标题行挤满
-                        detail_lbl = ui.label(detail0).classes("tgs-card-meta")
-                        if not detail0:
-                            detail_lbl.set_visibility(False)
-                        card_details[n] = detail_lbl
+                            with ui.row().classes("items-center gap-1 no-wrap min-w-0"):
+                                badge = ui.badge(short0).props(
+                                    f"color={_badge_color(running, short0)}"
+                                )
+                                card_badges[n] = badge
+                                # 进度细节紧跟状态徽章：属于状态的一部分，
+                                # 单独成行会看成与「运行中」无关的信息
+                                detail_lbl = ui.label(detail0).classes("tgs-card-meta")
+                                if not detail0:
+                                    detail_lbl.set_visibility(False)
+                                card_details[n] = detail_lbl
                         acc_summary, acc_full = list_field_summary(row["accounts"])
                         # 群组是单个标题（可能含逗号），按单项处理避免误切分；
                         # 过长时单行省略，悬停看全名、点击弹出完整内容
@@ -2294,6 +2299,35 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             table.update()
                     except Exception:
                         logger.debug("轮询刷新任务表格 UI 失败", exc_info=True)
+                # 移动端卡片状态徽章/细节随进度实时刷新：启动后立即反映
+                # 倒计时、轮次与已发条数，不必等到下次整页重绘
+                try:
+                    with client:
+                        for n in list(tasks):
+                            new_status = _status_text(n)
+                            short, detail = _split_status(new_status)
+                            badge = card_badges.get(str(n))
+                            if badge is not None:
+                                try:
+                                    if getattr(badge, "text", None) != short:
+                                        badge.props(
+                                            f"color={_badge_color(task_running(n), short)}"
+                                        )
+                                        badge.text = short
+                                        badge.update()
+                                except Exception:
+                                    pass
+                            detail_lbl = card_details.get(str(n))
+                            if detail_lbl is not None:
+                                try:
+                                    if getattr(detail_lbl, "text", None) != detail:
+                                        detail_lbl.text = detail
+                                        detail_lbl.set_visibility(bool(detail))
+                                        detail_lbl.update()
+                                except Exception:
+                                    pass
+                except Exception:
+                    logger.debug("刷新卡片状态徽标失败", exc_info=True)
                 # 卡片「已发送」实时刷新：按 data-sent 属性直接改写文本，
                 # 不重建卡片，避免每 2s 重绘打断滚动与点击
                 try:
