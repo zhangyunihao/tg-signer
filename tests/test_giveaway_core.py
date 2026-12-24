@@ -4684,7 +4684,11 @@ WIN_SAMPLE = (
 
 def test_win_regex_matches_real_bot_samples():
     """真实 bot 中奖私信样本均命中识别正则；参与类消息不误报。"""
-    from tg_signer.giveaway_parsing import WIN_MESSAGE_RE, WIN_PERSONAL_RE
+    from tg_signer.giveaway_parsing import (
+        WIN_MESSAGE_RE,
+        WIN_PERSONAL_RE,
+        extract_win_prize,
+    )
 
     # @LotteryBestBot：标题行 + 正文恭喜 + 防伪编号
     assert WIN_MESSAGE_RE.search(WIN_SAMPLE)
@@ -4751,12 +4755,19 @@ def test_win_regex_matches_real_bot_samples():
     )
     assert WIN_MESSAGE_RE.search(lycj)
     assert WIN_PERSONAL_RE.search(lycj)
+    # 「你在「抽奖名」抽中了 一等奖：X」：用「抽中了」而非中奖/赢得，奖品行只写等级
+    tangtang = "🎉 你在「浦东金桥糖糖 18元奶茶红包」抽中了 一等奖：18元奶茶红包"
+    assert WIN_MESSAGE_RE.search(tangtang)
+    assert WIN_PERSONAL_RE.search(tangtang)
+    assert extract_win_prize(tangtang) == "一等奖：18元奶茶红包"
     # 参与清单/规则说明类消息不误报
     assert not WIN_MESSAGE_RE.search("恭喜您获得参与资格")
     assert not WIN_MESSAGE_RE.search("🎫 加入-某频道 ❌\n└  🔑 发送口令﹝出击宝宝﹞")
     assert not WIN_MESSAGE_RE.search("📜 抽奖说明：中奖者联系老师兑奖")
     # 规则里的假设句式「如果你中奖了」不误判
     assert not WIN_MESSAGE_RE.search("📜 抽奖说明：如果你中奖了，请三日内私信老师")
+    # 开奖公告里列举他人「某某 抽中了」不误判（缺少「你/您」）
+    assert not WIN_MESSAGE_RE.search("🎉 开奖通知：1. 富贵花开 抽中了 一等奖")
 
 
 def test_check_win_message_skips_draw_announcement(tmp_path):
@@ -4940,6 +4951,8 @@ def test_check_win_message_ignores_virtual_prize_on_next_line(tmp_path):
     assert client.forwarded == []
     assert events == []
 
+
+def test_check_win_message_keeps_prize_after_long_rules(tmp_path):
     """中奖私信前半段是长段抽奖说明：事件正文不能被截断丢掉奖品行。
 
     奖品行常写在「抽奖说明」之后（真实样本 @db197460 中奖品在第 347 字），
@@ -4970,6 +4983,40 @@ def test_check_win_message_ignores_virtual_prize_on_next_line(tmp_path):
     )
     (ev,) = [e for e in events if e.get("type") == "win"]
     assert "获得奖品：夜减500优惠券" in ev["text"]
+
+
+def test_check_win_message_skips_win_filter_texts(tmp_path):
+    """中奖扫描命中「中奖消息过滤文本」时不转发、不推送、不入消息中心。"""
+    import asyncio
+
+    engine, _state = _engine(tmp_path)
+    engine.win_filter_texts = ("加群领红包",)
+    client = FakeClient(bot_users={"LotteryBestBot"})
+    events: list = []
+    engine.on_event = events.append
+    text = (
+        "💐💐💐 中奖提醒 💐💐💐\n\n"
+        "🎊 恭喜您中奖了！\n\n"
+        "💰️ 获得奖品：夜减500优惠券\n"
+        "📢 加群领红包：@some_group"
+    )
+    asyncio.run(
+        engine._check_win_message(
+            "acc", client, "LotteryBestBot", _msg(text=text, id=41)
+        )
+    )
+    assert client.forwarded == []
+    assert events == []
+
+    # 未命中过滤文本的中奖消息仍正常提醒
+    text2 = text.replace("加群领红包", "联系客服")
+    asyncio.run(
+        engine._check_win_message(
+            "acc", client, "LotteryBestBot", _msg(text=text2, id=42)
+        )
+    )
+    assert len(client.forwarded) == 1
+    assert len([e for e in events if e.get("type") == "win"]) == 1
 
 
 def test_win_alert_text_keeps_prize_when_over_limit():
@@ -5532,27 +5579,26 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
     assert captured["two_way_skip_keywords"] == ["私聊"]
 
 
-def test_post_filter_texts_setting_roundtrip(tmp_path):
-    """抽奖消息过滤文本（全局设置）：未配置用默认文案，按行读写、清空即不过滤。"""
-    from tg_signer.giveaway_core import DEFAULT_FILTER_TEXTS
+def test_win_filter_texts_setting_roundtrip(tmp_path):
+    """中奖消息过滤文本（全局设置）：默认空，按行读写、清空即不过滤。"""
     from tg_signer.webui.giveaway import (
-        load_post_filter_texts,
-        save_post_filter_texts,
+        load_win_filter_texts,
+        save_win_filter_texts,
     )
 
-    assert load_post_filter_texts(tmp_path) == list(DEFAULT_FILTER_TEXTS)
+    assert load_win_filter_texts(tmp_path) == []
     # 整行保留标点：含中文逗号的整段文案不会被拆成多个关键字
-    save_post_filter_texts(
+    save_win_filter_texts(
         tmp_path,
-        "新春将至，猫鼠王国迎来一年一度的福运庆典。\n活动一\n活动一",
+        "恭喜您中奖了，加群领红包。\n活动一\n活动一",
     )
-    assert load_post_filter_texts(tmp_path) == [
-        "新春将至，猫鼠王国迎来一年一度的福运庆典。",
+    assert load_win_filter_texts(tmp_path) == [
+        "恭喜您中奖了，加群领红包。",
         "活动一",
     ]
-    # 显式清空 = 不再过滤，不回退默认文案
-    save_post_filter_texts(tmp_path, "")
-    assert load_post_filter_texts(tmp_path) == []
+    # 显式清空 = 不再过滤
+    save_win_filter_texts(tmp_path, "")
+    assert load_win_filter_texts(tmp_path) == []
 
 
 def test_two_way_skip_keywords_setting_roundtrip(tmp_path):
@@ -5569,52 +5615,42 @@ def test_two_way_skip_keywords_setting_roundtrip(tmp_path):
     assert load_two_way_skip_keywords(tmp_path) == []
 
 
-def test_post_filter_texts_skip_post(tmp_path):
-    """消息正文命中过滤文本：扫描时整条跳过，不参与该抽奖。"""
+def test_win_filter_texts_not_used_for_post_scan(tmp_path):
+    """中奖过滤文本只作用于中奖扫描：抽奖帖命中时仍正常参与。"""
     import asyncio
 
     engine, _state = _engine(tmp_path)
-    engine.post_filter_texts = ("新春将至，猫鼠王国迎来一年一度的福运庆典。",)
-    logs: list = []
-    engine.log = logs.append
+    engine.win_filter_texts = ("新春将至，猫鼠王国迎来一年一度的福运庆典。",)
     client = FakeClient(bot_users={"LotteryBot"})
 
-    filtered = _msg(
+    post = _msg(
         text=(
-            "新春将至，猫鼠王国迎来一年一度的福运庆典。"
+            "抽奖啦 奖品：红包 新春将至，猫鼠王国迎来一年一度的福运庆典。"
             " https://t.me/LotteryBot?start=holiday"
         )
     )
-    assert asyncio.run(engine._process_message("acc", client, filtered)) is None
-    assert client.started == []
-    assert any("命中过滤文本" in line for line in logs)
-
-    # 未命中的帖子正常参与
-    ok = _msg(text="抽奖啦 奖品：红包 https://t.me/LotteryBot?start=ok1")
-    assert asyncio.run(engine._process_message("acc", client, ok)) == "joined"
-    assert client.started == [("LotteryBot", "ok1")]
+    assert asyncio.run(engine._process_message("acc", client, post)) == "joined"
+    assert client.started == [("LotteryBot", "holiday")]
 
 
-def test_post_filter_texts_from_start(tmp_path):
-    """启动参数 post_filter_texts 落到引擎配置；未传时使用默认过滤文案。"""
+def test_win_filter_texts_from_start(tmp_path):
+    """启动参数 win_filter_texts 落到引擎配置；未传/传空表示不过滤。"""
     import asyncio
 
-    from tg_signer.giveaway_core import DEFAULT_FILTER_TEXTS
-
     engine, state = _engine(tmp_path)
-    assert engine.post_filter_texts == DEFAULT_FILTER_TEXTS
+    assert engine.win_filter_texts == ()
     asyncio.run(
         engine.start(
             accounts=[],
             chats=[],
             session_dir=tmp_path,
             log=lambda msg: None,
-            post_filter_texts=["活动一"],
+            win_filter_texts=["活动一"],
             state=state,
         )
     )
-    assert engine.post_filter_texts == ("活动一",)
-    # 传空列表表示不过滤，不回退默认文案
+    assert engine.win_filter_texts == ("活动一",)
+    # 传空列表表示不过滤
     engine2, state2 = _engine(tmp_path)
     asyncio.run(
         engine2.start(
@@ -5622,22 +5658,22 @@ def test_post_filter_texts_from_start(tmp_path):
             chats=[],
             session_dir=tmp_path,
             log=lambda msg: None,
-            post_filter_texts=[],
+            win_filter_texts=[],
             state=state2,
         )
     )
-    assert engine2.post_filter_texts == ()
+    assert engine2.win_filter_texts == ()
 
 
-def test_giveaway_runner_passes_filter_texts(tmp_path, monkeypatch):
-    """任务子进程把全局设置的过滤文本透传给引擎。"""
+def test_giveaway_runner_passes_win_filter_texts(tmp_path, monkeypatch):
+    """任务子进程把全局设置的中奖过滤文本透传给引擎。"""
     import asyncio
 
     from tg_signer import giveaway_runner
     from tg_signer.giveaway_core import GiveawayEngine
-    from tg_signer.webui.giveaway import save_post_filter_texts
+    from tg_signer.webui.giveaway import save_win_filter_texts
 
-    save_post_filter_texts(tmp_path, "活动一")
+    save_win_filter_texts(tmp_path, "活动一")
 
     captured: dict = {}
 
@@ -5652,7 +5688,7 @@ def test_giveaway_runner_passes_filter_texts(tmp_path, monkeypatch):
         )
     )
     assert code == 1
-    assert captured["post_filter_texts"] == ["活动一"]
+    assert captured["win_filter_texts"] == ["活动一"]
 
 
 def test_giveaway_runner_uses_live_expired_stop_streak(tmp_path, monkeypatch):

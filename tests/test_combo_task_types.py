@@ -1183,38 +1183,61 @@ def test_combo_start_forwards_concurrency_and_qps_overrides(tmp_path, monkeypatc
     assert calls[-1]["account_qps"] is None
 
 
-def test_combo_max_qps_capped_by_selected_accounts(tmp_path, monkeypatch):
-    """选了账号时最大 QPS 不超过 账号数×4；账号多或配置 0=不限时沿用原值。"""
+def test_combo_prefills_max_qps_by_selected_accounts(tmp_path, monkeypatch):
+    """选账号后按 账号数×4 预填最大 QPS，超过全局值时填全局值；提交按输入框。"""
     from tg_signer.webui import combo as combo_mod
     from tg_signer.webui.giveaway import save_giveaway_global_qps
-
-    save_giveaway_global_qps(tmp_path, 8)
-    assert combo_mod._effective_global_qps(None, 1, tmp_path) == 4
-    assert combo_mod._effective_global_qps(None, 2, tmp_path) is None
-    assert combo_mod._effective_global_qps(20, 2, tmp_path) == 8
-    assert combo_mod._effective_global_qps(3, 2, tmp_path) == 3
-    assert combo_mod._effective_global_qps(20, 0, tmp_path) == 20
-    save_giveaway_global_qps(tmp_path, 0)
-    assert combo_mod._effective_global_qps(None, 1, tmp_path) is None
-
-    # 启动时按所选账号数收紧后再透传给 _launch（覆盖值 12.5 → 1 个账号 4）
-    view = combo_mod.ComboTaskBlock.headless(tmp_path)
-    monkeypatch.setattr(combo_mod.ui, "notify", lambda m, **k: None)
 
     class _Val:
         def __init__(self, value):
             self.value = value
 
+        def set_value(self, value):
+            self.value = value
+
+    save_giveaway_global_qps(tmp_path, 8)
+    view = combo_mod.ComboTaskBlock.headless(tmp_path)
+    monkeypatch.setattr(combo_mod.ui, "notify", lambda m, **k: None)
+
+    view.new_task_qps = _Val(None)
+    view.new_task_accounts = _Val(["alice", "bob"])
+    view._prefill_qps_from_accounts()
+    assert view.new_task_qps.value == 8.0
+
+    # 账号数×4 超过全局值：预填全局值
+    view.new_task_accounts = _Val(["a", "b", "c", "d", "e"])
+    view._prefill_qps_from_accounts()
+    assert view.new_task_qps.value == 8.0
+
+    # 账号少时按 账号数×4 预填（1 个账号 → 4）
+    view.new_task_accounts = _Val(["alice"])
+    view._prefill_qps_from_accounts()
+    assert view.new_task_qps.value == 4.0
+
+    # 全局 0=不限：不封顶
+    save_giveaway_global_qps(tmp_path, 0)
+    view.new_task_accounts = _Val(["a", "b", "c", "d", "e"])
+    view._prefill_qps_from_accounts()
+    assert view.new_task_qps.value == 20.0
+
+    # 账号清空：输入框回到「留空沿用全局」
+    view.new_task_accounts = _Val([])
+    view._prefill_qps_from_accounts()
+    assert view.new_task_qps.value is None
+
+    # 用户改写预填值后按改写值启动（不再被账号数覆盖）
+    save_giveaway_global_qps(tmp_path, 8)
     calls: list[dict] = []
     view.new_task_dialog = type("D", (), {"close": lambda s: None})()
     view.new_task_template = _Val("tpl")
     view._new_task_checks = {}
     view.new_task_start_time = _Val("")
-    view.new_task_accounts = _Val(["alice"])
+    view.new_task_accounts = _Val(["alice", "bob"])
+    view._prefill_qps_from_accounts()
+    view.new_task_qps.set_value(6)
     view.new_task_retry_interval = _Val(30)
     view.new_task_retry_times = _Val(3)
     view.new_task_max_accounts = _Val(None)
-    view.new_task_qps = _Val(12.5)
     view.new_task_account_qps = _Val(None)
     view._render_history = lambda: None
     view.runner = type(
@@ -1224,7 +1247,7 @@ def test_combo_max_qps_capped_by_selected_accounts(tmp_path, monkeypatch):
     )()
 
     assert view._start_new_task_now() is True
-    assert calls[-1]["global_qps"] == 4
+    assert calls[-1]["global_qps"] == 6.0
 
 
 def test_combo_start_reenables_on_validation_failure(tmp_path, monkeypatch):

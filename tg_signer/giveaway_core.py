@@ -216,10 +216,6 @@ SCAN_HARD_CAP = 1000
 # （关键词未命中时不会触发「连续已开奖」止损，靠该上限兜底）
 DEFAULT_SCAN_CAP = 500
 
-# 抽奖消息过滤文本默认值（全局设置可增删）：扫描到的消息正文包含任一
-# 文本即整条跳过——用于过滤节日推广等刷屏文案，按整段文本匹配（含标点）
-DEFAULT_FILTER_TEXTS = ("新春将至，猫鼠王国迎来一年一度的福运庆典。",)
-
 # 单频道扫描结果标记（组合任务解析后展示频道级数字进度，并用于失败重试
 # 只重跑失败的频道）。格式：[频道完成] [3/5] 频道名称
 CHAT_DONE_TAG = "[频道完成]"
@@ -985,8 +981,8 @@ class GiveawayEngine:
         self.win_extra_bots: Tuple[str, ...] = ()
         # 抽奖贴跳过关键字：扫描时帖子文本命中任一关键字即不参与（全局设置）
         self.post_skip_keywords: Tuple[str, ...] = ()
-        # 抽奖消息过滤文本：消息正文包含任一文本即整条跳过（全局设置）
-        self.post_filter_texts: Tuple[str, ...] = DEFAULT_FILTER_TEXTS
+        # 中奖消息过滤文本：中奖私信正文包含任一文本即跳过（不转发/不推送）
+        self.win_filter_texts: Tuple[str, ...] = ()
         # 已处理的中奖消息：{account|bot|msg_id}，进程内去重（跨重启靠状态文件）
         self._win_handled: set = set()
         # 中奖消息转发失败待重试的目标：[{account, bot, chat_id, mid, targets,
@@ -1099,7 +1095,7 @@ class GiveawayEngine:
         win_sweep_limit: Optional[int] = None,
         win_extra_bots: Optional[Iterable[str]] = None,
         post_skip_keywords: Optional[Iterable[str]] = None,
-        post_filter_texts: Optional[Iterable[str]] = None,
+        win_filter_texts: Optional[Iterable[str]] = None,
         two_way_skip_keywords: Optional[Iterable[str]] = None,
         two_way_accounts: Optional[Iterable[str]] = None,
         chat_usernames: Optional[Dict[str, str]] = None,
@@ -1162,16 +1158,10 @@ class GiveawayEngine:
         self.post_skip_keywords = tuple(
             str(k).strip() for k in (post_skip_keywords or ()) if str(k).strip()
         )
-        # 抽奖消息过滤文本：消息正文包含任一文本即整条跳过（含置顶）；
-        # 未传时沿用默认过滤文案，传空列表表示不过滤
-        self.post_filter_texts = tuple(
-            str(t).strip()
-            for t in (
-                post_filter_texts
-                if post_filter_texts is not None
-                else DEFAULT_FILTER_TEXTS
-            )
-            if str(t).strip()
+        # 中奖消息过滤文本：中奖私信正文包含任一文本即跳过（不转发/不推送）；
+        # 未传或传空列表表示不过滤
+        self.win_filter_texts = tuple(
+            str(t).strip() for t in (win_filter_texts or ()) if str(t).strip()
         )
         self._win_handled.clear()
         self._win_fwd_retries.clear()
@@ -2366,6 +2356,11 @@ class GiveawayEngine:
         text = _message_text(message)
         if not _is_win_text(text):
             return
+        # 中奖消息过滤文本（全局设置）：中奖私信正文命中任一条即跳过——
+        # 不转发、不推送、不入消息中心（用于屏蔽不关心的中奖文案）
+        if any(ft in text for ft in self.win_filter_texts):
+            self.log(f"[{account}] 中奖消息命中过滤文本，跳过（@{bot_username}）")
+            return
         mid = getattr(message, "id", None)
         if not self._mark_win_handled(account, bot_username, mid, text):
             return
@@ -3049,10 +3044,6 @@ class GiveawayEngine:
         text = _message_text(message) or ""
         if any(kw in text for kw in self.post_skip_keywords):
             self.log(f"[{account}] {tag} 命中跳过关键字，跳过")
-            return None
-        # 抽奖消息过滤文本（全局设置）：正文包含即整条跳过（置顶路径同样生效）
-        if any(ft in text for ft in self.post_filter_texts):
-            self.log(f"[{account}] {tag} 命中过滤文本，跳过")
             return None
         # 双向账号跳过关键字（全局设置）：仅对标记为「双向」的账号生效
         if account in self.two_way_accounts and any(

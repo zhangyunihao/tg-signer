@@ -66,11 +66,11 @@ from tg_signer.webui.giveaway import (
     load_giveaway_scan_cap,
     load_giveaway_timeout_min,
     load_max_queue_entries,
-    load_post_filter_texts,
     load_post_skip_keywords,
     load_reject_account_overlap,
     load_two_way_skip_keywords,
     load_win_extra_bots,
+    load_win_filter_texts,
     load_win_forward_targets,
     load_win_sweep_limit,
     save_giveaway_account_qps,
@@ -81,11 +81,11 @@ from tg_signer.webui.giveaway import (
     save_giveaway_scan_cap,
     save_giveaway_timeout_min,
     save_max_queue_entries,
-    save_post_filter_texts,
     save_post_skip_keywords,
     save_reject_account_overlap,
     save_two_way_skip_keywords,
     save_win_extra_bots,
+    save_win_filter_texts,
     save_win_forward_targets,
     save_win_sweep_limit,
 )
@@ -546,7 +546,7 @@ def _build_dashboard(container) -> None:
                 load_giveaway_expired_stop_streak, state.workdir
             )
             skip_keywords = await run.io_bound(load_post_skip_keywords, state.workdir)
-            filter_texts = await run.io_bound(load_post_filter_texts, state.workdir)
+            win_filter_texts = await run.io_bound(load_win_filter_texts, state.workdir)
             two_way_keywords = await run.io_bound(
                 load_two_way_skip_keywords, state.workdir
             )
@@ -761,15 +761,16 @@ def _build_dashboard(container) -> None:
                         value="，".join(skip_keywords),
                         placeholder="如：嫩妹币，仅限新用户",
                     ).classes("w-full")
-                    # 抽奖消息过滤文本（全局）：整段文本匹配，按行分隔
-                    ui.label("抽奖消息过滤文本").classes("text-lg font-semibold mt-2")
+                    # 中奖消息过滤文本（全局）：中奖私信整段文本匹配，按行分隔
+                    ui.label("中奖消息过滤文本").classes("text-lg font-semibold mt-2")
                     ui.label(
-                        "消息正文包含任一文本即整条跳过（按行分隔，保留逗号等标点）。"
+                        "中奖扫描时，私信正文包含任一文本即跳过："
+                        "不转发、不推送、不入消息中心（按行分隔，保留逗号等标点）。"
                     ).classes("text-xs text-gray-500")
-                    filter_texts_input = (
+                    win_filter_texts_input = (
                         ui.textarea(
-                            label="过滤文本（每行一条）",
-                            value="\n".join(filter_texts),
+                            label="中奖过滤文本（每行一条）",
+                            value="\n".join(win_filter_texts),
                         )
                         .classes("w-full")
                         .props("autogrow")
@@ -813,9 +814,9 @@ def _build_dashboard(container) -> None:
                             "等待空位；0=不限。\n"
                             "跳过关键字：扫描到的帖子包含任一字符串时直接跳过、不参与"
                             "（逗号分隔，留空不过滤）。\n"
-                            "过滤文本：按整段文本匹配（每行一条，保留逗号等标点），"
-                            "扫描到的消息正文包含任一条即整条跳过、不参与；"
-                            "留空表示不过滤。\n"
+                            "中奖过滤文本：按整段文本匹配（每行一条，保留逗号等标点），"
+                            "中奖扫描时私信正文包含任一条即跳过——不转发、不推送、"
+                            "不入消息中心；留空表示不过滤。\n"
                             "双向账号跳过关键字：仅对账户列表中标记「双向」的账号"
                             "生效，帖文包含任一关键字即跳过、不参与（逗号分隔，"
                             "留空不过滤）。"
@@ -894,9 +895,9 @@ def _build_dashboard(container) -> None:
                             skip_kw_input.value,
                         )
                         await run.io_bound(
-                            save_post_filter_texts,
+                            save_win_filter_texts,
                             state.workdir,
-                            filter_texts_input.value,
+                            win_filter_texts_input.value,
                         )
                         await run.io_bound(
                             save_two_way_skip_keywords,

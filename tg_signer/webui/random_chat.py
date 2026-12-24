@@ -1267,10 +1267,12 @@ def format_wait(seconds: int) -> str:
 
 
 def format_hms(seconds: int) -> str:
-    """把秒数转换成「时/分/秒」三段（如 1时0分30秒），用于启动前等待"""
+    """把秒数转换成「时/分/秒」，用于启动前等待；整分钟时不显示秒"""
     seconds = max(0, int(seconds))
     hours, remain = divmod(seconds, 3600)
     minutes, secs = divmod(remain, 60)
+    if not secs:
+        return f"{hours}时{minutes}分"
     return f"{hours}时{minutes}分{secs}秒"
 
 
@@ -1594,11 +1596,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         interval_input.value = cfg["interval"]
         delete_input.value = cfg["delete_after"]
         total_input.value = cfg["total_count"]
-        # 存储单位是秒，界面按时/分/秒回填
+        # 存储单位是秒，界面按时/分回填
         delay_seconds = int(cfg.get("send_delay") or 0)
         send_delay_hour_input.value = (delay_seconds // 3600) % 24
         send_delay_minute_input.value = (delay_seconds % 3600) // 60
-        send_delay_second_input.value = delay_seconds % 60
         # 存储是额外轮数，界面按总轮数回填
         repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
@@ -1611,7 +1612,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             total_input,
             send_delay_hour_input,
             send_delay_minute_input,
-            send_delay_second_input,
             repeat_input,
             repeat_interval_input,
         ):
@@ -1747,12 +1747,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             "interval": max(1, int(interval_input.value or 50)),
             # 0 或留空 = 不删除
             "delete_after": max(0, int(delete_input.value or 0)),
-            # 启动前等待：界面按时/分/秒填写，落盘统一存秒，0 = 立即开始
+            # 启动前等待：界面按时/分填写，落盘统一存秒，0 = 立即开始
             "send_delay": max(
                 0,
                 int(send_delay_hour_input.value or 0) * 3600
-                + int(send_delay_minute_input.value or 0) * 60
-                + int(send_delay_second_input.value or 0),
+                + int(send_delay_minute_input.value or 0) * 60,
             ),
             "total_count": max(
                 0, int(total_input.value if total_input.value is not None else 5)
@@ -1864,6 +1863,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     if running_now and start_ts
                     else (_last_duration(name) or "—")
                 )
+                status_text = _status_text(name)
+                status_short, status_detail = _split_status(status_text)
                 rows.append(
                     {
                         "name": str(name),
@@ -1891,7 +1892,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         ),
                         "last_time": str(cfg.get("last_start_time") or "") or "—",
                         "duration": duration_text,
-                        "status": _status_text(name),
+                        "status": status_text,
+                        # 状态拆成短徽章 + 细节：长进度文案不塞进徽章
+                        "status_short": status_short,
+                        "status_detail": status_detail,
                     }
                 )
             table = (
@@ -1914,10 +1918,15 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             table.add_slot(
                 "body-cell-status",
                 '<q-td :props="props">'
-                "<q-badge :color=\"props.row.status.startsWith('排队中') ? 'warning' : "
-                "(props.row.status.startsWith('运行中') ? 'info' : "
-                "(props.row.status.startsWith('已完成') ? 'positive' : 'grey-6'))\">"
-                "{{ props.row.status }}</q-badge></q-td>",
+                '<div class="column items-start" style="gap: 2px;">'
+                "<q-badge :color=\"props.row.status_short.startsWith('排队中') "
+                "? 'warning' : "
+                "(props.row.status_short.startsWith('运行中') ? 'info' : "
+                "(props.row.status_short.startsWith('已完成') ? 'positive' "
+                ": 'grey-6'))\">"
+                "{{ props.row.status_short }}</q-badge>"
+                '<div v-if="props.row.status_detail" class="text-xs text-grey-6">'
+                "{{ props.row.status_detail }}</div></div></q-td>",
             )
             # 操作列：结束态显示「启动」，运行中/排队中显示「停止」，另附「复制」「删除」
             table.add_slot(
@@ -1939,6 +1948,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             def make_set_status(n: str) -> Callable[[bool], None]:
                 def _set(running: bool) -> None:
                     text = "运行中" if running else _ended_status(n)
+                    short, detail = _split_status(text)
                     start_ts = _running_start_ts(n)
                     dur = (
                         format_duration(time.time() - start_ts)
@@ -1948,6 +1958,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     for r in table.rows:
                         if r["name"] == str(n):
                             r["status"] = text
+                            r["status_short"] = short
+                            r["status_detail"] = detail
                             r["duration"] = dur
                             try:
                                 table.update()
@@ -1957,7 +1969,6 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     badge = card_badges.get(str(n))
                     if badge is not None:
                         try:
-                            short, detail = _split_status(text)
                             badge.props(f"color={_badge_color(running, short)}")
                             badge.text = short
                             badge.update()
@@ -2269,6 +2280,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 new_status = _status_text(n)
                                 if r.get("status") != new_status:
                                     r["status"] = new_status
+                                    short, detail = _split_status(new_status)
+                                    r["status_short"] = short
+                                    r["status_detail"] = detail
                                     changed = True
                                 start_ts = _running_start_ts(n)
                                 if start_ts and task_running(n):
@@ -2425,7 +2439,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             )
 
         # 启动前等待：与常用参数分开，放在表单最后，避免误填成发送间隔
-        # 界面按时/分/秒三段填写，落盘统一存秒
+        # 界面按时/分两段填写，落盘统一存秒
         with ui.row().classes("items-center w-full gap-2 flex-wrap"):
             ui.label("启动前等待").classes("text-sm text-gray-600")
             send_delay_hour_input = ui.number(
@@ -2434,13 +2448,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             send_delay_minute_input = ui.number(
                 label="分", value=0, min=0, max=59, format="%d"
             ).classes("w-24")
-            send_delay_second_input = ui.number(
-                label="秒", value=0, min=0, max=59, format="%d"
-            ).classes("w-24")
 
         ui.label(
             "间隔建议不少于 5 秒；删除延迟 0=不删除，每账号条数 0=不限；"
-            "启动前等待（时/分/秒）全为 0 或留空=立即开始"
+            "启动前等待（时/分）全为 0 或留空=立即开始"
             "（任务启动时只等一次，等待期间不连接账号）；"
             "同一账号不可并行运行。"
         ).classes("text-xs text-amber-600")

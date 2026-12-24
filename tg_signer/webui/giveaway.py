@@ -21,7 +21,6 @@ from nicegui import ui
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.giveaway_core import (
     DEFAULT_ACCOUNT_QPS,
-    DEFAULT_FILTER_TEXTS,
     DEFAULT_GLOBAL_QPS,
     DEFAULT_MAX_CONCURRENT_ACCOUNTS,
     DEFAULT_RESOLVE_PER_MINUTE,
@@ -1222,17 +1221,21 @@ def _split_filter_texts(raw) -> List[str]:
     return cleaned
 
 
-def load_post_filter_texts(workdir) -> List[str]:
-    """抽奖消息过滤文本（全局设置）：未配置时返回默认文案，显式清空则不过滤。"""
-    raw = state_cache.get_setting(workdir, "giveaway_filter_texts")
+def load_win_filter_texts(workdir) -> List[str]:
+    """中奖消息过滤文本（全局设置）：未配置返回空列表（不过滤）。
+
+    兼容旧键 ``giveaway_filter_texts``（旧版用于抽奖扫描，已改为只过滤
+    中奖扫描），读到旧值时继续沿用，保存后写入新键。
+    """
+    raw = state_cache.get_setting(workdir, "win_filter_texts")
     if raw is None:
-        return list(DEFAULT_FILTER_TEXTS)
+        raw = state_cache.get_setting(workdir, "giveaway_filter_texts")
     return _split_filter_texts(raw)
 
 
-def save_post_filter_texts(workdir, texts) -> None:
-    """保存抽奖消息过滤文本（每行一条），保留其他键。"""
-    _update_win_settings(workdir, giveaway_filter_texts=_split_filter_texts(texts))
+def save_win_filter_texts(workdir, texts) -> None:
+    """保存中奖消息过滤文本（每行一条），保留其他键。"""
+    _update_win_settings(workdir, win_filter_texts=_split_filter_texts(texts))
 
 
 def load_two_way_skip_keywords(workdir) -> List[str]:

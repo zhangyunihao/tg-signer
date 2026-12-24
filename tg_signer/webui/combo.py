@@ -397,33 +397,9 @@ def _optional_override(widget) -> float | None:
     return float(raw)
 
 
-# 组合任务启动页「最大 QPS」的收紧规则：每个账号最多 4 次/秒。
-# 选中的账号少时（如只选 2 个账号 → 8 QPS）全局值开得再大也用不上，
-# 直接按 账号数×4 收紧；账号多到 账号数×4 已不低于全局值（或启动页填写
-# 的覆盖值）时，仍以该值为准。配置值 0（不限）不收紧。
-ACCOUNT_QPS_CEILING = 4.0
-
-
-def _effective_global_qps(
-    requested: float | None, account_count: int, workdir
-) -> float | None:
-    """按所选账号数收紧最大 QPS：N 个账号最多 N×4 次/秒。
-
-    ``requested`` 为启动页填写的覆盖值（None 表示沿用全局设置）。
-    未选账号或配置值为 0（不限）时不收紧，原样返回 ``requested``。
-    """
-    if account_count <= 0:
-        return requested
-    base = requested if requested is not None else load_giveaway_global_qps(workdir)
-    if base <= 0:
-        return requested
-    cap = account_count * ACCOUNT_QPS_CEILING
-    if cap >= base:
-        return requested
-    logger.info(
-        "组合任务所选账号 %d 个，最大 QPS 由 %g 收紧为 %g", account_count, base, cap
-    )
-    return cap
+# 组合任务启动页「最大 QPS」的预填规则：每个账号按 4 次/秒估算，
+# 选 N 个账号就预填 N×4（选 2 个 → 8），只做预填，提交时以输入框为准。
+QPS_PER_ACCOUNT = 4.0
 
 
 _RETRY_NOTE_MAX = 180
@@ -4302,6 +4278,11 @@ class ComboTaskBlock:
                 .props("clearable")
             )
             attach_select_all(self.new_task_accounts)
+            # 账号变化后按 账号数×4 预填「最大 QPS」：监听挂在「全选」展开之后，
+            # 保证读到的已是真实账号列表（用户仍可手动改写或清空该输入框）
+            self.new_task_accounts.on(
+                "update:model-value", lambda _e=None: self._prefill_qps_from_accounts()
+            )
             ui.label("留空用各子任务绑定账号；选定则仅用该账号。").classes(
                 "text-xs text-gray-500"
             )
@@ -4378,14 +4359,30 @@ class ComboTaskBlock:
                 )
             ui.label(
                 "并发与限速留空沿用右上角「设置」的全局值（0=不限），"
-                "填写后仅对本次组合任务生效；选择账号后最大 QPS 不超过"
-                "「账号数×4」。"
+                "填写后仅对本次组合任务生效；选择账号后「最大 QPS」按"
+                "「账号数×4」预填（不超过全局值），可自行修改。"
             ).classes("text-xs text-gray-500")
             # 只保留主操作：关闭走右上角 X，底部不再重复「取消」
             with ui.row().classes("gap-2 justify-end w-full"):
                 self.new_task_start_btn = ui.button(
                     "启动", color="primary", on_click=self._start_new_task
                 )
+
+    def _prefill_qps_from_accounts(self) -> None:
+        """按所选账号数预填「最大 QPS」：N 个账号 → N×4，且不超过全局设置。
+
+        只是预填，提交时以输入框里的值为准；账号数×4 超过全局值时填全局值
+        （0=不限不封顶）；清空账号则清空该输入框，回到「留空沿用全局设置」。
+        """
+        count = len([a for a in (self.new_task_accounts.value or []) if a])
+        if not count:
+            self.new_task_qps.set_value(None)
+            return
+        qps = count * QPS_PER_ACCOUNT
+        global_qps = load_giveaway_global_qps(self.workdir)
+        if global_qps > 0:
+            qps = min(qps, global_qps)
+        self.new_task_qps.set_value(float(qps))
 
     def _render_new_task_subs(self) -> None:
         """按当前所选模板重建子任务勾选列表（默认全部勾选）。"""
@@ -4523,9 +4520,6 @@ class ComboTaskBlock:
             ui.notify("单账号 QPS 需不小于 0", type="warning")
             return False
         accounts = [a for a in (self.new_task_accounts.value or []) if a]
-        # 所选账号少时全局限速开得再大也用不上：按 账号数×4 收紧最大 QPS，
-        # 账号数×4 不低于全局值时仍用全局值。收紧结果随记录保存，重试沿用。
-        effective_qps = _effective_global_qps(global_qps, len(accounts), self.workdir)
         if self.runner._launch(
             "组合任务",
             str(name),
@@ -4535,7 +4529,7 @@ class ComboTaskBlock:
             retry_interval_seconds=retry_minutes * 60,
             max_retries=retry_times,
             max_accounts=(int(max_accounts) if max_accounts is not None else None),
-            global_qps=effective_qps,
+            global_qps=global_qps,
             account_qps=account_qps,
         ):
             self.new_task_dialog.close()
