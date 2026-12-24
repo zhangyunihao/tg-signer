@@ -1,6 +1,6 @@
-"""随机发言：选择多个账号，按固定间隔向指定群组随机发送内置语库中的消息。
+"""随机发言：选择多个账号，按固定间隔向指定群组随机发送语库中的消息。
 
-语库来源：统一使用内置 PHRASES。
+语库来源：任务配置的临时语库（custom_phrases）非空时优先使用，否则使用内置 PHRASES。
 """
 
 import asyncio
@@ -19,7 +19,7 @@ from nicegui import ui
 
 from tg_signer.core import get_client, safe_disconnect
 from tg_signer.locks import file_lock
-from tg_signer.phrases import PHRASES
+from tg_signer.phrases import PHRASES, parse_custom_phrases, phrase_pool_label
 from tg_signer.utils import atomic_write_json
 from tg_signer.webui import state_cache, task_service
 from tg_signer.webui.activity import (
@@ -486,8 +486,9 @@ class RandomChatEngine:
         self.duration_text: str = ""
         # 每条发送成功后的回调：调用方据此增量落盘已发送条数
         self._on_sent: Optional[Callable[[int], None]] = None
-        # 本任务使用的语库：固定为内置语库
+        # 本任务使用的语库：任务临时语库非空时用临时语库，否则用内置语库
         self.pool: List[str] = list(PHRASES)
+        self.using_custom_pool: bool = False
         # 最近抽到的语料（按抽取顺序），窗口内的条目不再重复抽取
         self._recent: Deque[str] = deque(maxlen=self.RECENT_WINDOW)
         # 未落盘的抽取条数与落盘在途标记：攒够一批再统一写盘
@@ -725,6 +726,7 @@ class RandomChatEngine:
         group_exclusive: bool = False,
         send_delay: int = 0,
         on_sent: Optional[Callable[[int], None]] = None,
+        phrases: Optional[List[str]] = None,
     ) -> bool:
         if self.running:
             log("任务已在运行中")
@@ -744,7 +746,9 @@ class RandomChatEngine:
         self._delay_until = None
         self._lock_wait_until = None
         self._total_sent = 0
-        self.pool = list(PHRASES)
+        # 临时语库非空时只用任务语库，留空回退内置语库
+        self.using_custom_pool = bool(phrases)
+        self.pool = list(phrases) if phrases else list(PHRASES)
         # 最近窗口落盘：按任务键读写，任务重启后继续沿用
         self._recent_path = Path(recent_path) if recent_path else None
         self._recent_key = recent_key
@@ -1081,7 +1085,11 @@ class RandomChatEngine:
         self._rounds = rounds
         self._lease_session()
         count_label = f"每账号 {total_count} 条" if total_count else "不限条数"
-        pool_label = f"内置语库 {len(self.pool)} 条"
+        pool_label = (
+            f"临时语库 {len(self.pool)} 条"
+            if self.using_custom_pool
+            else f"内置语库 {len(self.pool)} 条"
+        )
         if rounds > 1:
             log(
                 f"任务共 {rounds} 轮，每轮结束断开全部账号，"
@@ -1292,6 +1300,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         cfg.setdefault("repeat_interval", 0)
         # 旧任务没有启动前等待：默认 0（立即开始）
         cfg.setdefault("send_delay", 0)
+        # 旧任务没有临时语库：默认空列表（使用内置语库）
+        cfg.setdefault("custom_phrases", [])
     store["tasks"] = {
         name: {k: v for k, v in cfg.items() if not k.startswith("_")}
         for name, cfg in tasks.items()
@@ -1322,6 +1332,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "repeat_interval": int(cfg.get("repeat_interval") or 0),
                 "send_delay": max(0, int(cfg.get("send_delay") or 0)),
                 "session_dir": str(cfg["session_dir"]),
+                # 临时语库：空列表 = 发送时使用内置语库
+                "custom_phrases": [
+                    str(p).strip()
+                    for p in (cfg.get("custom_phrases") or [])
+                    if str(p).strip()
+                ],
                 # 上次执行的开始时间与时长（运行结束或停止时写入时长）
                 "last_start_time": str(cfg.get("last_start_time") or ""),
                 "last_duration": str(cfg.get("last_duration") or ""),
@@ -1373,6 +1389,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             merged.setdefault("repeat_count", 0)
             merged.setdefault("repeat_interval", 0)
             merged.setdefault("send_delay", 0)
+            merged.setdefault("custom_phrases", [])
             tasks[name] = merged
             ensure_engine(name)
             added = True
@@ -1608,6 +1625,10 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         repeat_input.value = int(cfg.get("repeat_count") or 0) + 1
         # 存储单位是秒，界面按分钟填写
         repeat_interval_input.value = int(cfg.get("repeat_interval") or 0) // 60
+        custom_phrases = list(cfg.get("custom_phrases") or [])
+        phrases_switch.value = bool(custom_phrases)
+        phrases_input.value = "\n".join(custom_phrases)
+        phrases_box.set_visibility(bool(custom_phrases))
         for el in (
             account_select,
             chat_input,
@@ -1618,6 +1639,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             send_delay_minute_input,
             repeat_input,
             repeat_interval_input,
+            phrases_switch,
+            phrases_input,
         ):
             el.update()
         # 参数已回填到弹窗，弹窗本身就是"复制成功"的反馈，不再额外弹提示
@@ -1695,6 +1718,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             group_exclusive=load_random_chat_group_exclusive(workdir),
             send_delay=int(cfg.get("send_delay") or 0),
             on_sent=_on_sent,
+            phrases=list(cfg.get("custom_phrases") or []),
         )
         if started:
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
@@ -1766,11 +1790,21 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             # （等待期间全部账号已断开，不占用数据库）
             "repeat_interval": max(0, int(repeat_interval_input.value or 0)) * 60,
             "session_dir": str(Path(default_session_dir or ".")),
+            # 临时语库：打开开关时用填写的语库，关闭时统一使用内置语库
+            "custom_phrases": (
+                parse_custom_phrases(phrases_input.value)
+                if phrases_switch.value
+                else []
+            ),
         }
         ensure_engine(name)
         _persist()
         render_tasks()
         add_dlg.close()
+        # 下一个任务从关闭状态开始，避免误用上一个任务的临时语库
+        phrases_switch.value = False
+        phrases_input.value = ""
+        phrases_box.set_visibility(False)
         # 创建后直接启动任务，无需再手动点击「启动」
         set_status = _GLOBAL_STATUS_CBS.get(engine_key(name))
 
@@ -1831,6 +1865,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     "name": "repeat",
                     "label": "重复",
                     "field": "repeat",
+                    "align": "left",
+                },
+                {
+                    "name": "phrases",
+                    "label": "语库",
+                    "field": "phrases",
                     "align": "left",
                 },
                 {
@@ -1897,6 +1937,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             if int(cfg.get("repeat_count") or 0)
                             else "单次"
                         ),
+                        "phrases": phrase_pool_label(cfg),
                         "last_time": str(cfg.get("last_start_time") or "") or "—",
                         "duration": duration_text,
                         "status": status_text,
@@ -2068,6 +2109,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
                             ("重复", row["repeat"]),
+                            ("语库", row["phrases"]),
                         ]
                         # 「立即开始」是默认值、无信息量，不再单独占一格；
                         # 配置了启动前等待的任务才展示这一项
@@ -2471,6 +2513,26 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ui.label("首次完成并断开账号后等待，再执行下一轮。").classes(
                 "text-xs text-gray-500 flex-1 min-w-[240px]"
             )
+
+        # 临时语库：默认关闭，打开开关后才显示填写框，只对本次任务生效
+        phrases_switch = ui.switch("使用临时语库").classes("text-sm")
+        with ui.column().classes("w-full gap-1") as phrases_box:
+            phrases_input = (
+                ui.textarea(
+                    label="临时语库（每行一条）",
+                    placeholder="例如：\n今天天气不错\n群里挺热闹啊\n学到了学到了",
+                )
+                .classes("w-full")
+                .props("outlined autogrow")
+            )
+            # 内置语库条数独立成一行：保持在标签里会在窄屏被省略号截断
+            ui.label(f"留空则使用内置 {len(PHRASES)} 条语库").classes(
+                "text-xs text-gray-500"
+            )
+        phrases_box.set_visibility(False)
+        phrases_switch.on_value_change(
+            lambda e: phrases_box.set_visibility(bool(e.value))
+        )
 
         # 启动前等待：与常用参数分开，放在表单最后，避免误填成发送间隔
         # 界面按时/分两段填写，落盘统一存秒
