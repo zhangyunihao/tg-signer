@@ -1071,3 +1071,140 @@ MOBILE_DESIGN_CSS = """
 """
 
 MOBILE_DESIGN_CSS = _compact(MOBILE_DESIGN_CSS)
+
+
+# 备忘录表格（Excel 式）：表头即字段名，列宽可拖、超宽横向滚动。
+# 只在随机发言页注入，避免影响其它页面样式。
+MEMO_SHEET_CSS = """
+<style>
+.rc-sheet-wrap {
+    width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--tgs-line, #e3e8f0);
+    border-radius: var(--tgs-radius-md, 0.75rem);
+    background: var(--tgs-surface, #ffffff);
+}
+/* 表格本体按列宽铺开：总宽超出容器时由外层产生横向滚动条 */
+.rc-sheet-body { width: max-content; min-width: 100%; }
+.rc-sheet { display: grid; width: max-content; min-width: 100%; }
+.rc-sheet-cell {
+    position: relative;
+    min-width: 0;
+    border-right: 1px solid var(--tgs-line, #e3e8f0);
+    border-bottom: 1px solid var(--tgs-line, #e3e8f0);
+}
+.rc-sheet-hd { background: var(--tgs-surface-soft, #f7f9fc); }
+.rc-sheet-cell--sel { background: var(--tgs-brand-soft, #e9f1fd); }
+.rc-sheet-input .q-field__control {
+    height: 38px;
+    min-height: 38px;
+    padding: 0 0.5rem;
+}
+.rc-sheet-input .q-field__native {
+    padding: 0;
+    font-size: var(--tgs-fs-aux, 0.8125rem);
+    color: var(--tgs-text, #111827);
+}
+.rc-sheet-hd .rc-sheet-input .q-field__native {
+    font-weight: 600;
+    color: var(--tgs-text-2, #3f4a5a);
+}
+.rc-sheet-input .q-field__marginal { display: none; }
+/* 列宽拖拽手柄：压在列边框上，10px 命中区便于鼠标与触摸 */
+.rc-sheet-resize {
+    position: absolute;
+    top: 0;
+    right: -5px;
+    bottom: 0;
+    width: 10px;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: col-resize;
+    touch-action: none;
+}
+.rc-sheet-resize::after {
+    content: "";
+    width: 2px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--tgs-line-strong, #d3dae6);
+}
+.rc-sheet-resize--active::after { background: var(--tgs-brand, #1976d2); }
+@media (max-width: 640px) {
+    /* 手机端格高与字号跟随统一触控标准，避免 iOS 聚焦放大 */
+    .rc-sheet-input .q-field__control { height: 44px; min-height: 44px; }
+    .rc-sheet-input .q-field__native { font-size: 1rem; }
+    .rc-sheet-resize { right: -8px; width: 16px; }
+}
+</style>
+<script>
+/* 备忘录表格交互：拖表头右边缘改列宽（宽度暂存 __rcSheetWidths，保存时回传），
+   聚焦单元格时高亮整行，删除行时据此判断删哪一行 */
+(function () {
+    if (window.__rcSheetReady) { return; }
+    window.__rcSheetReady = true;
+    window.__rcSheetWidths = null;
+    document.addEventListener('pointerdown', function (ev) {
+        var handle = ev.target && ev.target.closest
+            ? ev.target.closest('.rc-sheet-resize')
+            : null;
+        if (!handle) { return; }
+        var grid = handle.closest('.rc-sheet');
+        if (!grid) { return; }
+        ev.preventDefault();
+        var widths = (grid.style.gridTemplateColumns || '')
+            .trim().split(/\\s+/)
+            .map(function (value) { return parseFloat(value) || 96; });
+        var index = Number(handle.dataset.col);
+        if (isNaN(index) || index < 0 || index >= widths.length) { return; }
+        var startX = ev.clientX;
+        var startWidth = widths[index];
+        handle.classList.add('rc-sheet-resize--active');
+        var onMove = function (moveEvent) {
+            var next = startWidth + (moveEvent.clientX - startX);
+            widths[index] = Math.max(56, Math.min(240, Math.round(next)));
+            grid.style.gridTemplateColumns = widths
+                .map(function (value) { return value + 'px'; })
+                .join(' ');
+            window.__rcSheetWidths = widths.slice();
+        };
+        var onUp = function () {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            handle.classList.remove('rc-sheet-resize--active');
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+    });
+    document.addEventListener('focusin', function (ev) {
+        var input = ev.target && ev.target.closest
+            ? ev.target.closest('.rc-sheet-input')
+            : null;
+        if (!input) { return; }
+        var grid = input.closest('.rc-sheet');
+        var cell = input.closest('.rc-sheet-cell');
+        if (!grid || !cell) { return; }
+        var cells = Array.prototype.slice.call(grid.children);
+        var columns = (grid.style.gridTemplateColumns || '').trim().split(/\\s+/).length;
+        if (columns < 1) { columns = 1; }
+        var rowIndex = Math.floor(cells.indexOf(cell) / columns);
+        var rowStart = rowIndex * columns;
+        cells.forEach(function (item, position) {
+            item.classList.toggle(
+                'rc-sheet-cell--sel',
+                position >= rowStart && position < rowStart + columns
+            );
+        });
+        // 表头行（第 0 行）不参与「删除行」，只有数据行需要记录
+        window.__rcSheetSelRow = rowIndex > 0 ? rowIndex - 1 : null;
+    });
+})();
+</script>
+"""

@@ -55,6 +55,97 @@ _GLOBAL_STATUS_CBS: Dict[str, Callable[[bool], None]] = {}
 
 _TASKS_FILE = "random_chat_tasks.json"
 
+# —— 备忘录表格（Excel 式）——
+# 表头即字段名，列宽/行数据与备忘录文本一起存进全局设置，随页面刷新保持
+_MEMO_SHEET_FIELD = "random_chat_memo_sheet"
+_MEMO_SHEET_COLS = ("群组", "账号", "总数", "已发", "备注")
+_MEMO_SHEET_WIDTHS = (86, 92, 72, 72, 120)
+_MEMO_SHEET_MIN_W = 56
+_MEMO_SHEET_MAX_W = 240
+_MEMO_SHEET_DEFAULT_W = 96
+
+
+def _clamp_sheet_width(value) -> int:
+    """列宽限制在 56~240px：过窄读不出内容，过宽把其它列全推出屏幕。"""
+    try:
+        width = int(float(value))
+    except (TypeError, ValueError):
+        return _MEMO_SHEET_DEFAULT_W
+    return max(_MEMO_SHEET_MIN_W, min(_MEMO_SHEET_MAX_W, width))
+
+
+def empty_memo_sheet() -> Dict[str, list]:
+    """默认表格：五个常用字段 + 4 行空白，打开即有可编辑骨架。"""
+    return {
+        "cols": [
+            {"name": name, "w": _clamp_sheet_width(width)}
+            for name, width in zip(_MEMO_SHEET_COLS, _MEMO_SHEET_WIDTHS, strict=True)
+        ],
+        "rows": [["" for _ in _MEMO_SHEET_COLS] for _ in range(4)],
+    }
+
+
+def normalize_memo_sheet(raw) -> Dict[str, list]:
+    """兼容字符串/字典两种存储形态；数据损坏时回退到默认表格，不抛异常。"""
+    data = raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+    if not isinstance(data, dict):
+        return empty_memo_sheet()
+    cols: List[dict] = []
+    for item in data.get("cols") or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip() or "新列"
+            cols.append({"name": name[:20], "w": _clamp_sheet_width(item.get("w"))})
+        elif isinstance(item, str):
+            cols.append(
+                {
+                    "name": item.strip()[:20] or "新列",
+                    "w": _MEMO_SHEET_DEFAULT_W,
+                }
+            )
+    if not cols:
+        cols = empty_memo_sheet()["cols"]
+    width = len(cols)
+    rows: List[List[str]] = []
+    for row in data.get("rows") or []:
+        cells = [str(cell) for cell in row] if isinstance(row, (list, tuple)) else []
+        rows.append((cells + [""] * width)[:width])
+    if not rows:
+        rows = [["" for _ in range(width)]]
+    return {"cols": cols, "rows": rows}
+
+
+def load_memo_sheet(workdir) -> Dict[str, list]:
+    try:
+        raw = state_cache.get_setting(workdir, _MEMO_SHEET_FIELD, None)
+    except Exception:
+        logger.debug("读取备忘录表格失败", exc_info=True)
+        return empty_memo_sheet()
+    return normalize_memo_sheet(raw)
+
+
+def memo_sheet_to_text(sheet: Dict[str, list]) -> str:
+    """表格转文本：表头一行 + 每条记录一行，形如 `值1 | 值2 | 值3`。
+
+    整行为空的行跳过，行尾连续空单元格省略，读起来与手写备忘录一致。
+    """
+    cols = sheet.get("cols") or []
+    names = [str(col.get("name") or "").strip() for col in cols]
+    lines = [" | ".join(names)] if any(names) else []
+    for row in sheet.get("rows") or []:
+        cells = [str(cell or "").strip() for cell in row]
+        while cells and not cells[-1]:
+            cells.pop()
+        if not any(cells):
+            continue
+        lines.append(" | ".join(cells))
+    return "\n".join(lines)
+
+
 # 群组发言互斥锁：{(事件循环, chat_id) -> asyncio.Lock}。
 # 开启全局设置「同一群组只允许一个账号发言」时，同一群组的账号按先后顺序
 # 轮流执行整段发言循环；不同任务使用同一群组时同样排队等待。
@@ -2185,6 +2276,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         ui.button(
             "添加任务", icon="add", on_click=lambda: open_add_dialog()
         )  # tgs-io-allow: 一次性用户操作路径，单次毫秒级，非周期轮询
+        ui.button("表格", icon="grid_on", on_click=lambda: open_sheet_dialog()).props(
+            "outline color=primary"
+        )
 
     # —— 备忘录：纯文本记录，输入后防抖自动保存，失焦立即保存 ——
     memo_field = "random_chat_memo"
@@ -2219,12 +2313,181 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         )
 
     with ui.card().classes("w-full"):
-        ui.textarea(
-            placeholder="随手记录，内容自动保存",
-            value=memo_text["value"],
-        ).classes("w-full").props("borderless autogrow").on_value_change(
-            _on_memo_change
-        ).on("blur", lambda _e: _flush_memo())
+        memo_area = (
+            ui.textarea(
+                placeholder="随手记录，内容自动保存",
+                value=memo_text["value"],
+            )
+            .classes("w-full")
+            .props("borderless autogrow")
+            .on_value_change(_on_memo_change)
+            .on("blur", lambda _e: _flush_memo())
+        )
+
+    # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据随备忘录一起保存 ——
+    sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0}
+    sheet_refs: Dict[str, object] = {"body": None}
+
+    def _sheet_cols() -> List[dict]:
+        return sheet_state["data"]["cols"]
+
+    def _sheet_rows() -> List[List[str]]:
+        return sheet_state["data"]["rows"]
+
+    def _sheet_tracks() -> str:
+        return " ".join(
+            f"{_clamp_sheet_width(col.get('w'))}px" for col in _sheet_cols()
+        )
+
+    def _on_sheet_head_change(index: int, e) -> None:
+        cols = _sheet_cols()
+        if 0 <= index < len(cols):
+            cols[index]["name"] = str(e.value or "")
+
+    def _on_sheet_cell_change(row: int, col: int, e) -> None:
+        rows = _sheet_rows()
+        if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
+            rows[row][col] = str(e.value or "")
+
+    async def _pull_sheet_state() -> None:
+        """把浏览器端拖拽后的列宽与当前选中行读回内存。
+
+        不读回的话，增删行列触发重绘会把刚拖好的列宽打回旧值。
+        """
+        try:
+            payload = await ui.run_javascript(
+                "({w: window.__rcSheetWidths || null, r: window.__rcSheetSelRow})",
+                timeout=1.0,
+            )
+        except Exception:
+            logger.debug("读取表格列宽失败", exc_info=True)
+            return
+        if not isinstance(payload, dict):
+            return
+        widths = payload.get("w")
+        if isinstance(widths, list) and len(widths) == len(_sheet_cols()):
+            for col, width in zip(_sheet_cols(), widths, strict=True):
+                col["w"] = _clamp_sheet_width(width)
+        selected = payload.get("r")
+        if isinstance(selected, int):
+            sheet_state["sel_row"] = selected
+
+    def render_sheet() -> None:
+        body = sheet_refs.get("body")
+        if body is None:
+            return
+        try:
+            body.clear()
+        except Exception:
+            logger.debug("清空表格内容失败", exc_info=True)
+            return
+        with body:
+            grid = ui.element("div").classes("rc-sheet")
+            grid.style(f"grid-template-columns:{_sheet_tracks()}")
+            with grid:
+                for index, col in enumerate(_sheet_cols()):
+                    with ui.element("div").classes("rc-sheet-cell rc-sheet-hd"):
+                        ui.input(
+                            value=str(col.get("name") or ""),
+                            placeholder="字段名",
+                            on_change=lambda e, i=index: _on_sheet_head_change(i, e),
+                        ).props("borderless dense hide-bottom-space").classes(
+                            "rc-sheet-input"
+                        )
+                        # 列宽拖拽手柄：压在表头右边缘，拖拽逻辑在 theme 的脚本里
+                        ui.element("span").classes("rc-sheet-resize").props(
+                            f'data-col="{index}"'
+                        )
+                for row_index, row in enumerate(_sheet_rows()):
+                    for col_index, value in enumerate(row):
+                        with ui.element("div").classes("rc-sheet-cell"):
+                            ui.input(
+                                value=str(value or ""),
+                                on_change=lambda e, r=row_index, c=col_index: (
+                                    _on_sheet_cell_change(r, c, e)
+                                ),
+                            ).props("borderless dense hide-bottom-space").classes(
+                                "rc-sheet-input"
+                            )
+
+    async def _sheet_add_row() -> None:
+        await _pull_sheet_state()
+        _sheet_rows().append(["" for _ in _sheet_cols()])
+        render_sheet()
+
+    async def _sheet_add_col() -> None:
+        await _pull_sheet_state()
+        _sheet_cols().append({"name": "新列", "w": _MEMO_SHEET_DEFAULT_W})
+        for row in _sheet_rows():
+            row.append("")
+        render_sheet()
+
+    async def _sheet_remove_row() -> None:
+        await _pull_sheet_state()
+        rows = _sheet_rows()
+        if len(rows) > 1:
+            index = min(max(int(sheet_state.get("sel_row") or 0), 0), len(rows) - 1)
+            rows.pop(index)
+        else:
+            rows[0] = ["" for _ in _sheet_cols()]
+        sheet_state["sel_row"] = 0
+        render_sheet()
+
+    async def _sheet_save() -> None:
+        await _pull_sheet_state()
+        rows = _sheet_rows()
+        if not any(cell.strip() for row in rows for cell in row):
+            # 空表格保存会把备忘录整段覆盖成表头，直接拦下避免误清空手写记录
+            sheet_dlg.close()
+            ui.notify("表格还是空的，未改动备忘录", type="warning")
+            return
+        for col in _sheet_cols():
+            if not str(col.get("name") or "").strip():
+                col["name"] = "新列"
+        text = memo_sheet_to_text(sheet_state["data"])
+        memo_text["value"] = text
+        _cancel_memo_task()
+        try:
+            memo_area.set_value(text)
+        except Exception:
+            logger.debug("回写备忘录输入框失败", exc_info=True)
+        await asyncio.to_thread(
+            state_cache.update_settings,
+            workdir,
+            **{memo_field: text, _MEMO_SHEET_FIELD: sheet_state["data"]},
+        )
+        sheet_dlg.close()
+        ui.notify("已保存到备忘录", type="positive")
+
+    with (
+        ui.dialog().props("transition-show=fade transition-hide=fade") as sheet_dlg,
+        ui.card().classes("w-full max-w-3xl tgs-dialog-card"),
+    ):
+        add_dialog_close_button(sheet_dlg)
+        ui.label("备忘录表格").classes("text-lg font-semibold")
+        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+            ui.button("添加行", icon="add", on_click=_sheet_add_row).props(
+                "flat dense color=primary"
+            )
+            ui.button("添加列", icon="add", on_click=_sheet_add_col).props(
+                "flat dense color=primary"
+            )
+            ui.button(
+                "删除行", icon="delete_outline", on_click=_sheet_remove_row
+            ).props("flat dense color=negative")
+        ui.label(
+            "点表头改字段名；拖表头右边缘调列宽；表格超宽可左右滑动。"
+            "保存会用表格内容覆盖上方输入框。"
+        ).classes("text-xs text-gray-500")
+        with ui.element("div").classes("rc-sheet-wrap"):
+            sheet_refs["body"] = ui.element("div").classes("w-full")
+        with ui.row().classes("w-full justify-end"):
+            ui.button("取消", on_click=sheet_dlg.close).props("flat")
+            ui.button("保存", on_click=_sheet_save).props("color=primary")
+
+    def open_sheet_dialog() -> None:
+        render_sheet()
+        sheet_dlg.open()
 
     task_list_container = ui.column().classes("w-full gap-2")
     # 移动端卡片列表的展示条数（render_tasks 每次全量重建，默认 5 条，每次展开 +10）

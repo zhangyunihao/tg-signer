@@ -105,6 +105,13 @@ DIALOG_ENTRIES = (
         steps=("添加任务",),
     ),
     Scenario(
+        "sheet-random",
+        "随机发言备忘录表格",
+        kind="button",
+        tab_index=2,
+        steps=("表格",),
+    ),
+    Scenario(
         "add-leave", "退频道新建", kind="button", tab_index=3, steps=("新建任务",)
     ),
     Scenario(

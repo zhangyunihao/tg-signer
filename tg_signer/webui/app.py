@@ -118,7 +118,7 @@ from tg_signer.webui.task_history import (
     today_sign_progress,
 )
 from tg_signer.webui.task_panel import stop_run_core
-from tg_signer.webui.theme import MOBILE_DESIGN_CSS
+from tg_signer.webui.theme import MEMO_SHEET_CSS, MOBILE_DESIGN_CSS
 
 logger = logging.getLogger(__name__)
 
@@ -2234,6 +2234,8 @@ def build_ui(auth_code: str = None) -> None:
     )
     # 设计语言单独成文件，消息中心 / 组合进度等独立页面复用同一份
     ui.add_head_html(MOBILE_DESIGN_CSS)
+    # 备忘录表格样式与拖拽脚本：只在主控台使用，独立注入避免进全站样式
+    ui.add_head_html(MEMO_SHEET_CSS)
     ui.page_title("TG Signer Web 控制台")
     root = ui.column().classes("w-full gap-3")
 
