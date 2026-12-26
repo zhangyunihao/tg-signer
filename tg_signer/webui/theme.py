@@ -1143,7 +1143,7 @@ MEMO_SHEET_CSS = """
 }
 </style>
 <script>
-/* 备忘录表格交互：拖表头右边缘改列宽（宽度暂存 __rcSheetWidths，保存时回传），
+/* 备忘录表格交互：拖表头右边缘改列宽（宽度暂存 __rcSheetWidths，自动保存时回传），
    聚焦单元格时高亮整行，删除行时据此判断删哪一行 */
 (function () {
     if (window.__rcSheetReady) { return; }

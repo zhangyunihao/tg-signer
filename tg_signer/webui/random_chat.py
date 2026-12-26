@@ -56,7 +56,7 @@ _GLOBAL_STATUS_CBS: Dict[str, Callable[[bool], None]] = {}
 _TASKS_FILE = "random_chat_tasks.json"
 
 # —— 备忘录表格（Excel 式）——
-# 表头即字段名，列宽/行数据与备忘录文本一起存进全局设置，随页面刷新保持
+# 表头即字段名，列宽/行数据单独存在全局设置里，与上方备忘录输入框各存各的
 _MEMO_SHEET_FIELD = "random_chat_memo_sheet"
 _MEMO_SHEET_COLS = ("群组", "账号", "总数", "已发", "备注")
 _MEMO_SHEET_WIDTHS = (86, 92, 72, 72, 120)
@@ -126,24 +126,6 @@ def load_memo_sheet(workdir) -> Dict[str, list]:
         logger.debug("读取备忘录表格失败", exc_info=True)
         return empty_memo_sheet()
     return normalize_memo_sheet(raw)
-
-
-def memo_sheet_to_text(sheet: Dict[str, list]) -> str:
-    """表格转文本：表头一行 + 每条记录一行，形如 `值1 | 值2 | 值3`。
-
-    整行为空的行跳过，行尾连续空单元格省略，读起来与手写备忘录一致。
-    """
-    cols = sheet.get("cols") or []
-    names = [str(col.get("name") or "").strip() for col in cols]
-    lines = [" | ".join(names)] if any(names) else []
-    for row in sheet.get("rows") or []:
-        cells = [str(cell or "").strip() for cell in row]
-        while cells and not cells[-1]:
-            cells.pop()
-        if not any(cells):
-            continue
-        lines.append(" | ".join(cells))
-    return "\n".join(lines)
 
 
 # 群组发言互斥锁：{(事件循环, chat_id) -> asyncio.Lock}。
@@ -2313,7 +2295,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         )
 
     with ui.card().classes("w-full"):
-        memo_area = (
+        (
             ui.textarea(
                 placeholder="随手记录，内容自动保存",
                 value=memo_text["value"],
@@ -2324,7 +2306,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             .on("blur", lambda _e: _flush_memo())
         )
 
-    # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据随备忘录一起保存 ——
+    # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据独立保存 ——
     sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0}
     sheet_refs: Dict[str, object] = {"body": None}
 
@@ -2339,15 +2321,49 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             f"{_clamp_sheet_width(col.get('w'))}px" for col in _sheet_cols()
         )
 
+    sheet_save_task: Dict[str, Optional[asyncio.Task]] = {"handle": None}
+
+    def _cancel_sheet_save() -> None:
+        handle = sheet_save_task.get("handle")
+        if handle is not None and not handle.done():
+            handle.cancel()
+        sheet_save_task["handle"] = None
+
+    async def _persist_sheet() -> None:
+        """把表格内容写进自己的设置项，与上方输入框各存各的。"""
+        await _pull_sheet_state()
+        for col in _sheet_cols():
+            if not str(col.get("name") or "").strip():
+                col["name"] = "新列"
+        await asyncio.to_thread(
+            state_cache.update_settings,
+            workdir,
+            **{_MEMO_SHEET_FIELD: sheet_state["data"]},
+        )
+
+    async def _debounced_sheet_save() -> None:
+        await asyncio.sleep(0.8)
+        await _persist_sheet()
+
+    def _schedule_sheet_save() -> None:
+        _cancel_sheet_save()
+        sheet_save_task["handle"] = asyncio.create_task(_debounced_sheet_save())
+
+    def _flush_sheet_save() -> None:
+        _cancel_sheet_save()
+        asyncio.create_task(_persist_sheet())
+
     def _on_sheet_head_change(index: int, e) -> None:
         cols = _sheet_cols()
         if 0 <= index < len(cols):
             cols[index]["name"] = str(e.value or "")
+            _schedule_sheet_save()
 
     def _on_sheet_cell_change(row: int, col: int, e) -> None:
         rows = _sheet_rows()
         if 0 <= row < len(rows) and 0 <= col < len(rows[row]):
             rows[row][col] = str(e.value or "")
+            _schedule_sheet_save()
 
     async def _pull_sheet_state() -> None:
         """把浏览器端拖拽后的列宽与当前选中行读回内存。
@@ -2414,6 +2430,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         await _pull_sheet_state()
         _sheet_rows().append(["" for _ in _sheet_cols()])
         render_sheet()
+        _schedule_sheet_save()
 
     async def _sheet_add_col() -> None:
         await _pull_sheet_state()
@@ -2421,6 +2438,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         for row in _sheet_rows():
             row.append("")
         render_sheet()
+        _schedule_sheet_save()
 
     async def _sheet_remove_row() -> None:
         await _pull_sheet_state()
@@ -2432,32 +2450,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             rows[0] = ["" for _ in _sheet_cols()]
         sheet_state["sel_row"] = 0
         render_sheet()
-
-    async def _sheet_save() -> None:
-        await _pull_sheet_state()
-        rows = _sheet_rows()
-        if not any(cell.strip() for row in rows for cell in row):
-            # 空表格保存会把备忘录整段覆盖成表头，直接拦下避免误清空手写记录
-            sheet_dlg.close()
-            ui.notify("表格还是空的，未改动备忘录", type="warning")
-            return
-        for col in _sheet_cols():
-            if not str(col.get("name") or "").strip():
-                col["name"] = "新列"
-        text = memo_sheet_to_text(sheet_state["data"])
-        memo_text["value"] = text
-        _cancel_memo_task()
-        try:
-            memo_area.set_value(text)
-        except Exception:
-            logger.debug("回写备忘录输入框失败", exc_info=True)
-        await asyncio.to_thread(
-            state_cache.update_settings,
-            workdir,
-            **{memo_field: text, _MEMO_SHEET_FIELD: sheet_state["data"]},
-        )
-        sheet_dlg.close()
-        ui.notify("已保存到备忘录", type="positive")
+        _schedule_sheet_save()
 
     with (
         ui.dialog().props("transition-show=fade transition-hide=fade") as sheet_dlg,
@@ -2477,13 +2470,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ).props("flat dense color=negative")
         ui.label(
             "点表头改字段名；拖表头右边缘调列宽；表格超宽可左右滑动。"
-            "保存会用表格内容覆盖上方输入框。"
+            "改动会自动保存，与上方输入框互不影响。"
         ).classes("text-xs text-gray-500")
         with ui.element("div").classes("rc-sheet-wrap"):
             sheet_refs["body"] = ui.element("div").classes("w-full")
-        with ui.row().classes("w-full justify-end"):
-            ui.button("取消", on_click=sheet_dlg.close).props("flat")
-            ui.button("保存", on_click=_sheet_save).props("color=primary")
+
+    # 关闭弹窗时补一次保存：拖拽列宽只在浏览器端暂存，不落盘会丢
+    sheet_dlg.on("hide", lambda _e: _flush_sheet_save())
 
     def open_sheet_dialog() -> None:
         render_sheet()
