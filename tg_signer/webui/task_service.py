@@ -99,6 +99,20 @@ class LeaseSession:
         """等待方轮询：排到该账号队首且账号空闲时授予租约。"""
         return account_queue.poll(self.task_id, account)
 
+    def request_all_or_none(self, accounts: Iterable[str]) -> Tuple[bool, List[str]]:
+        """批量申请：要么全部授予，要么一个都不授予。
+
+        被占用账号仍会登记等待条目，已空闲的部分立刻放回：整轮持有全部账号
+        的任务排队期间不占账号，避免其它任务被排队中的任务堵住。
+        """
+        return account_queue.request_all_or_none(
+            self.task_id,
+            self.task_name,
+            self.task_type,
+            accounts,
+            max_entries=self.queue_cap,
+        )
+
     def try_acquire(self, account: str) -> bool:
         """单账号非阻塞申请：立即授予或已在队首时返回 True。
 

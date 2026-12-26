@@ -761,20 +761,17 @@ def _build_dashboard(container) -> None:
                         value="，".join(skip_keywords),
                         placeholder="如：嫩妹币，仅限新用户",
                     ).classes("w-full")
-                    # 中奖消息过滤文本（全局）：中奖私信整段文本匹配，按行分隔
+                    # 中奖消息过滤文本（全局）：中奖私信正文命中任一条即跳过
                     ui.label("中奖消息过滤文本").classes("text-lg font-semibold mt-2")
                     ui.label(
                         "中奖扫描时，私信正文包含任一文本即跳过："
-                        "不转发、不推送、不入消息中心（按行分隔，保留逗号等标点）。"
+                        "不转发、不推送、不入消息中心（逗号分隔，留空不过滤）。"
                     ).classes("text-xs text-gray-500")
-                    win_filter_texts_input = (
-                        ui.textarea(
-                            label="中奖过滤文本（每行一条）",
-                            value="\n".join(win_filter_texts),
-                        )
-                        .classes("w-full")
-                        .props("autogrow")
-                    )
+                    win_filter_texts_input = ui.input(
+                        label="中奖过滤文本（逗号分隔）",
+                        value="，".join(win_filter_texts),
+                        placeholder="如：鼠来运转，灯笼喵",
+                    ).classes("w-full")
                     # 双向账号跳过关键字（全局）：仅对标记为「双向」的账号生效
                     ui.label("双向账号跳过关键字").classes("text-lg font-semibold mt-2")
                     ui.label(
@@ -814,7 +811,7 @@ def _build_dashboard(container) -> None:
                             "等待空位；0=不限。\n"
                             "跳过关键字：扫描到的帖子包含任一字符串时直接跳过、不参与"
                             "（逗号分隔，留空不过滤）。\n"
-                            "中奖过滤文本：按整段文本匹配（每行一条，保留逗号等标点），"
+                            "中奖过滤文本：逗号分隔（中英文逗号均可），"
                             "中奖扫描时私信正文包含任一条即跳过——不转发、不推送、"
                             "不入消息中心；留空表示不过滤。\n"
                             "双向账号跳过关键字：仅对账户列表中标记「双向」的账号"

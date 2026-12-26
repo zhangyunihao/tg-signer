@@ -203,6 +203,31 @@ def request(
         return granted, queued
 
 
+def request_all_or_none(
+    task_id: str,
+    task_name: str,
+    task_type: str,
+    accounts: Iterable[str],
+    *,
+    max_entries: int = 0,
+) -> Tuple[bool, List[str]]:
+    """批量申请：要么一次性全部授予，要么一个都不授予。
+
+    整轮持有全部账号的任务（随机发言）用它申请：被占用的账号仍会登记
+    等待条目（保留 FIFO 排位），但已空闲的部分会立刻放回，避免「任务还在
+    排队却占着账号」把别的任务堵死。返回 ``(是否全部授予, 仍在等待的账号)``。
+    """
+    with _LOCK:
+        granted, queued = request(
+            task_id, task_name, task_type, accounts, max_entries=max_entries
+        )
+        if not queued:
+            return True, []
+        if granted:
+            release(task_id, granted)
+        return False, queued
+
+
 def poll(task_id: str, account: str) -> bool:
     """等待方轮询：排在该账号队首且账号空闲时授予租约并返回 True。"""
     with _LOCK:

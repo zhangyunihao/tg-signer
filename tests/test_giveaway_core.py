@@ -5019,6 +5019,32 @@ def test_check_win_message_skips_win_filter_texts(tmp_path):
     assert len([e for e in events if e.get("type") == "win"]) == 1
 
 
+def test_win_filter_texts_split_by_comma_and_skip(tmp_path):
+    """过滤文本按逗号拆成多条：正文命中任一 token 即跳过（不要求整行原文）。"""
+    import asyncio
+
+    from tg_signer.webui.giveaway import _split_filter_texts
+
+    engine, _state = _engine(tmp_path)
+    engine.win_filter_texts = tuple(
+        _split_filter_texts("新猫鼠王国迎来一年一度的福运庆典，灯笼喵")
+    )
+    assert engine.win_filter_texts == ("新猫鼠王国迎来一年一度的福运庆典", "灯笼喵")
+    client = FakeClient(bot_users={"RealSaberBot"})
+    events: list = []
+    engine.on_event = events.append
+    text = (
+        "🎊 恭喜您中奖了 🎊\n"
+        "中奖奖品： 灯笼喵\n"
+        "抽奖说明： 新春将至，猫鼠王国迎来一年一度的福运庆典。"
+    )
+    asyncio.run(
+        engine._check_win_message("acc", client, "RealSaberBot", _msg(text=text, id=51))
+    )
+    assert client.forwarded == []
+    assert events == []
+
+
 def test_win_alert_text_keeps_prize_when_over_limit():
     """超长中奖私信按上限截断，但奖品行必须保留。"""
     from tg_signer.giveaway_parsing import WIN_ALERT_TEXT_MAX, win_alert_text
@@ -5580,22 +5606,27 @@ def test_giveaway_runner_reads_skip_keywords_from_store(tmp_path, monkeypatch):
 
 
 def test_win_filter_texts_setting_roundtrip(tmp_path):
-    """中奖消息过滤文本（全局设置）：默认空，按行读写、清空即不过滤。"""
+    """中奖消息过滤文本（全局设置）：按逗号读写、默认空、清空即不过滤。"""
     from tg_signer.webui.giveaway import (
         load_win_filter_texts,
         save_win_filter_texts,
     )
 
     assert load_win_filter_texts(tmp_path) == []
-    # 整行保留标点：含中文逗号的整段文案不会被拆成多个关键字
+    # 一行内用逗号写多条：中英文逗号都作为分隔符，去空去重
     save_win_filter_texts(
         tmp_path,
-        "恭喜您中奖了，加群领红包。\n活动一\n活动一",
+        "鼠来运转，灯笼喵,灯笼喵\n活动一，活动二",
     )
     assert load_win_filter_texts(tmp_path) == [
-        "恭喜您中奖了，加群领红包。",
+        "鼠来运转",
+        "灯笼喵",
         "活动一",
+        "活动二",
     ]
+    # 旧版按行保存的整段值：读时同样按逗号再拆一次
+    save_win_filter_texts(tmp_path, ["恭喜您中奖了，加群领红包。"])
+    assert load_win_filter_texts(tmp_path) == ["恭喜您中奖了", "加群领红包。"]
     # 显式清空 = 不再过滤
     save_win_filter_texts(tmp_path, "")
     assert load_win_filter_texts(tmp_path) == []

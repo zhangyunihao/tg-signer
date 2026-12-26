@@ -368,3 +368,33 @@ async def test_db_locked_retry_can_be_stopped(monkeypatch):
 
     assert attempts == ["acc"]
     assert any("随机发言已停止" in line for line in logs)
+
+
+@pytest.mark.asyncio
+async def test_queued_accounts_are_not_held_while_waiting():
+    """排队中的随机发言不能占住已空闲的账号。
+
+    原先逐个等账号会把先拿到的账号一直攥在手里，别的任务显示「排队中」的
+    同时账号被它占用，两边互相等对方的账号，账号长时间停在「排队中」。
+    """
+    aq.reset()
+    aq.request("other-task", "其它任务", "自动抽奖", ["acc2"])
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+    logs: list[str] = []
+
+    task = asyncio.create_task(engine._acquire_accounts(["acc1", "acc2"], logs.append))
+    for _ in range(100):
+        if engine._queue_text:
+            break
+        await asyncio.sleep(0.01)
+
+    # acc2 仍被其它任务占用：随机发言进入排队，但不得占住空闲的 acc1
+    assert engine._queue_text
+    assert aq.blocked_by("acc1") is None
+
+    # 其它任务释放 acc2 后，随机发言一次性拿齐两个账号
+    aq.release("other-task", ["acc2"])
+    assert await asyncio.wait_for(task, timeout=5) is True
+    assert aq.blocked_by("acc1") and aq.blocked_by("acc2")
+    aq.reset()

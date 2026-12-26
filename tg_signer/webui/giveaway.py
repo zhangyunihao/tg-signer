@@ -1208,16 +1208,21 @@ def save_post_skip_keywords(workdir, keywords) -> None:
 
 
 def _split_filter_texts(raw) -> List[str]:
-    """按行拆分过滤文本：整行保留（含逗号等标点），去空行去重。"""
+    """按逗号拆分过滤文本：一行内可写多条，命中任一条即跳过。
+
+    中英文逗号均作为分隔符；为兼容旧版按行存储的值，先按行拆分再按逗号
+    拆分，最终得到去空、去重的文本列表。
+    """
     if isinstance(raw, str):
         parts = raw.splitlines()
     else:
         parts = list(raw or [])
     cleaned: List[str] = []
     for item in parts:
-        text = str(item).strip()
-        if text and text not in cleaned:
-            cleaned.append(text)
+        for token in re.split(r"[,，]+", str(item)):
+            text = token.strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
     return cleaned
 
 

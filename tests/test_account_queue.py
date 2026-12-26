@@ -47,6 +47,24 @@ def test_zero_limit_means_unlimited():
     assert aq.waiting_count() == 1
 
 
+def test_request_all_or_none_releases_partial_grants():
+    """拿不齐时立刻放回已空闲的账号，只为被占用账号保留排队条目。"""
+    aq.request("t1", "任务A", "签到", ["b"])
+
+    ok, queued = aq.request_all_or_none("t2", "任务B", "随机发言", ["a", "b"])
+    assert ok is False
+    assert queued == ["b"]
+    # a 已经空闲却被批量申请摸到：必须放回，不能占着它把别的任务堵死
+    assert aq.blocked_by("a") is None
+    assert aq.waiting_count() == 1
+
+    aq.release("t1", ["b"])
+    ok, queued = aq.request_all_or_none("t2", "任务B", "随机发言", ["a", "b"])
+    assert ok is True and queued == []
+    assert aq.blocked_by("a") == "任务B（随机发言）"
+    assert aq.blocked_by("b") == "任务B（随机发言）"
+
+
 def test_cancel_and_release_clear_all_task_entries():
     aq.request("t1", "任务A", "签到", ["a"])
     aq.request("t2", "任务B", "抽奖", ["a", "b"])

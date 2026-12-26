@@ -705,21 +705,41 @@ class RandomChatEngine:
     async def _acquire_accounts(
         self, accounts: List[str], log: Callable[[str], None]
     ) -> bool:
-        """整轮持有全部账号：任一账号被其它任务占用则排队等待。"""
+        """整轮持有全部账号：所有账号同时空闲才一起拿齐租约。
+
+        原先逐个 ``lease.wait`` 会把先拿到的账号一直攥在手里：任务显示
+        「排队中」，却已经占住了别的任务要用的账号，两边互相等对方的账号，
+        账号就会长时间停在「排队中」不开始。这里改为一次性申请，拿不齐就
+        把已拿到的放回，等待期间不占用任何账号（队列排位仍保留）。
+        """
         lease = self._lease_session()
-        for account in accounts:
-            ok = await lease.wait(
-                account,
-                should_stop=lambda: self._stop.is_set(),
-                on_wait=lambda text, a=account: self._set_queue_text(
-                    f"{text}（{a}）", log
-                ),
-            )
-            if not ok:
+        announced = False
+        while True:
+            if self._stop.is_set():
                 lease.release_all()
                 return False
-        self._queue_text = ""
-        return True
+            try:
+                ok, queued = lease.request_all_or_none(list(accounts))
+            except task_service.QueueLimitError:
+                # 队列条目已满：不登记等待，稍后重试，避免任务直接失败
+                if not announced:
+                    announced = True
+                    self._set_queue_text("排队中：等待账号空闲（队列已满）", log)
+                await asyncio.sleep(1.0)
+                continue
+            if ok:
+                self._queue_text = ""
+                return True
+            if not announced:
+                announced = True
+                holder = next(
+                    (h for h in (lease.blocked_by(a) for a in queued) if h), ""
+                )
+                text = f"排队中：等待 {len(queued)} 个账号空闲"
+                if holder:
+                    text += f"（{holder}）"
+                self._set_queue_text(text, log)
+            await asyncio.sleep(1.0)
 
     async def _wait_group_slot(
         self, lock: asyncio.Lock, account: str, log: Callable[[str], None]
@@ -861,6 +881,9 @@ class RandomChatEngine:
         )
         if on_finish is not None:
             self._task.add_done_callback(lambda _t: on_finish())
+        # 任务提前被取消/异常退出时也要归还账号租约，否则账号会一直被这个
+        # 已结束的任务占用，其它任务的对应账号永远排队
+        self._task.add_done_callback(lambda _t: self._lease_session().release_all())
         # 任务收尾（自然跑完/停止/异常退出）统一补一次落盘，因此运行期间
         # 只有「攒够一批」才会写盘
         self._task.add_done_callback(lambda _t: self._schedule_recent_flush())

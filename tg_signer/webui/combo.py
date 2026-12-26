@@ -681,6 +681,16 @@ def combo_sub_expected_accounts(run: dict, label: str) -> list[str]:
     return list(dict.fromkeys(a for a in accounts if a))
 
 
+def _account_queue_holder(account: str) -> str:
+    """占用该账号的任务展示文本（无占用/读取失败返回空串）。"""
+    try:
+        from tg_signer.webui import task_service
+
+        return task_service.TaskService.blocked_by(account) or ""
+    except Exception:
+        return ""
+
+
 def combo_cell_status(run: dict, acc: str, label: str) -> str:
     """某账号在某子任务上的状态：有明细按明细，否则区分「排队中」与「未开始」。"""
     rows = [
@@ -3117,7 +3127,10 @@ class ComboTaskBlock:
                     text = f"第 {finished[-1] + 1}/{total} 步已结束，准备下一个"
                 elif acc in waiting_set:
                     status = "排队中"
-                    text = "排队中，等待账号空闲"
+                    holder = _account_queue_holder(acc)
+                    text = (
+                        f"排队中，等待 {holder}" if holder else "排队中，等待账号空闲"
+                    )
                 elif acc in pending_set:
                     status = "排队中"
                     text = "排队中，等待并发槽释放"
