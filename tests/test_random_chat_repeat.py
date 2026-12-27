@@ -371,30 +371,89 @@ async def test_db_locked_retry_can_be_stopped(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_queued_accounts_are_not_held_while_waiting():
-    """排队中的随机发言不能占住已空闲的账号。
-
-    原先逐个等账号会把先拿到的账号一直攥在手里，别的任务显示「排队中」的
-    同时账号被它占用，两边互相等对方的账号，账号长时间停在「排队中」。
-    """
+async def test_busy_account_does_not_block_free_accounts(monkeypatch):
+    """只等被占用的账号：空闲账号先发，被占用的账号空闲后再加入本轮。"""
     aq.reset()
     aq.request("other-task", "其它任务", "自动抽奖", ["acc2"])
-    engine = random_chat.RandomChatEngine()
-    engine._stop = asyncio.Event()
+    started: list[str] = []
+    acc1_started = asyncio.Event()
+    both_done = asyncio.Event()
     logs: list[str] = []
 
-    task = asyncio.create_task(engine._acquire_accounts(["acc1", "acc2"], logs.append))
+    monkeypatch.setattr(
+        random_chat, "get_client", lambda name, workdir=None: FakeClient(name)
+    )
+
+    async def fake_safe_disconnect(client):
+        return None
+
+    monkeypatch.setattr(random_chat, "safe_disconnect", fake_safe_disconnect)
+
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+
+    async def fake_account_loop(
+        client, account, chat_id, interval, log, delete_after, total_count
+    ):
+        started.append(account)
+        engine.progress[account] = 1
+        if account == "acc1":
+            acc1_started.set()
+        if len(started) >= 2:
+            both_done.set()
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(engine, "_account_loop", fake_account_loop)
+    task = asyncio.create_task(
+        engine._loop(["acc1", "acc2"], 123, 1, Path("."), logs.append, 0, 1)
+    )
+    engine._task = task
+    try:
+        await asyncio.wait_for(acc1_started.wait(), timeout=5)
+        # acc1 空闲立即开跑并持有租约；acc2 仍被其它任务占用，只等它
+        assert started == ["acc1"]
+        assert aq.blocked_by("acc1") is not None
+        assert aq.blocked_by("acc2") == "其它任务（自动抽奖）"
+        assert engine.queued is False
+        assert engine.progress_text().startswith("运行中")
+        assert "等待 1 个账号空闲" in engine.progress_text()
+
+        aq.release("other-task", ["acc2"])
+        await asyncio.wait_for(both_done.wait(), timeout=5)
+        await asyncio.wait_for(task, timeout=5)
+
+        assert started == ["acc1", "acc2"]
+        assert aq.blocked_by("acc1") is None
+        assert aq.blocked_by("acc2") is None
+        assert any("加入本轮发言" in line for line in logs)
+    finally:
+        if not task.done():
+            engine._stop.set()
+            await asyncio.wait_for(task, timeout=5)
+        engine._task = None
+        aq.reset()
+
+
+@pytest.mark.asyncio
+async def test_acquire_account_waits_fifo_and_cancels_on_stop():
+    """单账号租约等待：被占用时登记排队，停止时取消等待条目。"""
+    aq.reset()
+    aq.request("other-task", "其它任务", "签到", ["acc"])
+    engine = random_chat.RandomChatEngine()
+    engine._stop = asyncio.Event()
+    engine._lease = ts.TaskService.session(
+        "random_chat|test-acquire", "随机发言", ts.TaskService.TASK_RANDOM_CHAT
+    )
+    logs: list[str] = []
+    task = asyncio.create_task(engine._acquire_account("acc", logs.append))
     for _ in range(100):
         if engine._queue_text:
             break
         await asyncio.sleep(0.01)
-
-    # acc2 仍被其它任务占用：随机发言进入排队，但不得占住空闲的 acc1
     assert engine._queue_text
-    assert aq.blocked_by("acc1") is None
-
-    # 其它任务释放 acc2 后，随机发言一次性拿齐两个账号
-    aq.release("other-task", ["acc2"])
-    assert await asyncio.wait_for(task, timeout=5) is True
-    assert aq.blocked_by("acc1") and aq.blocked_by("acc2")
+    assert aq.waiting_count() == 1
+    engine._stop.set()
+    assert await asyncio.wait_for(task, timeout=5) is False
+    assert aq.waiting_count() == 0
+    assert aq.blocked_by("acc") == "其它任务（签到）"
     aq.reset()

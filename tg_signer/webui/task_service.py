@@ -152,6 +152,10 @@ class LeaseSession:
         """任务结束/停止/失败：释放全部租约并取消尚未轮到的等待条目。"""
         account_queue.release_all(self.task_id)
 
+    def cancel_waiting(self, account: str) -> bool:
+        """取消本任务对单个账号的等待条目（不释放已持有的租约）。"""
+        return account_queue.cancel(self.task_id, [account]) > 0
+
     def blocked_by(self, account: str) -> Optional[str]:
         """返回占用该账号的任务展示文本（无占用返回 None）。"""
         return account_queue.blocked_by(account)

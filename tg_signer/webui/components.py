@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from html import escape
+from itertools import count
 from typing import Callable, Optional, Sequence
 
 from nicegui import ui
@@ -31,6 +32,25 @@ LOG_AREA_STYLE = "max-height: 320px"
 
 # 停止任务时先展示的过渡状态，避免用户重复点击
 STOPPING_STATUS = "停止中"
+
+# 日志面板实例编号：用于把全屏筛选栏与对应日志区关联起来
+_LOG_PANEL_SEQ = count(1)
+
+
+def _log_search_html(panel_id: int) -> str:
+    """全屏日志筛选栏：关键词输入 + 匹配计数 + 上一个/下一个。"""
+    return (
+        f'<div class="tgs-log-search-inner" data-log-panel="{panel_id}">'
+        '<input type="search" class="tgs-log-search-input" '
+        'placeholder="筛选日志关键词" autocomplete="off" spellcheck="false" '
+        'aria-label="筛选日志关键词" />'
+        '<span class="tgs-log-search-count" aria-live="polite"></span>'
+        '<button type="button" class="tgs-log-search-btn" data-dir="prev" '
+        'title="上一个（Shift+Enter）" aria-label="上一个">上一个</button>'
+        '<button type="button" class="tgs-log-search-btn" data-dir="next" '
+        'title="下一个（Enter）" aria-label="下一个">下一个</button>'
+        "</div>"
+    )
 
 
 def classify_log_line(line: str) -> str:
@@ -45,31 +65,41 @@ def classify_log_line(line: str) -> str:
     return "text-gray-800"
 
 
-def apply_log_fullscreen(target, active: bool, exit_button=None) -> None:
-    """把日志容器切换为铺满视口的全屏态，并显隐右上角退出按钮。
+def apply_log_fullscreen(
+    target, active: bool, exit_button=None, search_bar=None
+) -> None:
+    """把日志容器切换为铺满视口的全屏态，并显隐退出按钮与筛选栏。
 
     ``target`` 为日志区本身（ui.log / scroll_area / column 均可），
-    ``exit_button`` 为退出全屏的悬浮按钮（可为 None）。
+    ``exit_button`` 为退出全屏的悬浮按钮（可为 None），
+    ``search_bar`` 为全屏筛选栏（可为 None）。
     """
     if active:
         target.classes(add="tgs-page-log-fullscreen")
         if exit_button is not None:
             exit_button.classes(add="tgs-log-exit-visible")
+        if search_bar is not None:
+            search_bar.classes(add="tgs-log-search-visible")
     else:
         target.classes(remove="tgs-page-log-fullscreen")
         if exit_button is not None:
             exit_button.classes(remove="tgs-log-exit-visible")
+        if search_bar is not None:
+            search_bar.classes(remove="tgs-log-search-visible")
     target.update()
     if exit_button is not None:
         exit_button.update()
+    if search_bar is not None:
+        search_bar.update()
 
 
 class LogFullscreen:
     """页面内嵌日志区的全屏切换状态机（各页面复用同一套 CSS 与行为）。"""
 
-    def __init__(self, target, exit_button=None) -> None:
+    def __init__(self, target, exit_button=None, search_bar=None) -> None:
         self.target = target
         self.exit_button = exit_button
+        self.search_bar = search_bar
         self.active = False
 
     def toggle(self) -> bool:
@@ -78,7 +108,9 @@ class LogFullscreen:
 
     def apply(self, active: bool) -> None:
         self.active = bool(active)
-        apply_log_fullscreen(self.target, self.active, self.exit_button)
+        apply_log_fullscreen(
+            self.target, self.active, self.exit_button, self.search_bar
+        )
 
 
 def exit_fullscreen_button(on_click) -> ui.button:
@@ -217,10 +249,17 @@ class LogPanel:
                 ui.label(empty_text).classes("text-sm text-gray-500")
 
         self.fullscreen = None
+        self._search_bar = None
         if fullscreen:
             target = self.scroll if mode == "lines" else self.body
+            panel_id = next(_LOG_PANEL_SEQ)
+            # 给日志区打上面板编号类名，筛选栏脚本据此找到当前全屏的日志区
+            target.classes(add=f"tgs-log-panel-{panel_id}")
             self._exit_btn = exit_fullscreen_button(self.toggle_fullscreen)
-            self.fullscreen = LogFullscreen(target, self._exit_btn)
+            self._search_bar = ui.html(_log_search_html(panel_id)).classes(
+                "tgs-log-search"
+            )
+            self.fullscreen = LogFullscreen(target, self._exit_btn, self._search_bar)
             self._fullscreen_btn.on_click(self.toggle_fullscreen)
 
         self.set_has_content(self._has_content)

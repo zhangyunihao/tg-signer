@@ -53,7 +53,7 @@ async def test_start_delay_only_applies_to_first_round(monkeypatch):
         waits.append(delay)
         return False  # 模拟等待结束
 
-    async def fake_acquire(accounts, log) -> bool:
+    async def fake_acquire(account, log) -> bool:
         return True
 
     async def fake_connect(accounts, session_dir, log):
@@ -69,7 +69,7 @@ async def test_start_delay_only_applies_to_first_round(monkeypatch):
         return False
 
     engine._wait_start_delay = fake_wait  # type: ignore[method-assign]
-    engine._acquire_accounts = fake_acquire  # type: ignore[method-assign]
+    engine._acquire_account = fake_acquire  # type: ignore[method-assign]
     engine._connect_all = fake_connect  # type: ignore[method-assign]
     engine._account_loop = fake_account_loop  # type: ignore[method-assign]
     engine._wait_next_round = fake_next_round  # type: ignore[method-assign]

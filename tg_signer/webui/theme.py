@@ -1070,7 +1070,433 @@ MOBILE_DESIGN_CSS = """
 </style>
 """
 
-MOBILE_DESIGN_CSS = _compact(MOBILE_DESIGN_CSS)
+# 日志全屏筛选栏：全屏时在日志区顶部显示关键词输入 + 匹配计数 + 上一个/下一个，
+# 客户端脚本在日志区文本节点内高亮命中片段并滚动到当前命中项，实时日志更新后自动重算。
+_LOG_SEARCH_ASSETS = """
+<style>
+.tgs-log-search { display: none !important; }
+.tgs-log-search.tgs-log-search-visible {
+    display: block !important;
+    position: fixed;
+    top: 18px;
+    left: 26px;
+    right: 64px;
+    z-index: 9002;
+}
+.tgs-log-search-inner {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: #ffffff;
+    border: 1px solid #d5dbe5;
+    border-radius: 10px;
+    box-shadow: 0 2px 10px rgba(16, 24, 40, 0.14);
+}
+.tgs-log-search-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid #d5dbe5;
+    border-radius: 8px;
+    background: #f8fafc;
+    font-size: 13px;
+    color: #111827;
+    outline: none;
+}
+.tgs-log-search-input:focus {
+    border-color: #1976d2;
+    background: #ffffff;
+}
+.tgs-log-search-input::-webkit-search-cancel-button { cursor: pointer; }
+.tgs-log-search-count {
+    flex: 0 0 auto;
+    min-width: 42px;
+    text-align: center;
+    font-size: 12px;
+    color: #5b6675;
+    white-space: nowrap;
+}
+.tgs-log-search-btn {
+    flex: 0 0 auto;
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid #d5dbe5;
+    border-radius: 8px;
+    background: #f8fafc;
+    color: #374151;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.tgs-log-search-btn:active { background: #e9f1fd; }
+/* 全屏日志区铺满视口，顶部给筛选栏留出空间，避免首行日志被遮挡；
+   独立页面（频道统计等）未引入主控台样式时也能正常全屏 */
+.tgs-page-log-fullscreen {
+    position: fixed !important;
+    inset: 12px !important;
+    width: calc(100vw - 24px) !important;
+    height: calc(100vh - 24px) !important;
+    max-height: none !important;
+    z-index: 9000;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.18);
+    padding: 58px 8px 8px !important;
+}
+mark.tgs-log-hit {
+    background: #ffe57f;
+    color: inherit;
+    padding: 0;
+    border-radius: 2px;
+}
+mark.tgs-log-hit.tgs-log-hit-current {
+    background: #ff9800;
+    color: #1f2937;
+    box-shadow: 0 0 0 2px rgba(255, 152, 0, 0.45);
+}
+@media (max-width: 640px) {
+    .tgs-log-search.tgs-log-search-visible {
+        top: 16px;
+        left: 20px;
+        right: 60px;
+    }
+    .tgs-log-search-input { height: 40px; font-size: 16px; }
+    .tgs-log-search-btn { height: 40px; min-width: 44px; padding: 0 6px; }
+    .tgs-page-log-fullscreen { padding-top: 66px !important; }
+}
+</style>
+<script>
+(function () {
+    if (window.__tgsLogSearchReady) { return; }
+    window.__tgsLogSearchReady = true;
+
+    function updateCount(state) {
+        if (!state.count) { return; }
+        var query = (state.query || '').trim();
+        var total = state.marks.length;
+        if (!query) {
+            state.count.textContent = '';
+        } else if (!total) {
+            state.count.textContent = '0/0';
+        } else {
+            state.count.textContent = (state.current + 1) + '/' + total;
+        }
+    }
+
+    function observeTarget(state) {
+        if (state.observer && state.target && state.active) {
+            state.observer.observe(state.target, {
+                childList: true,
+                subtree: true,
+                characterData: true
+            });
+        }
+    }
+
+    function unwrapMarks(target) {
+        if (!target) { return; }
+        var marks = target.querySelectorAll('mark.tgs-log-hit');
+        for (var i = 0; i < marks.length; i++) {
+            var mark = marks[i];
+            var parent = mark.parentNode;
+            if (!parent) { continue; }
+            parent.replaceChild(document.createTextNode(mark.textContent), mark);
+            parent.normalize();
+        }
+    }
+
+    function scrollToMark(state, index) {
+        var mark = state.marks[index];
+        if (!mark) { return; }
+        var scroller = mark.parentElement;
+        var stop = state.target;
+        while (scroller) {
+            var style = window.getComputedStyle(scroller);
+            if ((style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+                scroller.scrollHeight > scroller.clientHeight + 1) {
+                var markRect = mark.getBoundingClientRect();
+                var boxRect = scroller.getBoundingClientRect();
+                var offset = (markRect.top - boxRect.top) + scroller.scrollTop;
+                scroller.scrollTop = Math.max(
+                    0,
+                    offset - (scroller.clientHeight / 2) + (markRect.height / 2)
+                );
+                return;
+            }
+            if (scroller === stop) { break; }
+            scroller = scroller.parentElement;
+        }
+        if (mark.scrollIntoView) {
+            mark.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+    }
+
+    function applySearch(state, opts) {
+        opts = opts || {};
+        var target = state.target;
+        if (!target) { return; }
+        if (state.observer) { state.observer.disconnect(); }
+        var previous = state.current;
+        unwrapMarks(target);
+        state.marks = [];
+        state.current = -1;
+        var query = (state.query || '').trim();
+        if (query) {
+            var lower = query.toLowerCase();
+            var walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT, null);
+            var nodes = [];
+            var node;
+            while ((node = walker.nextNode())) {
+                if (node.nodeValue &&
+                    node.nodeValue.toLowerCase().indexOf(lower) !== -1) {
+                    nodes.push(node);
+                }
+            }
+            nodes.forEach(function (textNode) {
+                var value = textNode.nodeValue;
+                var lowerValue = value.toLowerCase();
+                var frag = document.createDocumentFragment();
+                var pos = 0;
+                var idx = lowerValue.indexOf(lower);
+                while (idx !== -1) {
+                    if (idx > pos) {
+                        frag.appendChild(document.createTextNode(value.slice(pos, idx)));
+                    }
+                    var mark = document.createElement('mark');
+                    mark.className = 'tgs-log-hit';
+                    mark.textContent = value.slice(idx, idx + lower.length);
+                    frag.appendChild(mark);
+                    pos = idx + lower.length;
+                    idx = lowerValue.indexOf(lower, pos);
+                }
+                if (pos < value.length) {
+                    frag.appendChild(document.createTextNode(value.slice(pos)));
+                }
+                if (textNode.parentNode) {
+                    textNode.parentNode.replaceChild(frag, textNode);
+                }
+            });
+            state.marks = Array.prototype.slice.call(
+                target.querySelectorAll('mark.tgs-log-hit')
+            );
+        }
+        var total = state.marks.length;
+        if (total > 0) {
+            if (opts.preserve && previous >= 0 && previous < total) {
+                state.current = previous;
+            } else {
+                state.current = 0;
+            }
+        }
+        state.marks.forEach(function (mark, i) {
+            mark.classList.toggle('tgs-log-hit-current', i === state.current);
+        });
+        updateCount(state);
+        if (opts.scroll && state.current >= 0) {
+            scrollToMark(state, state.current);
+        }
+        observeTarget(state);
+    }
+
+    function step(state, delta) {
+        var total = state.marks.length;
+        if (!total) { return; }
+        state.current = (state.current + delta + total) % total;
+        state.marks.forEach(function (mark, i) {
+            mark.classList.toggle('tgs-log-hit-current', i === state.current);
+        });
+        updateCount(state);
+        scrollToMark(state, state.current);
+    }
+
+    function refreshTarget(state) {
+        var inner = state.bar.querySelector('.tgs-log-search-inner');
+        var pid = inner ? inner.getAttribute('data-log-panel') : null;
+        var target = pid
+            ? document.querySelector(
+                '.tgs-page-log-fullscreen.tgs-log-panel-' + pid
+            )
+            : null;
+        if (target !== state.target) {
+            if (state.observer) { state.observer.disconnect(); }
+            state.target = target;
+            state.marks = [];
+            state.current = -1;
+        }
+        if (!state.observer) {
+            state.observer = new MutationObserver(function () {
+                if (!state.active || !state.target) { return; }
+                if (!(state.query || '').trim()) { return; }
+                if (state.reapplyTimer) { clearTimeout(state.reapplyTimer); }
+                state.reapplyTimer = setTimeout(function () {
+                    state.reapplyTimer = null;
+                    if (state.active && state.target) {
+                        applySearch(state, { preserve: true, scroll: false });
+                    }
+                }, 150);
+            });
+        }
+        return target;
+    }
+
+    function setupBar(bar) {
+        if (bar.__tgsLogSearch) { return; }
+        var input = bar.querySelector('.tgs-log-search-input');
+        if (!input) { return; }
+        var state = {
+            bar: bar,
+            input: input,
+            count: bar.querySelector('.tgs-log-search-count'),
+            target: null,
+            marks: [],
+            current: -1,
+            query: '',
+            active: false,
+            observer: null,
+            reapplyTimer: null
+        };
+        bar.__tgsLogSearch = state;
+
+        var applyNow = function (opts) {
+            state.query = input.value || '';
+            if (!state.active) { return; }
+            refreshTarget(state);
+            applySearch(state, opts || { reset: true, scroll: true });
+        };
+
+        var composing = false;
+        input.addEventListener('compositionstart', function () { composing = true; });
+        input.addEventListener('compositionend', function () {
+            composing = false;
+            applyNow({ reset: true, scroll: true });
+        });
+        input.addEventListener('input', function (ev) {
+            if (composing || (ev && ev.isComposing)) { return; }
+            applyNow({ reset: true, scroll: true });
+        });
+        input.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                if (state.marks.length === 0) {
+                    applyNow({ reset: true, scroll: true });
+                } else {
+                    step(state, ev.shiftKey ? -1 : 1);
+                }
+            } else if (ev.key === 'Escape') {
+                ev.preventDefault();
+                input.value = '';
+                applyNow({ reset: true, scroll: true });
+            }
+        });
+        bar.addEventListener('click', function (ev) {
+            var btn = ev.target && ev.target.closest
+                ? ev.target.closest('.tgs-log-search-btn')
+                : null;
+            if (!btn) { return; }
+            ev.preventDefault();
+            if (state.marks.length === 0) {
+                applyNow({ reset: true, scroll: true });
+            } else {
+                step(state, btn.getAttribute('data-dir') === 'prev' ? -1 : 1);
+            }
+        });
+
+        var sync = function () {
+            var visible = bar.classList.contains('tgs-log-search-visible');
+            if (visible === state.active) { return; }
+            state.active = visible;
+            if (visible) {
+                state.query = input.value || '';
+                var retries = 0;
+                var tryEnter = function () {
+                    if (!state.active) { return; }
+                    if (!refreshTarget(state)) {
+                        if (retries < 10) {
+                            retries += 1;
+                            setTimeout(tryEnter, 80);
+                        }
+                        return;
+                    }
+                    if (state.query.trim()) {
+                        applySearch(state, { reset: true, scroll: false });
+                    }
+                };
+                tryEnter();
+                if (window.innerWidth > 640) {
+                    setTimeout(function () {
+                        try { input.focus(); } catch (err) { /* ignore */ }
+                    }, 60);
+                }
+            } else {
+                if (state.reapplyTimer) {
+                    clearTimeout(state.reapplyTimer);
+                    state.reapplyTimer = null;
+                }
+                if (state.observer) { state.observer.disconnect(); }
+                unwrapMarks(state.target);
+                state.marks = [];
+                state.current = -1;
+                updateCount(state);
+            }
+        };
+
+        new MutationObserver(sync).observe(bar, {
+            attributes: true,
+            attributeFilter: ['class']
+        });
+        sync();
+    }
+
+    function initPendingBars() {
+        var bars = document.querySelectorAll('.tgs-log-search');
+        for (var i = 0; i < bars.length; i++) {
+            if (bars[i].__tgsLogSearch) { continue; }
+            setupBar(bars[i]);
+        }
+    }
+
+    // 页面元素动态创建：监听新增节点，发现筛选栏即绑定（未全屏的栏也先绑定，
+    // 这样进入全屏时 class 变化能立即被 MutationObserver 捕获）
+    var scanTimer = null;
+    var scheduleScan = function () {
+        if (scanTimer) { return; }
+        scanTimer = setTimeout(function () {
+            scanTimer = null;
+            initPendingBars();
+        }, 50);
+    };
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', scheduleScan);
+    } else {
+        scheduleScan();
+    }
+    new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+            var added = mutations[i].addedNodes;
+            if (!added || !added.length) { continue; }
+            for (var j = 0; j < added.length; j++) {
+                var node = added[j];
+                if (node.nodeType !== 1) { continue; }
+                if (node.classList && node.classList.contains('tgs-log-search')) {
+                    scheduleScan();
+                    return;
+                }
+                if (node.querySelector && node.querySelector('.tgs-log-search')) {
+                    scheduleScan();
+                    return;
+                }
+            }
+        }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+</script>
+"""
+MOBILE_DESIGN_CSS = _compact(MOBILE_DESIGN_CSS) + _LOG_SEARCH_ASSETS
 
 
 # 备忘录表格（Excel 式）：表头即字段名，列宽可拖、超宽横向滚动。
@@ -1097,8 +1523,8 @@ MEMO_SHEET_CSS = """
     border-bottom: 1px solid var(--tgs-line, #e3e8f0);
 }
 .rc-sheet-hd { background: var(--tgs-surface-soft, #f7f9fc); }
+/* 选中行/列：聚焦任一单元格时高亮所在行列（表头聚焦时高亮表头行与该列） */
 .rc-sheet-cell--sel { background: var(--tgs-brand-soft, #e9f1fd); }
-/* 选中列：聚焦任一单元格时整列（含表头）高亮，删除列据此判断删哪一列 */
 .rc-sheet-cell--sel-col { background: var(--tgs-brand-soft, #e9f1fd); }
 .rc-sheet-hd.rc-sheet-cell--sel-col {
     box-shadow: inset 0 -2px 0 var(--tgs-brand, #1976d2);
@@ -1149,7 +1575,7 @@ MEMO_SHEET_CSS = """
 </style>
 <script>
 /* 备忘录表格交互：拖表头右边缘改列宽（宽度暂存 __rcSheetWidths，自动保存时回传），
-   聚焦单元格时高亮整行与整列，删除行/删除列时据此判断删哪一行列 */
+   聚焦单元格时按 data-r / data-c 高亮所在行列；删除/插入的选中位置由服务端记录 */
 (function () {
     if (window.__rcSheetReady) { return; }
     window.__rcSheetReady = true;
@@ -1200,32 +1626,12 @@ MEMO_SHEET_CSS = """
         var grid = input.closest('.rc-sheet');
         var cell = input.closest('.rc-sheet-cell');
         if (!grid || !cell) { return; }
-        var cells = Array.prototype.slice.call(grid.children);
-        var columns = (grid.style.gridTemplateColumns || '').trim().split(/\\s+/).length;
-        if (columns < 1) { columns = 1; }
-        var position = cells.indexOf(cell);
-        if (position < 0) { return; }
-        var rowIndex = Math.floor(position / columns);
-        var colIndex = position % columns;
-        // 列宽缓存与当前列数不一致时丢弃，避免增删列后旧宽度套到新表格上
-        if (window.__rcSheetWidths && window.__rcSheetWidths.length !== columns) {
-            window.__rcSheetWidths = null;
-        }
-        var rowStart = rowIndex * columns;
-        cells.forEach(function (item, pos) {
-            item.classList.toggle(
-                'rc-sheet-cell--sel',
-                pos >= rowStart && pos < rowStart + columns
-            );
-            // 整列高亮（表头行同样高亮），删除列时据此判断删哪一列
-            item.classList.toggle(
-                'rc-sheet-cell--sel-col',
-                pos % columns === colIndex
-            );
+        var col = cell.dataset.c;
+        var row = cell.dataset.r;
+        grid.querySelectorAll('.rc-sheet-cell').forEach(function (item) {
+            item.classList.toggle('rc-sheet-cell--sel-col', item.dataset.c === col);
+            item.classList.toggle('rc-sheet-cell--sel', item.dataset.r === row);
         });
-        // 表头行（第 0 行）不参与「删除行」，只有数据行需要记录
-        window.__rcSheetSelRow = rowIndex > 0 ? rowIndex - 1 : null;
-        window.__rcSheetSelCol = colIndex;
     });
 })();
 </script>

@@ -594,6 +594,10 @@ class RandomChatEngine:
         # 跨任务账号队列（start() 时填充）
         self._lease: Optional[task_service.LeaseSession] = None
         self._queue_text = ""
+        # 正在等待空闲的账号 -> 占用方描述：只等被占用的账号，其余账号先发
+        self._waiting: Dict[str, str] = {}
+        # 本轮是否已有账号拿到租约开始执行（区分整任务排队与部分账号运行中）
+        self._round_started: bool = False
 
     def _pick_text(self) -> str:
         """从语库中抽取一条，避开最近 RECENT_WINDOW 次已抽到的条目
@@ -724,8 +728,8 @@ class RandomChatEngine:
 
     @property
     def queued(self) -> bool:
-        """排队等待账号中（尚未开始本轮发言），可直接停止并删除任务。"""
-        return self.running and bool(self._queue_text)
+        """整任务还在等账号（尚无账号开始本轮发言），可直接停止并删除任务。"""
+        return self.running and not self._round_started and bool(self._queue_text)
 
     def _set_queue_text(self, text: str, log: Callable[[str], None]) -> None:
         """记录排队状态；同一轮只提示一次，避免刷屏。"""
@@ -733,7 +737,27 @@ class RandomChatEngine:
             return
         self._queue_text = text
         if text:
-            log(f"{datetime.now():%H:%M:%S} {text}，账号空闲后自动开始本轮发言")
+            tail = (
+                "其余账号继续发言"
+                if self._round_started
+                else "账号空闲后自动开始本轮发言"
+            )
+            log(f"{datetime.now():%H:%M:%S} {text}，{tail}")
+
+    def _refresh_queue_text(self, log: Callable[[str], None]) -> None:
+        """按当前等待账号集合刷新排队提示文案。"""
+        if not self._waiting:
+            self._set_queue_text("", log)
+            return
+        if any(holder == "队列已满" for holder in self._waiting.values()):
+            self._set_queue_text("排队中：等待账号空闲（队列已满）", log)
+            return
+        names = sorted(self._waiting)
+        text = f"排队中：等待 {len(names)} 个账号空闲"
+        holder = next((self._waiting[a] for a in names if self._waiting[a]), "")
+        if holder:
+            text += f"（{holder}）"
+        self._set_queue_text(text, log)
 
     def _lease_session(self) -> task_service.LeaseSession:
         """取本轮的租约会话；未在 start() 中填充时按实例 id 兜底创建。"""
@@ -745,43 +769,48 @@ class RandomChatEngine:
             )
         return self._lease
 
-    async def _acquire_accounts(
-        self, accounts: List[str], log: Callable[[str], None]
-    ) -> bool:
-        """整轮持有全部账号：所有账号同时空闲才一起拿齐租约。
+    async def _acquire_account(self, account: str, log: Callable[[str], None]) -> bool:
+        """等待单个账号空闲并取得租约；停止或到达本轮截止时间返回 False。
 
-        原先逐个 ``lease.wait`` 会把先拿到的账号一直攥在手里：任务显示
-        「排队中」，却已经占住了别的任务要用的账号，两边互相等对方的账号，
-        账号就会长时间停在「排队中」不开始。这里改为一次性申请，拿不齐就
-        把已拿到的放回，等待期间不占用任何账号（队列排位仍保留）。
+        只等待被占用的账号，空闲账号由各自的协程立即取得租约开始发言，
+        不再要求整轮账号同时空闲。
         """
         lease = self._lease_session()
-        announced = False
         while True:
             if self._stop.is_set():
-                lease.release_all()
+                lease.cancel_waiting(account)
+                if self._waiting.pop(account, None) is not None:
+                    self._refresh_queue_text(log)
+                return False
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                self._stop.set()
+                lease.cancel_waiting(account)
+                if self._waiting.pop(account, None) is not None:
+                    self._refresh_queue_text(log)
+                log(
+                    f"{datetime.now():%H:%M:%S} [超时] {account} 等待账号空闲达到 "
+                    f"{self.MAX_RUNTIME_SECONDS // 60} 分钟上限，自动停止等待"
+                )
                 return False
             try:
-                ok, queued = lease.request_all_or_none(list(accounts))
+                granted, _queued = lease.request([account])
             except task_service.QueueLimitError:
                 # 队列条目已满：不登记等待，稍后重试，避免任务直接失败
-                if not announced:
-                    announced = True
-                    self._set_queue_text("排队中：等待账号空闲（队列已满）", log)
+                self._waiting[account] = "队列已满"
+                self._refresh_queue_text(log)
                 await asyncio.sleep(1.0)
                 continue
-            if ok:
-                self._queue_text = ""
+            if granted or lease.poll(account):
+                was_waiting = self._waiting.pop(account, None) is not None
+                self._refresh_queue_text(log)
+                if was_waiting:
+                    log(
+                        f"{datetime.now():%H:%M:%S} [开始] {account} 账号已空闲，加入本轮发言"
+                    )
                 return True
-            if not announced:
-                announced = True
-                holder = next(
-                    (h for h in (lease.blocked_by(a) for a in queued) if h), ""
-                )
-                text = f"排队中：等待 {len(queued)} 个账号空闲"
-                if holder:
-                    text += f"（{holder}）"
-                self._set_queue_text(text, log)
+            holder = lease.blocked_by(account) or ""
+            self._waiting[account] = holder
+            self._refresh_queue_text(log)
             await asyncio.sleep(1.0)
 
     async def _wait_group_slot(
@@ -823,25 +852,31 @@ class RandomChatEngine:
             return None
         if self._stopping:
             return "停止中"
-        if self._queue_text:
+        if self._queue_text and not self._round_started:
             return f"排队中 ({self._queue_text})"
         if self._group_wait:
-            return f"运行中 (等待本群其它账号发言：{self._group_wait})"
-        if self._lock_wait_until is not None:
+            detail = f"等待本群其它账号发言：{self._group_wait}"
+        elif self._lock_wait_until is not None:
             remain = max(0, int(self._lock_wait_until - time.monotonic()))
-            return f"运行中 (数据库占用 剩{remain}s后重试)"
-        if self._delay_until is not None:
+            detail = f"数据库占用 剩{remain}s后重试"
+        elif self._delay_until is not None:
             remain = max(0, int(self._delay_until - time.monotonic()))
-            return f"运行中 (启动前等待 剩{format_hms(remain)})"
-        if self._next_round_at is not None:
+            detail = f"启动前等待 剩{format_hms(remain)}"
+        elif self._next_round_at is not None:
             remain = max(0, int(self._next_round_at - time.monotonic()))
-            return f"运行中 (等待第{self._round + 1}轮 剩{remain}s)"
-        sent = sum(self.progress.values())
-        if self._rounds > 1:
-            return f"运行中 (第{self._round}/{self._rounds}轮 已发{sent}条)"
-        if self._total_count and self._total_accounts:
-            return f"运行中 ({sent}/{self._total_count * self._total_accounts})"
-        return f"运行中 (已发{sent}条)"
+            detail = f"等待第{self._round + 1}轮 剩{remain}s"
+        else:
+            sent = sum(self.progress.values())
+            if self._rounds > 1:
+                detail = f"第{self._round}/{self._rounds}轮 已发{sent}条"
+            elif self._total_count and self._total_accounts:
+                detail = f"{sent}/{self._total_count * self._total_accounts}"
+            else:
+                detail = f"已发{sent}条"
+        if self._waiting and self._round_started:
+            wait_note = f"等待 {len(self._waiting)} 个账号空闲"
+            detail = f"{detail}，{wait_note}" if detail else wait_note
+        return f"运行中 ({detail})" if detail else "运行中"
 
     async def start(
         self,
@@ -912,6 +947,8 @@ class RandomChatEngine:
             queue_cap=max(0, int(max_queue_entries)),
         )
         self._queue_text = ""
+        self._waiting = {}
+        self._round_started = False
         self._task = asyncio.create_task(
             self._loop(
                 accounts,
@@ -1266,58 +1303,27 @@ class RandomChatEngine:
                 break
             # 每轮独立计算 20 分钟硬上限，轮次间隔与启动前等待都不计入其中
             self._deadline = time.monotonic() + self.MAX_RUNTIME_SECONDS
-            # 跨任务账号排队：本轮需要的账号全部空闲后才连接，避免与其它
-            # 任务同时占用同一 session
-            if not await self._acquire_accounts(accounts, log):
-                log("随机发言已停止")
-                return
-            clients, locked = await self._connect_all(accounts, session_dir, log)
-            if not clients:
-                self._lease_session().release_all()
-                if locked:
-                    # 到点执行时数据库仍被占用：本轮不结束，延后重试（有次数上限）
-                    if lock_retries >= self.LOCK_MAX_RETRIES:
-                        self._note_end(
-                            f"session 数据库持续被其它任务占用，"
-                            f"重试 {lock_retries} 次后结束"
-                        )
-                        log(
-                            f"「{', '.join(locked)}」数据库持续被占用，"
-                            f"已重试 {lock_retries} 次，任务结束"
-                        )
-                        return
-                    lock_retries += 1
-                    if await self._wait_lock_retry(round_no, locked, lock_retries, log):
-                        break
-                    continue
-                self._note_end("没有可用账号（会话未授权或连接失败），任务结束")
-                log("没有可用账号，任务结束")
-                return
-            lock_retries = 0
-            if locked:
-                log(f"「{', '.join(locked)}」数据库被占用，本轮暂不参与，下一轮再试")
+            # 跨任务账号排队：只等被占用的账号，空闲账号立即连接并开始发言
+            self._waiting = {}
+            self._round_started = False
+            self._queue_text = ""
             if rounds > 1:
                 log(f"—— 第 {round_no}/{rounds} 轮开始 ——")
-            log(
-                f"开始随机发言：{len(clients)} 个账号 -> {chat_id}，"
-                f"每账号独立计时，间隔 {interval}~{interval + 3} 秒，{count_label}，"
-                f"使用{pool_label}"
-            )
             round_timed_out = False
             # 全局设置「同时扫描账号数」：限制本轮同时发言的账号数，0=不限
             limit = self._max_concurrent_accounts
             sem = asyncio.Semaphore(limit) if limit > 0 else None
-            if sem is not None and len(clients) > limit:
+            if sem is not None and len(accounts) > limit:
                 log(
                     f"同时发言账号上限 {limit}（全局设置），"
-                    f"其余 {len(clients) - limit} 个账号排队等待空闲槽位"
+                    f"其余 {len(accounts) - limit} 个账号排队等待空闲槽位"
                 )
             # 全局设置「同一群组只允许一个账号发言」：同群账号轮流执行
             group_lock = _group_lock(chat_id) if self._group_exclusive else None
-            if group_lock is not None and len(clients) > 1:
+            if group_lock is not None and len(accounts) > 1:
                 log(
                     "同一群组只允许一个账号发言（全局设置），"
-                    f"{len(clients)} 个账号按顺序轮流执行"
+                    f"{len(accounts)} 个账号按顺序轮流执行"
                 )
 
             async def _account_send(account, client, on_done=None, _sem=sem) -> None:
@@ -1366,6 +1372,44 @@ class RandomChatEngine:
                 finally:
                     _release()
 
+            connected_accounts: set = set()
+            locked_accounts: List[str] = []
+            start_logged = False
+
+            async def _run_account_round(
+                account, _locked=locked_accounts, _connected=connected_accounts
+            ) -> None:
+                nonlocal start_logged
+                lease = self._lease_session()
+                if not await self._acquire_account(account, log):
+                    return
+                self._round_started = True
+                client = None
+                try:
+                    clients, locked = await self._connect_all(
+                        [account], session_dir, log
+                    )
+                    if locked:
+                        _locked.extend(locked)
+                        return
+                    client = clients.get(account)
+                    if client is None:
+                        return
+                    _connected.add(account)
+                    if not start_logged:
+                        start_logged = True
+                        log(
+                            f"开始随机发言：{len(accounts)} 个账号 -> {chat_id}，"
+                            f"每账号独立计时，间隔 {interval}~{interval + 3} 秒，"
+                            f"{count_label}，使用{pool_label}"
+                        )
+                    await _run_account(account, client)
+                finally:
+                    if client is not None:
+                        await safe_disconnect(client)
+                    lease.release([account])
+                    lease.cancel_waiting(account)
+
             try:
                 # 硬性兜底：即使账号循环因网络异常卡住，到期也强制取消，保证任务不超过上限
                 # 额外放宽 delete_after + 65，给停止后的延迟撤回收尾留足时间
@@ -1379,10 +1423,7 @@ class RandomChatEngine:
                 try:
                     await asyncio.wait_for(
                         asyncio.gather(
-                            *[
-                                _run_account(account, client)
-                                for account, client in clients.items()
-                            ]
+                            *[_run_account_round(account) for account in accounts]
                         ),
                         timeout=backstop,
                     )
@@ -1405,18 +1446,52 @@ class RandomChatEngine:
                         f"{datetime.now():%H:%M:%S} [超时] 本轮运行达到 "
                         f"{self.MAX_RUNTIME_SECONDS // 60} 分钟上限，自动结束"
                     )
-                elif total_count and not self._stop.is_set():
-                    summary = ", ".join(f"{a}:{total_count}" for a in sorted(clients))
+                elif total_count and not self._stop.is_set() and connected_accounts:
+                    summary = ", ".join(
+                        f"{a}:{total_count}" for a in sorted(connected_accounts)
+                    )
                     log(f"每个账号均已发满 {total_count} 条（{summary}）")
             finally:
-                # 本轮结束立即断开所有账号，释放 session 数据库占用
-                for client in clients.values():
-                    await safe_disconnect(client)
+                # 本轮结束：兜底释放租约与等待条目（各账号协程已各自断开连接）
                 self._total_sent += sum(self.progress.values())
                 # 累加进累计值后清空本轮进度，避免 sent_count 重复计算同一轮
                 self.progress = {}
-                # 释放跨任务账号租约，让排队中的任务可以开始
                 self._lease_session().release_all()
+                self._waiting.clear()
+                self._round_started = False
+                self._queue_text = ""
+
+            if not connected_accounts and locked_accounts:
+                # 到点执行时数据库仍被占用：本轮不结束，延后重试（有次数上限）
+                if lock_retries >= self.LOCK_MAX_RETRIES:
+                    self._note_end(
+                        f"session 数据库持续被其它任务占用，"
+                        f"重试 {lock_retries} 次后结束"
+                    )
+                    log(
+                        f"「{', '.join(locked_accounts)}」数据库持续被占用，"
+                        f"已重试 {lock_retries} 次，任务结束"
+                    )
+                    return
+                lock_retries += 1
+                if await self._wait_lock_retry(
+                    round_no, locked_accounts, lock_retries, log
+                ):
+                    break
+                continue
+            if not connected_accounts:
+                if self._stop.is_set():
+                    log("随机发言已停止")
+                    return
+                self._note_end("没有可用账号（会话未授权或连接失败），任务结束")
+                log("没有可用账号，任务结束")
+                return
+            lock_retries = 0
+            if locked_accounts:
+                log(
+                    f"「{', '.join(locked_accounts)}」数据库被占用，"
+                    f"本轮暂不参与，下一轮再试"
+                )
             if round_timed_out or self._stop.is_set():
                 break
             round_no += 1
@@ -2443,7 +2518,13 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         )
 
     # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据独立保存 ——
-    sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0, "sel_col": 0}
+    # 选中状态只在这里记录：单元格聚焦时按服务端已知的行列下标直接写入，
+    # 不再依赖浏览器端按 DOM 推算下标，避免删行/删列互相串位
+    sheet_state = {
+        "data": load_memo_sheet(workdir),
+        "sel_row": None,
+        "sel_col": None,
+    }
     sheet_refs: Dict[str, object] = {"body": None}
     # 后台任务里调用 ui.run_javascript 必须显式进入会话上下文，否则读不到列宽
     sheet_client = ui.context.client
@@ -2469,7 +2550,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
 
     async def _persist_sheet() -> None:
         """把表格内容写进自己的设置项，与上方输入框各存各的。"""
-        await _pull_sheet_state()
+        await _pull_sheet_widths()
         for col in _sheet_cols():
             if not str(col.get("name") or "").strip():
                 col["name"] = "新列"
@@ -2506,33 +2587,55 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             rows[row][col] = str(e.value or "")
             _schedule_sheet_save()
 
-    async def _pull_sheet_state() -> None:
-        """把浏览器端拖拽后的列宽与当前选中的行/列读回内存。
+    def _on_sheet_head_focus(index: int) -> None:
+        """表头聚焦：选中该列，但不选中任何数据行。"""
+        sheet_state["sel_row"] = None
+        sheet_state["sel_col"] = index
+
+    def _on_sheet_cell_focus(row: int, col: int) -> None:
+        """数据单元格聚焦：记录它自己的行与列，删除/插入都按这里生效。"""
+        sheet_state["sel_row"] = row
+        sheet_state["sel_col"] = col
+
+    def _clear_sheet_selection() -> None:
+        sheet_state["sel_row"] = None
+        sheet_state["sel_col"] = None
+
+    async def _pull_sheet_widths() -> None:
+        """把浏览器端拖拽后的列宽读回内存。
 
         不读回的话，增删行列触发重绘会把刚拖好的列宽打回旧值。
         """
         try:
             with sheet_client:
-                payload = await ui.run_javascript(
-                    "({w: window.__rcSheetWidths || null,"
-                    " r: window.__rcSheetSelRow, c: window.__rcSheetSelCol})",
+                widths = await ui.run_javascript(
+                    "(window.__rcSheetWidths || null)",
                     timeout=1.0,
                 )
         except Exception:
             logger.debug("读取表格列宽失败", exc_info=True)
             return
-        if not isinstance(payload, dict):
-            return
-        widths = payload.get("w")
         if isinstance(widths, list) and len(widths) == len(_sheet_cols()):
             for col, width in zip(_sheet_cols(), widths, strict=True):
                 col["w"] = _clamp_sheet_width(width)
-        selected = payload.get("r")
-        if isinstance(selected, int):
-            sheet_state["sel_row"] = selected
-        selected_col = payload.get("c")
-        if isinstance(selected_col, int):
-            sheet_state["sel_col"] = selected_col
+
+    def _sheet_cell_classes(row_key: str, col_index: int) -> str:
+        """按当前选中位置给单元格加高亮类，重绘后选中状态仍然可见。"""
+        classes = "rc-sheet-cell"
+        sel_row = sheet_state.get("sel_row")
+        sel_col = sheet_state.get("sel_col")
+        if sel_col is not None and col_index == sel_col:
+            classes += " rc-sheet-cell--sel-col"
+        if sel_row is not None:
+            selected_row = str(sel_row)
+        elif sel_col is not None:
+            # 选中表头时只高亮表头这一行
+            selected_row = "h"
+        else:
+            selected_row = None
+        if selected_row is not None and row_key == selected_row:
+            classes += " rc-sheet-cell--sel"
+        return classes
 
     def render_sheet() -> None:
         body = sheet_refs.get("body")
@@ -2548,13 +2651,20 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             grid.style(f"grid-template-columns:{_sheet_tracks()}")
             with grid:
                 for index, col in enumerate(_sheet_cols()):
-                    with ui.element("div").classes("rc-sheet-cell rc-sheet-hd"):
+                    with (
+                        ui.element("div")
+                        .classes(f"{_sheet_cell_classes('h', index)} rc-sheet-hd")
+                        .props(f'data-r="h" data-c="{index}"')
+                    ):
                         ui.input(
                             value=str(col.get("name") or ""),
                             placeholder="字段名",
                             on_change=lambda e, i=index: _on_sheet_head_change(i, e),
                         ).props("borderless dense hide-bottom-space").classes(
                             "rc-sheet-input"
+                        ).on(
+                            "focus",
+                            lambda _e=None, i=index: _on_sheet_head_focus(i),
                         )
                         # 列宽拖拽手柄：压在表头右边缘，拖拽逻辑在 theme 的脚本里
                         ui.element("span").classes("rc-sheet-resize").props(
@@ -2562,7 +2672,11 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         )
                 for row_index, row in enumerate(_sheet_rows()):
                     for col_index, value in enumerate(row):
-                        with ui.element("div").classes("rc-sheet-cell"):
+                        with (
+                            ui.element("div")
+                            .classes(_sheet_cell_classes(str(row_index), col_index))
+                            .props(f'data-r="{row_index}" data-c="{col_index}"')
+                        ):
                             ui.input(
                                 value=str(value or ""),
                                 on_change=lambda e, r=row_index, c=col_index: (
@@ -2570,58 +2684,83 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 ),
                             ).props("borderless dense hide-bottom-space").classes(
                                 "rc-sheet-input"
+                            ).on(
+                                "focus",
+                                lambda _e=None, r=row_index, c=col_index: (
+                                    _on_sheet_cell_focus(r, c)
+                                ),
                             )
 
-    async def _reset_sheet_selection() -> None:
-        """重绘后清掉浏览器端记录的行/列下标与列宽缓存。
-
-        不清下标的话旧下标会残留，连续点删除会按上一次的位置删掉另一行列；
-        不清列宽缓存的话，增删列后列数再次吻合时会把旧列宽错套回新表格。
-        """
+    async def _clear_sheet_widths_cache() -> None:
+        """重绘后清掉浏览器端暂存的列宽：新表格列宽以服务端刚渲染的为准。"""
         try:
             with sheet_client:
                 await ui.run_javascript(
-                    "window.__rcSheetSelRow = null; window.__rcSheetSelCol = null;"
-                    " window.__rcSheetWidths = null;",
+                    "window.__rcSheetWidths = null;",
                     timeout=1.0,
                 )
         except Exception:
-            logger.debug("清空表格选中状态失败", exc_info=True)
+            logger.debug("清空表格列宽缓存失败", exc_info=True)
 
     async def _sheet_add_row() -> None:
-        await _pull_sheet_state()
-        _sheet_rows().append(["" for _ in _sheet_cols()])
+        await _pull_sheet_widths()
+        rows = _sheet_rows()
+        new_row = ["" for _ in _sheet_cols()]
+        index = sheet_state.get("sel_row")
+        if index is not None and 0 <= int(index) < len(rows):
+            # 有选中的数据行：新行直接插在这一行下面
+            rows.insert(int(index) + 1, new_row)
+        else:
+            rows.append(new_row)
         render_sheet()
-        await _reset_sheet_selection()
+        await _clear_sheet_widths_cache()
         _schedule_sheet_save()
 
     async def _sheet_add_col() -> None:
-        await _pull_sheet_state()
-        _sheet_cols().append({"name": "新列", "w": _MEMO_SHEET_DEFAULT_W})
-        for row in _sheet_rows():
-            row.append("")
+        await _pull_sheet_widths()
+        cols = _sheet_cols()
+        rows = _sheet_rows()
+        new_col = {"name": "新列", "w": _MEMO_SHEET_DEFAULT_W}
+        index = sheet_state.get("sel_col")
+        if index is not None and 0 <= int(index) < len(cols):
+            # 有选中的列（聚焦表头或任一单元格都算）：新列插在这一列右边
+            cols.insert(int(index) + 1, new_col)
+            for row in rows:
+                row.insert(int(index) + 1, "")
+        else:
+            cols.append(new_col)
+            for row in rows:
+                row.append("")
         render_sheet()
-        await _reset_sheet_selection()
+        await _clear_sheet_widths_cache()
         _schedule_sheet_save()
 
     async def _sheet_remove_row() -> None:
-        await _pull_sheet_state()
+        await _pull_sheet_widths()
         rows = _sheet_rows()
+        index = sheet_state.get("sel_row")
+        if index is None or not (0 <= int(index) < len(rows)):
+            ui.notify("请先点选要删除的那一行", type="warning")
+            return
+        index = int(index)
         if len(rows) > 1:
-            index = min(max(int(sheet_state.get("sel_row") or 0), 0), len(rows) - 1)
             rows.pop(index)
         else:
             rows[0] = ["" for _ in _sheet_cols()]
-        sheet_state["sel_row"] = 0
+        _clear_sheet_selection()
         render_sheet()
-        await _reset_sheet_selection()
+        await _clear_sheet_widths_cache()
         _schedule_sheet_save()
 
     async def _sheet_remove_col() -> None:
-        await _pull_sheet_state()
+        await _pull_sheet_widths()
         cols = _sheet_cols()
         rows = _sheet_rows()
-        index = min(max(int(sheet_state.get("sel_col") or 0), 0), len(cols) - 1)
+        index = sheet_state.get("sel_col")
+        if index is None or not (0 <= int(index) < len(cols)):
+            ui.notify("请先点选要删除的那一列", type="warning")
+            return
+        index = int(index)
         if len(cols) > 1:
             cols.pop(index)
             for row in rows:
@@ -2632,9 +2771,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             cols[0] = {"name": "新列", "w": _MEMO_SHEET_DEFAULT_W}
             for row in rows:
                 row[:] = [""]
-        sheet_state["sel_col"] = 0
+        _clear_sheet_selection()
         render_sheet()
-        await _reset_sheet_selection()
+        await _clear_sheet_widths_cache()
         _schedule_sheet_save()
 
     with (
@@ -2658,6 +2797,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ).props("flat dense color=negative")
         ui.label(
             "点表头改字段名；拖表头右边缘调列宽；点单元格选中所在行列，"
+            "添加行插在选中行下方，添加列插在选中列右侧，"
             "删除行/删除列按选中位置生效；表格超宽可左右滑动。"
             "改动会自动保存，与上方输入框互不影响。"
         ).classes("text-xs text-gray-500")
@@ -2668,6 +2808,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     sheet_dlg.on("hide", lambda _e: _flush_sheet_save())
 
     def open_sheet_dialog() -> None:
+        # 每次打开都是干净的选择状态，避免上次的选中残留导致误删
+        _clear_sheet_selection()
         render_sheet()
         sheet_dlg.open()
 
