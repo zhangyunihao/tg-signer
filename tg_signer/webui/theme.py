@@ -1098,6 +1098,11 @@ MEMO_SHEET_CSS = """
 }
 .rc-sheet-hd { background: var(--tgs-surface-soft, #f7f9fc); }
 .rc-sheet-cell--sel { background: var(--tgs-brand-soft, #e9f1fd); }
+/* 选中列：聚焦任一单元格时整列（含表头）高亮，删除列据此判断删哪一列 */
+.rc-sheet-cell--sel-col { background: var(--tgs-brand-soft, #e9f1fd); }
+.rc-sheet-hd.rc-sheet-cell--sel-col {
+    box-shadow: inset 0 -2px 0 var(--tgs-brand, #1976d2);
+}
 .rc-sheet-input .q-field__control {
     height: 38px;
     min-height: 38px;
@@ -1144,7 +1149,7 @@ MEMO_SHEET_CSS = """
 </style>
 <script>
 /* 备忘录表格交互：拖表头右边缘改列宽（宽度暂存 __rcSheetWidths，自动保存时回传），
-   聚焦单元格时高亮整行，删除行时据此判断删哪一行 */
+   聚焦单元格时高亮整行与整列，删除行/删除列时据此判断删哪一行列 */
 (function () {
     if (window.__rcSheetReady) { return; }
     window.__rcSheetReady = true;
@@ -1194,16 +1199,29 @@ MEMO_SHEET_CSS = """
         var cells = Array.prototype.slice.call(grid.children);
         var columns = (grid.style.gridTemplateColumns || '').trim().split(/\\s+/).length;
         if (columns < 1) { columns = 1; }
-        var rowIndex = Math.floor(cells.indexOf(cell) / columns);
+        var position = cells.indexOf(cell);
+        if (position < 0) { return; }
+        var rowIndex = Math.floor(position / columns);
+        var colIndex = position % columns;
+        // 列宽缓存与当前列数不一致时丢弃，避免增删列后旧宽度套到新表格上
+        if (window.__rcSheetWidths && window.__rcSheetWidths.length !== columns) {
+            window.__rcSheetWidths = null;
+        }
         var rowStart = rowIndex * columns;
-        cells.forEach(function (item, position) {
+        cells.forEach(function (item, pos) {
             item.classList.toggle(
                 'rc-sheet-cell--sel',
-                position >= rowStart && position < rowStart + columns
+                pos >= rowStart && pos < rowStart + columns
+            );
+            // 整列高亮（表头行同样高亮），删除列时据此判断删哪一列
+            item.classList.toggle(
+                'rc-sheet-cell--sel-col',
+                pos % columns === colIndex
             );
         });
         // 表头行（第 0 行）不参与「删除行」，只有数据行需要记录
         window.__rcSheetSelRow = rowIndex > 0 ? rowIndex - 1 : null;
+        window.__rcSheetSelCol = colIndex;
     });
 })();
 </script>

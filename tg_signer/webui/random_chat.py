@@ -12,6 +12,7 @@ import sqlite3
 import time
 from collections import deque
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Union
 
@@ -379,7 +380,13 @@ def _runtime_int(value) -> int:
 
 
 # 运行态字段：只描述「上一次运行」的结果，不属于任务定义
-_RUNTIME_KEYS = ("last_start_time", "last_duration", "last_outcome", "last_sent")
+_RUNTIME_KEYS = (
+    "last_start_time",
+    "last_duration",
+    "last_outcome",
+    "last_sent",
+    "last_stop_reason",
+)
 
 
 def _merge_task_runtime(disk_cfg: dict, mem_cfg: dict) -> dict:
@@ -410,6 +417,9 @@ def _merge_task_runtime(disk_cfg: dict, mem_cfg: dict) -> dict:
     )
     merged["last_outcome"] = str(
         mem_cfg.get("last_outcome") or disk_cfg.get("last_outcome") or ""
+    )
+    merged["last_stop_reason"] = str(
+        mem_cfg.get("last_stop_reason") or disk_cfg.get("last_stop_reason") or ""
     )
     return merged
 
@@ -557,6 +567,11 @@ class RandomChatEngine:
         self.started_at: float = 0.0
         self.outcome: str = ""
         self.duration_text: str = ""
+        # 提前结束原因：计划条数没发满就结束时汇总成一段说明，卡片点击查看
+        self.end_reason: str = ""
+        self._end_notes: List[str] = []
+        self._send_failures: int = 0
+        self._last_send_error: str = ""
         # 每条发送成功后的回调：调用方据此增量落盘已发送条数
         self._on_sent: Optional[Callable[[int], None]] = None
         # 本任务使用的语库：任务临时语库非空时用临时语库，否则用内置语库
@@ -678,6 +693,34 @@ class RandomChatEngine:
     def sent_count(self) -> int:
         """本次运行已成功发送的条数：已完成轮次累计 + 当前轮已发。"""
         return self._total_sent + sum(self.progress.values())
+
+    @property
+    def planned_count(self) -> int:
+        """本次计划发送的总条数（账号数 × 每账号条数 × 轮数）；0 表示不限条数。"""
+        if self._total_count <= 0:
+            return 0
+        return self._total_count * max(1, self._total_accounts) * max(1, self._rounds)
+
+    def _note_end(self, note: str) -> None:
+        """记录一条提前结束的原因：去重并限量，避免多轮重复堆叠。"""
+        if not note or note in self._end_notes or len(self._end_notes) >= 8:
+            return
+        self._end_notes.append(note)
+
+    def _compose_end_reason(self) -> str:
+        """汇总「没发满计划条数」的原因；发满或手动停止时返回空串。"""
+        planned = self.planned_count
+        sent = self.sent_count
+        if not planned or sent >= planned or self.stop_requested:
+            return ""
+        lines = [f"计划 {planned} 条，实际发送 {sent} 条，提前结束。"]
+        lines.extend(self._end_notes)
+        if self._send_failures:
+            detail = f"：{self._last_send_error}" if self._last_send_error else ""
+            lines.append(f"发送失败 {self._send_failures} 次{detail}")
+        if len(lines) == 1:
+            lines.append("未记录到明确的中止原因，可查看共用日志确认")
+        return "\n".join(lines)
 
     @property
     def queued(self) -> bool:
@@ -830,6 +873,10 @@ class RandomChatEngine:
         self.started_at = time.time()
         self.outcome = ""
         self.duration_text = ""
+        self.end_reason = ""
+        self._end_notes = []
+        self._send_failures = 0
+        self._last_send_error = ""
         self._on_sent = on_sent
         self._total_accounts = len(accounts)
         self._total_count = total_count
@@ -988,6 +1035,8 @@ class RandomChatEngine:
                         pending_deletes.add(task)
                         task.add_done_callback(pending_deletes.discard)
                 except Exception as exc:
+                    self._send_failures += 1
+                    self._last_send_error = f"{account}: {exc}"
                     log(f"{datetime.now():%H:%M:%S} [失败] {account}: {exc}")
                 try:
                     await asyncio.wait_for(
@@ -1056,6 +1105,7 @@ class RandomChatEngine:
                         client.connect(), timeout=self.CONNECT_TIMEOUT
                     )
                     if not is_authorized:
+                        self._note_end(f"账号 {account} 会话未授权，已跳过")
                         log(f"「{account}」会话未授权，已跳过（请先用 CLI 登录该账号）")
                         await safe_disconnect(client)
                         break
@@ -1075,6 +1125,7 @@ class RandomChatEngine:
                     if client is not None:
                         await safe_disconnect(client)
                     reason = await self._connect_timeout_reason(account, session_dir)
+                    self._note_end(f"账号 {account} 连接超时（{reason}）")
                     log(
                         f"「{account}」连接超时（{stage}等待 {elapsed:.0f} 秒，"
                         f"{reason}，第 {attempt}/{self.CONNECT_RETRY_ATTEMPTS} 次）"
@@ -1094,6 +1145,7 @@ class RandomChatEngine:
                         locked.append(account)
                         log(f"「{account}」session 数据库被占用，稍后重试")
                     else:
+                        self._note_end(f"账号 {account} 连接失败：{exc}")
                         log(f"「{account}」连接失败: {exc}")
                     break
         return clients, locked
@@ -1164,7 +1216,14 @@ class RandomChatEngine:
         finally:
             self._next_round_at = None
 
-    async def _loop(
+    async def _loop(self, *args, **kwargs) -> None:
+        """任务外层：跑完后统一汇总「提前结束原因」，供卡片点击查看。"""
+        try:
+            await self._run_rounds(*args, **kwargs)
+        finally:
+            self.end_reason = self._compose_end_reason()
+
+    async def _run_rounds(
         self,
         accounts,
         chat_id,
@@ -1218,6 +1277,10 @@ class RandomChatEngine:
                 if locked:
                     # 到点执行时数据库仍被占用：本轮不结束，延后重试（有次数上限）
                     if lock_retries >= self.LOCK_MAX_RETRIES:
+                        self._note_end(
+                            f"session 数据库持续被其它任务占用，"
+                            f"重试 {lock_retries} 次后结束"
+                        )
                         log(
                             f"「{', '.join(locked)}」数据库持续被占用，"
                             f"已重试 {lock_retries} 次，任务结束"
@@ -1227,6 +1290,7 @@ class RandomChatEngine:
                     if await self._wait_lock_retry(round_no, locked, lock_retries, log):
                         break
                     continue
+                self._note_end("没有可用账号（会话未授权或连接失败），任务结束")
                 log("没有可用账号，任务结束")
                 return
             lock_retries = 0
@@ -1324,12 +1388,19 @@ class RandomChatEngine:
                     )
                 except asyncio.TimeoutError:
                     self._stop.set()
+                    self._note_end("本轮发送卡顿触发硬性超时，已强制终止")
                     log(
                         f"{datetime.now():%H:%M:%S} [超时] 本轮达到 "
                         f"{self.MAX_RUNTIME_SECONDS // 60} 分钟硬性上限，已强制终止"
                     )
                 if self._deadline is not None and time.monotonic() >= self._deadline:
                     round_timed_out = True
+                    remain_rounds = max(0, rounds - round_no)
+                    self._note_end(
+                        f"第 {round_no}/{rounds} 轮达到单轮 "
+                        f"{self.MAX_RUNTIME_SECONDS // 60} 分钟上限，自动停止发送"
+                        + (f"，剩余 {remain_rounds} 轮未执行" if remain_rounds else "")
+                    )
                     log(
                         f"{datetime.now():%H:%M:%S} [超时] 本轮运行达到 "
                         f"{self.MAX_RUNTIME_SECONDS // 60} 分钟上限，自动结束"
@@ -1441,6 +1512,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                 "last_outcome": str(cfg.get("last_outcome") or ""),
                 # 上次运行已成功发送的条数（卡片「已发送」在结束后取值）
                 "last_sent": max(0, int(cfg.get("last_sent") or 0)),
+                # 上次运行没发满计划条数时的提前结束原因（卡片点击查看）
+                "last_stop_reason": str(cfg.get("last_stop_reason") or ""),
             }
         saved = merge_task_store(
             workdir,
@@ -1658,6 +1731,41 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         rounds = max(1, int(cfg.get("repeat_count") or 0) + 1)
         return per_account * max(1, account_count) * rounds
 
+    def _sent_count(name: str) -> int:
+        """卡片「已发送」的条数：引擎跑过本次进程就用它的实时/最终计数。"""
+        cfg = tasks.get(name) or {}
+        engine = get_engine(name)
+        if engine is not None and (engine.running or engine.started_at):
+            return engine.sent_count
+        try:
+            return max(0, int(cfg.get("last_sent") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _stop_reason(name: str) -> str:
+        """结束态且没发满计划条数时的提前结束原因；空串表示无需提示。"""
+        if task_running(name):
+            return ""
+        cfg = tasks.get(name) or {}
+        total = _planned_total(cfg)
+        sent = _sent_count(name)
+        if not total or sent >= total or not str(cfg.get("last_start_time") or ""):
+            return ""
+        engine = get_engine(name)
+        if engine is not None and engine.end_reason:
+            return engine.end_reason
+        reason = str(cfg.get("last_stop_reason") or "")
+        if reason:
+            return reason
+        # 手动停止的原因由状态徽章（已停止）说明，不再额外标红
+        if _ended_status(name).startswith("已停止"):
+            return ""
+        # 旧版本运行没有记录原因：照样提示没发满，并指向共用日志
+        return (
+            f"计划 {total} 条，实际发送 {sent} 条。"
+            "该次运行没有记录具体原因，可查看共用日志确认"
+        )
+
     def _sent_text(name: str) -> str:
         """卡片「已发送/总条数」：引擎跑过本次进程就用它的实时/最终计数。
 
@@ -1665,14 +1773,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         只有进程重启（引擎已丢失）时才回退到落盘的计数。
         """
         cfg = tasks.get(name) or {}
-        engine = get_engine(name)
-        if engine is not None and (engine.running or engine.started_at):
-            sent = engine.sent_count
-        else:
-            try:
-                sent = max(0, int(cfg.get("last_sent") or 0))
-            except (TypeError, ValueError):
-                sent = 0
+        sent = _sent_count(name)
         total = _planned_total(cfg)
         return f"{sent}/{total}" if total else f"{sent} 条"
 
@@ -1767,6 +1868,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                     cfg_done["last_duration"] = engine_done.duration_text
                     # 落盘本次已成功发送的条数，卡片「已发送」在结束后继续显示
                     cfg_done["last_sent"] = engine_done.sent_count
+                    # 没发满计划条数时一并落盘提前结束原因
+                    cfg_done["last_stop_reason"] = engine_done.end_reason
                 elif cfg_done.get("_start_ts"):
                     cfg_done["last_duration"] = format_duration(
                         time.time() - cfg_done["_start_ts"]
@@ -1820,6 +1923,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             cfg["last_start_time"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
             cfg["last_duration"] = ""
             cfg["last_sent"] = 0  # 新一轮从 0 开始计数
+            cfg["last_stop_reason"] = ""  # 清掉上一轮的提前结束原因
             cfg["_start_ts"] = start_ts
             cfg.pop("last_outcome", None)  # 重新跑：清掉上一轮的结束结果
             # 留一份干净配置：任务配置文件被其它会话写丢时用于兜底展示
@@ -2189,7 +2293,16 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                         # 群组是单个标题（可能含逗号），按单项处理避免误切分；
                         # 过长时单行省略，悬停看全名、点击弹出完整内容
                         chat_summary, chat_full = list_field_summary([row["chat"]])
-                        # 「已发送」数值由轮询按 data-sent 直接改写，不重绘整卡
+                        # 「已发送」数值由轮询按 data-sent 直接改写，不重绘整卡；
+                        # 没发满计划条数时标红加下划线，点击查看提前结束原因
+                        sent_reason = _stop_reason(n)
+                        sent_attrs = f'data-sent="{escape(n, quote=True)}"'
+                        if sent_reason:
+                            sent_attrs += (
+                                f' data-full="{escape(sent_reason, quote=True)}"'
+                                f' title="{escape(sent_reason, quote=True)}"'
+                                ' data-reason="1"'
+                            )
                         card_fields = [
                             ("账号", acc_summary, True, True, acc_full),
                             ("群组", chat_summary, True, True, chat_full),
@@ -2200,7 +2313,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 False,
                                 None,
                                 None,
-                                f'data-sent="{n}"',
+                                sent_attrs,
                             ),
                             ("间隔", row["interval"]),
                             ("删除延迟", row["delete_after"]),
@@ -2330,7 +2443,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         )
 
     # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据独立保存 ——
-    sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0}
+    sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0, "sel_col": 0}
     sheet_refs: Dict[str, object] = {"body": None}
 
     def _sheet_cols() -> List[dict]:
@@ -2389,13 +2502,14 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             _schedule_sheet_save()
 
     async def _pull_sheet_state() -> None:
-        """把浏览器端拖拽后的列宽与当前选中行读回内存。
+        """把浏览器端拖拽后的列宽与当前选中的行/列读回内存。
 
         不读回的话，增删行列触发重绘会把刚拖好的列宽打回旧值。
         """
         try:
             payload = await ui.run_javascript(
-                "({w: window.__rcSheetWidths || null, r: window.__rcSheetSelRow})",
+                "({w: window.__rcSheetWidths || null,"
+                " r: window.__rcSheetSelRow, c: window.__rcSheetSelCol})",
                 timeout=1.0,
             )
         except Exception:
@@ -2410,6 +2524,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         selected = payload.get("r")
         if isinstance(selected, int):
             sheet_state["sel_row"] = selected
+        selected_col = payload.get("c")
+        if isinstance(selected_col, int):
+            sheet_state["sel_col"] = selected_col
 
     def render_sheet() -> None:
         body = sheet_refs.get("body")
@@ -2449,10 +2566,24 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                                 "rc-sheet-input"
                             )
 
+    async def _reset_sheet_selection() -> None:
+        """重绘后清掉浏览器端记录的行/列下标。
+
+        不清的话旧下标会残留，连续点删除会按上一次的位置删掉另一行列。
+        """
+        try:
+            await ui.run_javascript(
+                "window.__rcSheetSelRow = null; window.__rcSheetSelCol = null;",
+                timeout=1.0,
+            )
+        except Exception:
+            logger.debug("清空表格选中状态失败", exc_info=True)
+
     async def _sheet_add_row() -> None:
         await _pull_sheet_state()
         _sheet_rows().append(["" for _ in _sheet_cols()])
         render_sheet()
+        await _reset_sheet_selection()
         _schedule_sheet_save()
 
     async def _sheet_add_col() -> None:
@@ -2461,6 +2592,7 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         for row in _sheet_rows():
             row.append("")
         render_sheet()
+        await _reset_sheet_selection()
         _schedule_sheet_save()
 
     async def _sheet_remove_row() -> None:
@@ -2473,6 +2605,27 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             rows[0] = ["" for _ in _sheet_cols()]
         sheet_state["sel_row"] = 0
         render_sheet()
+        await _reset_sheet_selection()
+        _schedule_sheet_save()
+
+    async def _sheet_remove_col() -> None:
+        await _pull_sheet_state()
+        cols = _sheet_cols()
+        rows = _sheet_rows()
+        index = min(max(int(sheet_state.get("sel_col") or 0), 0), len(cols) - 1)
+        if len(cols) > 1:
+            cols.pop(index)
+            for row in rows:
+                if index < len(row):
+                    row.pop(index)
+        else:
+            # 只剩最后一列时不清空成空表，留在原列位重置为空白列
+            cols[0] = {"name": "新列", "w": _MEMO_SHEET_DEFAULT_W}
+            for row in rows:
+                row[:] = [""]
+        sheet_state["sel_col"] = 0
+        render_sheet()
+        await _reset_sheet_selection()
         _schedule_sheet_save()
 
     with (
@@ -2491,8 +2644,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
             ui.button(
                 "删除行", icon="delete_outline", on_click=_sheet_remove_row
             ).props("flat dense color=negative")
+            ui.button(
+                "删除列", icon="delete_outline", on_click=_sheet_remove_col
+            ).props("flat dense color=negative")
         ui.label(
-            "点表头改字段名；拖表头右边缘调列宽；表格超宽可左右滑动。"
+            "点表头改字段名；拖表头右边缘调列宽；点单元格选中所在行列，"
+            "删除行/删除列按选中位置生效；表格超宽可左右滑动。"
             "改动会自动保存，与上方输入框互不影响。"
         ).classes("text-xs text-gray-500")
         with ui.element("div").classes("rc-sheet-wrap"):

@@ -1213,7 +1213,10 @@ def _build_dashboard(container) -> None:
             "  };"
             "  const show=(el)=>{"
             "    const text=el.getAttribute('data-full')||'';if(!text)return;"
-            "    const needMore=el.scrollWidth>el.clientWidth+1"
+            # 带 data-reason 的字段内容不会被截断（如「11/36」），但点击要能
+            # 打开说明弹层，因此不再按溢出判断，直接展示
+            "    const force=el.hasAttribute('data-reason');"
+            "    const needMore=force||el.scrollWidth>el.clientWidth+1"
             "      ||el.scrollHeight>el.clientHeight+1;"
             "    if(!needMore)return;"
             "    let mask=document.getElementById('tgs-field-mask');"
@@ -1804,6 +1807,14 @@ def build_ui(auth_code: str = None) -> None:
                 cursor: pointer;
                 text-decoration: underline dotted var(--tgs-line-strong, #cbd5e1);
                 text-underline-offset: 3px;
+            }
+            /* 未发满计划条数的「已发送」：红字加下划线，点击查看提前结束原因 */
+            .tgs-field-v[data-reason] {
+                color: #dc2626;
+                font-weight: 600;
+                text-decoration: underline;
+                text-underline-offset: 3px;
+                cursor: pointer;
             }
             .tgs-field-mask {
                 position: fixed;
