@@ -1183,6 +1183,10 @@ MEMO_SHEET_CSS = """
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
             handle.classList.remove('rc-sheet-resize--active');
+            // 拖完立即通知服务端安排保存列宽
+            if (window.__rcSheetWidths) {
+                emitEvent('rcSheetResized');
+            }
         };
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);

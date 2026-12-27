@@ -2445,6 +2445,8 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
     # —— 备忘录表格：Excel 式弹窗，列名 / 列宽 / 行数据独立保存 ——
     sheet_state = {"data": load_memo_sheet(workdir), "sel_row": 0, "sel_col": 0}
     sheet_refs: Dict[str, object] = {"body": None}
+    # 后台任务里调用 ui.run_javascript 必须显式进入会话上下文，否则读不到列宽
+    sheet_client = ui.context.client
 
     def _sheet_cols() -> List[dict]:
         return sheet_state["data"]["cols"]
@@ -2489,6 +2491,9 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         _cancel_sheet_save()
         asyncio.create_task(_persist_sheet())
 
+    # 浏览器端拖完列宽立即安排保存，不等关闭弹窗才落盘
+    sheet_client.layout.on("rcSheetResized", lambda _e=None: _schedule_sheet_save())
+
     def _on_sheet_head_change(index: int, e) -> None:
         cols = _sheet_cols()
         if 0 <= index < len(cols):
@@ -2507,11 +2512,12 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
         不读回的话，增删行列触发重绘会把刚拖好的列宽打回旧值。
         """
         try:
-            payload = await ui.run_javascript(
-                "({w: window.__rcSheetWidths || null,"
-                " r: window.__rcSheetSelRow, c: window.__rcSheetSelCol})",
-                timeout=1.0,
-            )
+            with sheet_client:
+                payload = await ui.run_javascript(
+                    "({w: window.__rcSheetWidths || null,"
+                    " r: window.__rcSheetSelRow, c: window.__rcSheetSelCol})",
+                    timeout=1.0,
+                )
         except Exception:
             logger.debug("读取表格列宽失败", exc_info=True)
             return
@@ -2567,15 +2573,18 @@ def random_chat_block(workdir, default_session_dir: str = ".") -> Callable[[], N
                             )
 
     async def _reset_sheet_selection() -> None:
-        """重绘后清掉浏览器端记录的行/列下标。
+        """重绘后清掉浏览器端记录的行/列下标与列宽缓存。
 
-        不清的话旧下标会残留，连续点删除会按上一次的位置删掉另一行列。
+        不清下标的话旧下标会残留，连续点删除会按上一次的位置删掉另一行列；
+        不清列宽缓存的话，增删列后列数再次吻合时会把旧列宽错套回新表格。
         """
         try:
-            await ui.run_javascript(
-                "window.__rcSheetSelRow = null; window.__rcSheetSelCol = null;",
-                timeout=1.0,
-            )
+            with sheet_client:
+                await ui.run_javascript(
+                    "window.__rcSheetSelRow = null; window.__rcSheetSelCol = null;"
+                    " window.__rcSheetWidths = null;",
+                    timeout=1.0,
+                )
         except Exception:
             logger.debug("清空表格选中状态失败", exc_info=True)
 
